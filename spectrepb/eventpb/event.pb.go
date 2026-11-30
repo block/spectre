@@ -9,6 +9,7 @@ package eventpb
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	structpb "google.golang.org/protobuf/types/known/structpb"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -27,8 +28,9 @@ type Event struct {
 	// Type is the service's own name for the event, such as
 	// "sidekiq/perform/VerifySiretWorker".
 	Type string `protobuf:"bytes,1,opt,name=type,proto3" json:"type,omitempty"`
-	// Payload is the event's JSON payload.
-	Payload []byte `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
+	// Payload is the event's JSON payload. Its numbers are doubles, so an integer
+	// beyond 2^53 must be sent as a string to arrive unchanged.
+	Payload *structpb.Value `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
 	// Attributes are logged but never compared, such as a job ID or a try count.
 	Attributes    map[string]string `protobuf:"bytes,3,rep,name=attributes,proto3" json:"attributes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
@@ -72,7 +74,7 @@ func (x *Event) GetType() string {
 	return ""
 }
 
-func (x *Event) GetPayload() []byte {
+func (x *Event) GetPayload() *structpb.Value {
 	if x != nil {
 		return x.Payload
 	}
@@ -135,7 +137,7 @@ func (x *Result) GetResult() isResult_Result {
 	return nil
 }
 
-func (x *Result) GetMessage() []byte {
+func (x *Result) GetMessage() *structpb.Value {
 	if x != nil {
 		if x, ok := x.Result.(*Result_Message); ok {
 			return x.Message
@@ -159,7 +161,7 @@ type isResult_Result interface {
 
 type Result_Message struct {
 	// Message is the JSON value the send returned, such as a job ID.
-	Message []byte `protobuf:"bytes,1,opt,name=message,proto3,oneof"`
+	Message *structpb.Value `protobuf:"bytes,1,opt,name=message,proto3,oneof"`
 }
 
 type Result_Failure struct {
@@ -385,18 +387,18 @@ var File_spectre_event_v1_event_proto protoreflect.FileDescriptor
 
 const file_spectre_event_v1_event_proto_rawDesc = "" +
 	"\n" +
-	"\x1cspectre/event/v1/event.proto\x12\x10spectre.event.v1\"\xbd\x01\n" +
+	"\x1cspectre/event/v1/event.proto\x12\x10spectre.event.v1\x1a\x1cgoogle/protobuf/struct.proto\"\xd5\x01\n" +
 	"\x05Event\x12\x12\n" +
-	"\x04type\x18\x01 \x01(\tR\x04type\x12\x18\n" +
-	"\apayload\x18\x02 \x01(\fR\apayload\x12G\n" +
+	"\x04type\x18\x01 \x01(\tR\x04type\x120\n" +
+	"\apayload\x18\x02 \x01(\v2\x16.google.protobuf.ValueR\apayload\x12G\n" +
 	"\n" +
 	"attributes\x18\x03 \x03(\v2'.spectre.event.v1.Event.AttributesEntryR\n" +
 	"attributes\x1a=\n" +
 	"\x0fAttributesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"J\n" +
-	"\x06Result\x12\x1a\n" +
-	"\amessage\x18\x01 \x01(\fH\x00R\amessage\x12\x1a\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"b\n" +
+	"\x06Result\x122\n" +
+	"\amessage\x18\x01 \x01(\v2\x16.google.protobuf.ValueH\x00R\amessage\x12\x1a\n" +
 	"\afailure\x18\x02 \x01(\tH\x00R\afailureB\b\n" +
 	"\x06result\"\xa7\x01\n" +
 	"\rReportRequest\x12-\n" +
@@ -439,22 +441,25 @@ var file_spectre_event_v1_event_proto_goTypes = []any{
 	(*ReceiveRequest)(nil),  // 4: spectre.event.v1.ReceiveRequest
 	(*ReceiveResponse)(nil), // 5: spectre.event.v1.ReceiveResponse
 	nil,                     // 6: spectre.event.v1.Event.AttributesEntry
+	(*structpb.Value)(nil),  // 7: google.protobuf.Value
 }
 var file_spectre_event_v1_event_proto_depIdxs = []int32{
-	6, // 0: spectre.event.v1.Event.attributes:type_name -> spectre.event.v1.Event.AttributesEntry
-	0, // 1: spectre.event.v1.ReportRequest.event:type_name -> spectre.event.v1.Event
-	1, // 2: spectre.event.v1.ReportRequest.result:type_name -> spectre.event.v1.Result
-	1, // 3: spectre.event.v1.ReportResponse.result:type_name -> spectre.event.v1.Result
-	0, // 4: spectre.event.v1.ReceiveResponse.event:type_name -> spectre.event.v1.Event
-	2, // 5: spectre.event.v1.EventService.Report:input_type -> spectre.event.v1.ReportRequest
-	4, // 6: spectre.event.v1.EventService.Receive:input_type -> spectre.event.v1.ReceiveRequest
-	3, // 7: spectre.event.v1.EventService.Report:output_type -> spectre.event.v1.ReportResponse
-	5, // 8: spectre.event.v1.EventService.Receive:output_type -> spectre.event.v1.ReceiveResponse
-	7, // [7:9] is the sub-list for method output_type
-	5, // [5:7] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	7, // 0: spectre.event.v1.Event.payload:type_name -> google.protobuf.Value
+	6, // 1: spectre.event.v1.Event.attributes:type_name -> spectre.event.v1.Event.AttributesEntry
+	7, // 2: spectre.event.v1.Result.message:type_name -> google.protobuf.Value
+	0, // 3: spectre.event.v1.ReportRequest.event:type_name -> spectre.event.v1.Event
+	1, // 4: spectre.event.v1.ReportRequest.result:type_name -> spectre.event.v1.Result
+	1, // 5: spectre.event.v1.ReportResponse.result:type_name -> spectre.event.v1.Result
+	0, // 6: spectre.event.v1.ReceiveResponse.event:type_name -> spectre.event.v1.Event
+	2, // 7: spectre.event.v1.EventService.Report:input_type -> spectre.event.v1.ReportRequest
+	4, // 8: spectre.event.v1.EventService.Receive:input_type -> spectre.event.v1.ReceiveRequest
+	3, // 9: spectre.event.v1.EventService.Report:output_type -> spectre.event.v1.ReportResponse
+	5, // 10: spectre.event.v1.EventService.Receive:output_type -> spectre.event.v1.ReceiveResponse
+	9, // [9:11] is the sub-list for method output_type
+	7, // [7:9] is the sub-list for method input_type
+	7, // [7:7] is the sub-list for extension type_name
+	7, // [7:7] is the sub-list for extension extendee
+	0, // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_spectre_event_v1_event_proto_init() }

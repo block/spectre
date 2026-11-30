@@ -12,6 +12,7 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	"github.com/alecthomas/assert/v2"
 	"go.jetify.com/typeid"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/spectrepb/eventpb"
@@ -58,7 +59,7 @@ func (e *EventServices) Start(eventType string) engine.RequestID {
 	e.t.Helper()
 	deadline := time.Now().Add(waitTimeout)
 	for time.Now().Before(deadline) {
-		response, err := e.reference.Report(e.t.Context(), &eventpb.ReportRequest{Event: &eventpb.Event{Type: eventType, Payload: []byte("{}")}})
+		response, err := e.reference.Report(e.t.Context(), &eventpb.ReportRequest{Event: &eventpb.Event{Type: eventType, Payload: structpb.NewStructValue(&structpb.Struct{})}})
 		assert.NoError(e.t, err)
 		if response.RunId != nil {
 			requestID, err := typeid.Parse[engine.RequestID](response.GetRunId())

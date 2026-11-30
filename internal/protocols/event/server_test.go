@@ -2,11 +2,12 @@ package event_test
 
 import (
 	"context"
-	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,8 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	"github.com/alecthomas/assert/v2"
 	. "github.com/alecthomas/types/optional"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/engine"
@@ -79,6 +82,7 @@ const (
 
 // mirror is an event server on shared machinery that the test owns, as the mirror does.
 type mirror struct {
+	referenceURL      string
 	reference         eventpbconnect.EventServiceClient
 	candidate         eventpbconnect.EventServiceClient
 	ingressCandidates *proxy.Candidates
@@ -137,6 +141,7 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode]) *mirror {
 		assert.NoError(t, pairing.Shutdown(context.Background()))
 	})
 	return &mirror{
+		referenceURL:      "http://" + referenceListener.Addr().String(),
 		reference:         client(referenceListener),
 		candidate:         client(candidateListener),
 		ingressCandidates: ingressCandidates,
@@ -171,9 +176,14 @@ func (m *mirror) receive(t *testing.T) <-chan *eventpb.ReceiveResponse {
 // be open yet, and returns its run ID.
 func (m *mirror) start(t *testing.T, eventType string, payload string) string {
 	t.Helper()
+	// An empty payload leaves the event without one.
+	var value *structpb.Value
+	if payload != "" {
+		value = jsonValue(t, payload)
+	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		response, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{Event: &eventpb.Event{Type: eventType, Payload: []byte(payload)}})
+		response, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{Event: &eventpb.Event{Type: eventType, Payload: value}})
 		assert.NoError(t, err)
 		if response.RunId != nil {
 			return response.GetRunId()
@@ -218,12 +228,16 @@ func (m *mirror) assertNotQuarantined(t *testing.T) {
 }
 
 // assertJSON compares JSON by value, because encoding sorts object keys.
-func assertJSON(t *testing.T, expected string, actual []byte) {
+func assertJSON(t *testing.T, expected string, actual *structpb.Value) {
 	t.Helper()
-	var expectedValue, actualValue map[string]any
-	assert.NoError(t, json.Unmarshal([]byte(expected), &expectedValue))
-	assert.NoError(t, json.Unmarshal(actual, &actualValue))
-	assert.Equal(t, expectedValue, actualValue)
+	assert.Equal(t, jsonValue(t, expected).AsInterface(), actual.AsInterface())
+}
+
+func jsonValue(t *testing.T, data string) *structpb.Value {
+	t.Helper()
+	value := &structpb.Value{}
+	assert.NoError(t, protojson.Unmarshal([]byte(data), value))
+	return value
 }
 
 func TestStartTriggersCandidateWithMappedPayload(t *testing.T) {
@@ -243,7 +257,33 @@ func TestStartWithoutPayloadMappingPassesPayloadUnchanged(t *testing.T) {
 	run := next(t, runs)
 	assert.Equal(t, runID, run.GetRunId())
 	assert.Equal(t, "cron/refresh-rates", run.GetEvent().GetType())
-	assert.Equal(t, `{"at":"2026-11-24T00:00:00Z"}`, string(run.GetEvent().GetPayload()))
+	assertJSON(t, `{"at":"2026-11-24T00:00:00Z"}`, run.GetEvent().GetPayload())
+}
+
+// A client without the protocol's bindings reports in plain JSON, with the payload inline.
+func TestReportAcceptsPlainJSON(t *testing.T) {
+	m := newMirror(t, None[[]state.KindNode]())
+	runs := m.receive(t)
+	m.start(t, "cron/refresh-rates", `{}`)
+	next(t, runs)
+
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+		m.referenceURL+"/spectre.event.v1.EventService/Report",
+		strings.NewReader(`{"event":{"type":"cron/refresh-rates","payload":{"at":"2026-11-24T00:00:00Z"}}}`))
+	assert.NoError(t, err)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	assert.NoError(t, err)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusOK, response.StatusCode, "body: %s", body)
+	reported := &eventpb.ReportResponse{}
+	assert.NoError(t, protojson.Unmarshal(body, reported))
+
+	run := next(t, runs)
+	assert.Equal(t, reported.GetRunId(), run.GetRunId())
+	assertJSON(t, `{"at":"2026-11-24T00:00:00Z"}`, run.GetEvent().GetPayload())
 }
 
 func TestStartIsNotShadowedWithoutCandidateStream(t *testing.T) {
@@ -259,13 +299,13 @@ func TestProducedEventPairsAndReturnsMappedResult(t *testing.T) {
 	runID := m.start(t, "sidekiq/perform/VerifySiretWorker", workerArgs)
 	next(t, runs)
 	_, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{
-		Event:  &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: []byte(workerArgs)},
+		Event:  &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: jsonValue(t, workerArgs)},
 		RunId:  &runID,
-		Result: &eventpb.Result{Result: &eventpb.Result_Message{Message: []byte(`{"jid":"J1"}`)}},
+		Result: &eventpb.Result{Result: &eventpb.Result_Message{Message: jsonValue(t, `{"jid":"J1"}`)}},
 	})
 	assert.NoError(t, err)
 	response, err := m.candidate.Report(t.Context(), &eventpb.ReportRequest{
-		Event: &eventpb.Event{Type: "jsc/enqueue/VerifySiretJob", Payload: []byte(jobArgs)},
+		Event: &eventpb.Event{Type: "jsc/enqueue/VerifySiretJob", Payload: jsonValue(t, jobArgs)},
 		RunId: &runID,
 	})
 	assert.NoError(t, err)
@@ -279,13 +319,13 @@ func TestProducedEventPassesReferenceFailureUnchanged(t *testing.T) {
 	runID := m.start(t, "sidekiq/perform/VerifySiretWorker", workerArgs)
 	next(t, runs)
 	_, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{
-		Event:  &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: []byte(workerArgs)},
+		Event:  &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: jsonValue(t, workerArgs)},
 		RunId:  &runID,
 		Result: &eventpb.Result{Result: &eventpb.Result_Failure{Failure: "Redis is down"}},
 	})
 	assert.NoError(t, err)
 	response, err := m.candidate.Report(t.Context(), &eventpb.ReportRequest{
-		Event: &eventpb.Event{Type: "jsc/enqueue/VerifySiretJob", Payload: []byte(jobArgs)},
+		Event: &eventpb.Event{Type: "jsc/enqueue/VerifySiretJob", Payload: jsonValue(t, jobArgs)},
 		RunId: &runID,
 	})
 	assert.NoError(t, err)
@@ -305,12 +345,12 @@ func TestQuarantine(t *testing.T) {
 			run: func(t *testing.T, m *mirror, runID string) {
 				t.Helper()
 				_, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{
-					Event: &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: []byte(workerArgs)},
+					Event: &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: jsonValue(t, workerArgs)},
 					RunId: &runID,
 				})
 				assert.NoError(t, err)
 				_, err = m.candidate.Report(t.Context(), &eventpb.ReportRequest{
-					Event: &eventpb.Event{Type: "jsc/enqueue/VerifySiretJob", Payload: []byte(`{"merchantToken":"MT1","legalEntityToken":"LE1","merchantExists":false}`)},
+					Event: &eventpb.Event{Type: "jsc/enqueue/VerifySiretJob", Payload: jsonValue(t, `{"merchantToken":"MT1","legalEntityToken":"LE1","merchantExists":false}`)},
 					RunId: &runID,
 				})
 				assert.Error(t, err)
@@ -326,7 +366,7 @@ func TestQuarantine(t *testing.T) {
 			run: func(t *testing.T, m *mirror, runID string) {
 				t.Helper()
 				_, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{
-					Event: &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: []byte(workerArgs)},
+					Event: &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: jsonValue(t, workerArgs)},
 					RunId: &runID,
 				})
 				assert.NoError(t, err)
@@ -341,7 +381,7 @@ func TestQuarantine(t *testing.T) {
 			run: func(t *testing.T, m *mirror, runID string) {
 				t.Helper()
 				_, err := m.candidate.Report(t.Context(), &eventpb.ReportRequest{
-					Event: &eventpb.Event{Type: "jsc/handle/VerifySiretJob", Payload: []byte(jobArgs)},
+					Event: &eventpb.Event{Type: "jsc/handle/VerifySiretJob", Payload: jsonValue(t, jobArgs)},
 					RunId: &runID,
 				})
 				assert.Error(t, err)
@@ -356,7 +396,7 @@ func TestQuarantine(t *testing.T) {
 			run: func(t *testing.T, m *mirror, _ string) {
 				t.Helper()
 				_, err := m.candidate.Report(t.Context(), &eventpb.ReportRequest{
-					Event: &eventpb.Event{Type: "jsc/enqueue/VerifySiretJob", Payload: []byte(jobArgs)},
+					Event: &eventpb.Event{Type: "jsc/enqueue/VerifySiretJob", Payload: jsonValue(t, jobArgs)},
 				})
 				assert.Error(t, err)
 			},
@@ -384,7 +424,7 @@ func TestOptionalReferenceEventMayBeLeftOut(t *testing.T) {
 	runID := m.start(t, "cron/refresh-rates", "")
 	next(t, runs)
 	_, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{
-		Event: &eventpb.Event{Type: "audit/record", Payload: []byte(`{"jid":"J1"}`)},
+		Event: &eventpb.Event{Type: "audit/record", Payload: jsonValue(t, `{"jid":"J1"}`)},
 		RunId: &runID,
 	})
 	assert.NoError(t, err)
@@ -398,12 +438,12 @@ func TestCandidateEventNamedLikeReferenceStartPairs(t *testing.T) {
 	runID := m.start(t, "cron/refresh-rates", "")
 	next(t, runs)
 	_, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{
-		Event: &eventpb.Event{Type: "jobs/enqueue", Payload: []byte(`{"jid":"J1"}`)},
+		Event: &eventpb.Event{Type: "jobs/enqueue", Payload: jsonValue(t, `{"jid":"J1"}`)},
 		RunId: &runID,
 	})
 	assert.NoError(t, err)
 	response, err := m.candidate.Report(t.Context(), &eventpb.ReportRequest{
-		Event: &eventpb.Event{Type: "jobs/run", Payload: []byte(`{"jid":"J1"}`)},
+		Event: &eventpb.Event{Type: "jobs/run", Payload: jsonValue(t, `{"jid":"J1"}`)},
 		RunId: &runID,
 	})
 	assert.NoError(t, err)
@@ -414,7 +454,7 @@ func TestCandidateEventNamedLikeReferenceStartPairs(t *testing.T) {
 func TestReferenceEventOutsideRunIsNotPaired(t *testing.T) {
 	m := newMirror(t, None[[]state.KindNode]())
 	_, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{
-		Event: &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: []byte(workerArgs)},
+		Event: &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: jsonValue(t, workerArgs)},
 	})
 	assert.NoError(t, err)
 	time.Sleep(400 * time.Millisecond)

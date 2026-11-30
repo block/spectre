@@ -65,7 +65,10 @@ func (c *candidateService) Report(ctx context.Context, request *eventpb.ReportRe
 		id = Some(parsed)
 	}
 	route := model.Route(event.GetType()) //nolint:typeboundary // protobuf getters return plain strings
-	payload := event.GetPayload()
+	payload, err := valueJSON(event.GetPayload())
+	if err != nil {
+		return nil, invalidArgument(err.Error())
+	}
 	decision, err := c.egress.Candidate.ProcessRequest(ctx, id, route, None[string](), func(context.Context) (schema.Value, error) {
 		return c.mapper.decode(payload, c.rules.comparedType(route))
 	})

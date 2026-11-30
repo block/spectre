@@ -573,6 +573,18 @@ and reports its events to `--event-candidate-listen`. Both listeners must be on 
 loopback address or a unix socket. Each serves the Connect service
 `spectre.event.v1.EventService` in `proto/spectre/event/v1/event.proto`.
 
+A client without generated bindings can call it in plain JSON over HTTP/1.1 or
+HTTP/2, with `POST /spectre.event.v1.EventService/Report` and the content type
+`application/json`. `Receive` streams, so it uses Connect's streaming format,
+`application/connect+json`. Payloads and results are JSON values inline. Their
+numbers are doubles, so send an integer beyond 2^53 as a string.
+
+```sh
+curl -H 'Content-Type: application/json' \
+  -d '{"event":{"type":"cron/refresh-rates","payload":{"at":"2026-11-24T00:00:00Z"}}}' \
+  http://127.0.0.1:50080/spectre.event.v1.EventService/Report
+```
+
 An event has a type, a JSON payload, and attributes that are logged but never
 compared. Each side uses its own type names, such as `sidekiq/SendInvoiceWorker`
 for the reference and `jobs/send-invoice` for the candidate, and scripts map

@@ -87,7 +87,10 @@ func (r *referenceService) begin(ctx context.Context, start script.Start, event 
 	if !r.shadows(ctx, start.Type) {
 		return unshadowed, nil
 	}
-	payload := event.GetPayload()
+	payload, err := valueJSON(event.GetPayload())
+	if err != nil {
+		return nil, invalidArgument(err.Error())
+	}
 	if mapping, maps := start.Payload.Get(); maps {
 		mapped, err := r.mapper.mapJSON(ctx, mapping, payload)
 		if err != nil {
@@ -101,10 +104,16 @@ func (r *referenceService) begin(ctx context.Context, start script.Start, event 
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err.Error())
 	}
+	candidatePayload, err := jsonValue(payload)
+	if err != nil {
+		r.quarantiner.Quarantine(ctx, reason(model.QuarantineUnable, model.Ingress, start.Type,
+			errors.Wrap(err, "map the candidate's payload").Error()))
+		return unshadowed, nil
+	}
 	runID := id.String()
 	trigger := &eventpb.ReceiveResponse{
 		RunId: runID,
-		Event: &eventpb.Event{Type: start.Candidate, Payload: payload, Attributes: event.GetAttributes()},
+		Event: &eventpb.Event{Type: start.Candidate, Payload: candidatePayload, Attributes: event.GetAttributes()},
 	}
 	if !r.triggers.offer(trigger) {
 		logger.FromContext(ctx).InfoContext(ctx, "Run is not shadowed, because no candidate stream can take it",
@@ -136,7 +145,10 @@ func (r *referenceService) shadows(ctx context.Context, eventType string) bool {
 func (r *referenceService) record(ctx context.Context, id engine.RequestID, event *eventpb.Event, result Option[*eventpb.Result]) error {
 	produced, declared := r.rules.producedBy(event.GetType())
 	route := r.rules.route(event.GetType())
-	payload := event.GetPayload()
+	payload, err := valueJSON(event.GetPayload())
+	if err != nil {
+		return errors.Wrap(err, "read reference event")
+	}
 	decision, err := r.recorder.ProcessRequest(ctx, Some(id), route, None[string](), func(ctx context.Context) (schema.Value, error) {
 		if mapping, maps := produced.Payload.Get(); declared && maps {
 			return r.mapper.mapValue(ctx, mapping, payload)
@@ -170,9 +182,17 @@ func (r *referenceService) candidateResult(ctx context.Context, declared Option[
 	if _, failed := reported.GetResult().(*eventpb.Result_Failure); failed {
 		return newRecordedResult(result), nil
 	}
-	mapped, err := r.mapper.mapJSON(ctx, mapping, reported.GetMessage())
+	message, err := valueJSON(reported.GetMessage())
 	if err != nil {
 		return newRecordedResult(None[*eventpb.Result]()), err
 	}
-	return newRecordedResult(Some(&eventpb.Result{Result: &eventpb.Result_Message{Message: mapped}})), nil
+	mapped, err := r.mapper.mapJSON(ctx, mapping, message)
+	if err != nil {
+		return newRecordedResult(None[*eventpb.Result]()), err
+	}
+	candidateMessage, err := jsonValue(mapped)
+	if err != nil {
+		return newRecordedResult(None[*eventpb.Result]()), err
+	}
+	return newRecordedResult(Some(&eventpb.Result{Result: &eventpb.Result_Message{Message: candidateMessage}})), nil
 }

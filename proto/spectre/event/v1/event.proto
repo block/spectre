@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package spectre.event.v1;
 
+import "google/protobuf/struct.proto";
+
 option go_package = "github.com/block/spectre/spectrepb/eventpb;eventpb";
 
 // EventService receives the events of background work, such as a cron tick,
@@ -22,8 +24,9 @@ message Event {
   // Type is the service's own name for the event, such as
   // "sidekiq/perform/VerifySiretWorker".
   string type = 1;
-  // Payload is the event's JSON payload.
-  bytes payload = 2;
+  // Payload is the event's JSON payload. Its numbers are doubles, so an integer
+  // beyond 2^53 must be sent as a string to arrive unchanged.
+  google.protobuf.Value payload = 2;
   // Attributes are logged but never compared, such as a job ID or a try count.
   map<string, string> attributes = 3;
 }
@@ -32,7 +35,7 @@ message Event {
 message Result {
   oneof result {
     // Message is the JSON value the send returned, such as a job ID.
-    bytes message = 1;
+    google.protobuf.Value message = 1;
     // Failure explains why the send failed.
     string failure = 2;
   }
