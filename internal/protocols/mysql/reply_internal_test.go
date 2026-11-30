@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -43,7 +45,7 @@ func TestRepliesAreReadFromTheirPackets(t *testing.T) {
 		for _, deprecateEOF := range []bool{false, true} {
 			t.Run(test.name, func(t *testing.T) {
 				reader := readerOf(deprecateEOF)
-				assert.Equal(t, Some(test.reply), readByteByByte(t, reader, packetsOf(test.reply, 0, deprecateEOF)))
+				assert.Equal(t, Some([]normaliser.Reply{test.reply}), readByteByByte(t, reader, packetsOf(test.reply, 0, deprecateEOF)))
 				assert.True(t, reader.offerable())
 				if rows, ok := test.reply.(normaliser.Rows); ok {
 					// Reading holds the budget that saving the reply takes over.
@@ -54,12 +56,25 @@ func TestRepliesAreReadFromTheirPackets(t *testing.T) {
 	}
 }
 
-func TestRepliesWithMoreResultsAreNotOffered(t *testing.T) {
+// A command of several statements has a result for each that ran, and each may be replayed on its
+// own, so none says more results follow it.
+func TestRepliesWithMoreResultsHoldEachResult(t *testing.T) {
+	failure := normaliser.Error{Code: 1146, State: "42S02", Message: "Table 'shop.missing' doesn't exist"}
 	for _, deprecateEOF := range []bool{false, true} {
-		reader := readerOf(deprecateEOF)
-		stream := append(packetsOf(items, mysql.SERVER_MORE_RESULTS_EXISTS, deprecateEOF), packetsOf(normaliser.OK{}, 0, deprecateEOF)...)
-		assert.Equal(t, Some[normaliser.Reply](normaliser.OK{}), readByteByByte(t, reader, stream))
-		assert.False(t, reader.offerable())
+		t.Run(fmt.Sprintf("DeprecateEOF%t", deprecateEOF), func(t *testing.T) {
+			reader := readerOf(deprecateEOF)
+			stream := slices.Concat(
+				packetsOf(items, mysql.SERVER_MORE_RESULTS_EXISTS, deprecateEOF),
+				packetsOf(normaliser.OK{AffectedRows: 1, Status: mysql.SERVER_STATUS_AUTOCOMMIT}, mysql.SERVER_MORE_RESULTS_EXISTS, deprecateEOF),
+				packetsOf(items, mysql.SERVER_MORE_RESULTS_EXISTS, deprecateEOF),
+				packetsOf(failure, 0, deprecateEOF),
+			)
+			assert.Equal(t, Some([]normaliser.Reply{
+				items, normaliser.OK{AffectedRows: 1, Status: mysql.SERVER_STATUS_AUTOCOMMIT}, items, failure,
+			}), readByteByByte(t, reader, stream))
+			assert.True(t, reader.offerable())
+			assert.Equal(t, 2*replySize(items), reader.size())
+		})
 	}
 }
 
@@ -74,7 +89,7 @@ func TestErrorsAmongRowsEndTheReply(t *testing.T) {
 	failure := normaliser.Error{Code: mysql.ER_QUERY_INTERRUPTED, State: "70100", Message: "Query execution was interrupted"}
 	packets := packetsOf(items, 0, true)
 	stream := append(packets[:bytes.Index(packets, frame(0, row(items.Rows[1])))], packetsOf(failure, 0, true)...)
-	assert.Equal(t, Some[normaliser.Reply](failure), readByteByByte(t, readerOf(true), stream))
+	assert.Equal(t, Some([]normaliser.Reply{failure}), readByteByByte(t, readerOf(true), stream))
 }
 
 func TestMalformedRepliesFail(t *testing.T) {
@@ -144,11 +159,13 @@ func TestRepliesBeyondTheBudgetQuarantineAndReturnIt(t *testing.T) {
 }
 
 // Reference statements that name no valid request quarantine the candidate, as prepared statements
-// do, unless they only change session state. Either way, their replies give back what they held.
-func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyChangeSessionState(t *testing.T) {
+// do, unless they are not paired. Either way, their replies give back what they held.
+func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testing.T) {
+	inProcedure := normaliser.Rows{Columns: items.Columns}
 	for name, test := range map[string]struct {
 		command  byte
 		text     string
+		results  []normaliser.Reply
 		expected Option[model.QuarantineReason]
 	}{
 		"NoRequest": {
@@ -163,29 +180,63 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyChangeSessionState(t 
 			command: mysql.COM_STMT_PREPARE, text: "SELECT sku FROM items WHERE id = ?",
 			expected: Some(egressReason(model.QuarantineUnable, "command", "prepared statements are not supported")),
 		},
-		"Set": {command: mysql.COM_QUERY, text: "SET time_zone = '+00:00'; SET @mark = 1", expected: None[model.QuarantineReason]()},
+		"PreparedText": {
+			command: mysql.COM_QUERY, text: "PREPARE items FROM 'SELECT sku FROM items'", results: []normaliser.Reply{normaliser.OK{}},
+			expected: Some(egressReason(model.QuarantineUnable, "command", "prepared statements are not supported")),
+		},
+		"ShowVariables": {
+			command: mysql.COM_QUERY, text: "SHOW VARIABLES LIKE 'sql_mode'",
+			expected: Some(egressReason(model.QuarantineUnable, "command", "SHOW VARIABLES is not supported")),
+		},
+		"Set": {
+			command: mysql.COM_QUERY, text: "SET time_zone = '+00:00'; SET @mark = 1",
+			results: []normaliser.Reply{normaliser.OK{}, normaliser.OK{}}, expected: None[model.QuarantineReason](),
+		},
+		"SetGlobal": {
+			command: mysql.COM_QUERY, text: "SET GLOBAL max_connections = 10", results: []normaliser.Reply{normaliser.OK{}},
+			expected: Some(egressReason(model.QuarantinePairing, "SET", "reference statement carries no SPECTRE request ID")),
+		},
+		"SettingsRead": {command: mysql.COM_QUERY, text: "SELECT @@session.transaction_isolation AS isolation, 1", expected: None[model.QuarantineReason]()},
+		"Begin":        {command: mysql.COM_QUERY, text: "BEGIN", results: []normaliser.Reply{normaliser.OK{}}, expected: None[model.QuarantineReason]()},
+		"IsolatedBegin": {
+			command: mysql.COM_QUERY, text: "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;\nBEGIN",
+			results: []normaliser.Reply{normaliser.OK{}, normaliser.OK{}}, expected: None[model.QuarantineReason](),
+		},
+		"CommitOfNoTransaction": {command: mysql.COM_QUERY, text: "COMMIT", results: []normaliser.Reply{normaliser.OK{}}, expected: None[model.QuarantineReason]()},
+		"Use":                   {command: mysql.COM_QUERY, text: "USE shop", results: []normaliser.Reply{normaliser.OK{}}, expected: None[model.QuarantineReason]()},
+		"InitDB":                {command: mysql.COM_INIT_DB, text: "shop", results: []normaliser.Reply{normaliser.OK{}}, expected: None[model.QuarantineReason]()},
 		"SetMalformed": {
-			command: mysql.COM_QUERY, text: "SET @mark = 1 /* srid_nonsense */",
+			command: mysql.COM_QUERY, text: "SET @mark = 1 /* srid_nonsense */", results: []normaliser.Reply{normaliser.OK{}},
 			expected: Some(egressReason(model.QuarantinePairing, "SET", "statement carries a malformed SPECTRE request ID")),
 		},
 		// Drivers end transactions themselves, so one outside any transaction carries no request ID.
-		"Rollback": {command: mysql.COM_QUERY, text: "ROLLBACK", expected: None[model.QuarantineReason]()},
+		"Rollback": {command: mysql.COM_QUERY, text: "ROLLBACK", results: []normaliser.Reply{normaliser.OK{}}, expected: None[model.QuarantineReason]()},
 		// Drivers start transactions themselves, so they carry no request ID.
-		"Begin":            {command: mysql.COM_QUERY, text: "BEGIN", expected: None[model.QuarantineReason]()},
-		"StartTransaction": {command: mysql.COM_QUERY, text: "START TRANSACTION READ ONLY", expected: None[model.QuarantineReason]()},
-		"Use":              {command: mysql.COM_QUERY, text: "USE shop", expected: None[model.QuarantineReason]()},
-		"InitDB":           {command: mysql.COM_INIT_DB, text: "shop", expected: None[model.QuarantineReason]()},
+		"StartTransaction": {
+			command: mysql.COM_QUERY, text: "START TRANSACTION READ ONLY", results: []normaliser.Reply{normaliser.OK{}},
+			expected: None[model.QuarantineReason](),
+		},
 		"SetAndOther": {
 			command: mysql.COM_QUERY, text: "SET @mark = 1; SELECT id, sku FROM items",
-			expected: Some(egressReason(model.QuarantinePairing, "SET", "reference statement carries no SPECTRE request ID")),
+			results:  []normaliser.Reply{normaliser.OK{}, items},
+			expected: Some(egressReason(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID")),
+		},
+		// A procedure's results are not one for each statement, so they are followed but not offered.
+		"Procedure": {
+			command: mysql.COM_QUERY, text: "CALL items_of(7)", results: []normaliser.Reply{inProcedure, normaliser.OK{}},
+			expected: Some(egressReason(model.QuarantinePairing, "command", "reference statement carries no SPECTRE request ID")),
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			server, budget := budgetedServer()
 			observer := newObserver(t.Context(), server, exact.New().NewSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			results := test.results
+			if len(results) == 0 {
+				results = []normaliser.Reply{items}
+			}
 
 			observer.sent(append([]byte{test.command}, test.text...), true)
-			receive(observer, packetsOf(items, 0, true))
+			receive(observer, resultsOf(results))
 			reason := None[model.QuarantineReason]()
 			if quarantine, ok := server.candidates.QuarantineStatus().Get(); ok {
 				reason = Some(quarantine.Reason)
@@ -315,6 +366,49 @@ func (r *recordingAcceptor) ProcessResponse(_ context.Context, _ engine.Exchange
 
 func (r *recordingAcceptor) Unable(context.Context, engine.Exchange, error) {}
 
+// Each statement of a command offers its own result, under the command's request, until one fails.
+func TestStatementsOfACommandOfferTheirOwnResults(t *testing.T) {
+	const requestID = "srid_01jx0000000000000000000000"
+	failure := normaliser.Error{Code: 1146, State: "42S02", Message: "Table 'shop.missing' doesn't exist"}
+	server, _ := budgetedServer()
+	observer := newObserver(t.Context(), server, exact.New().NewSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+	sent := sentCommand{
+		code: mysql.COM_QUERY,
+		text: "/* " + requestID + " */ SELECT id, sku FROM items; SET @mark = 1; SELECT id FROM missing; SELECT 1 FROM items",
+	}
+
+	offered := []scopedUnit{}
+	observer.units(sent, Some([]normaliser.Reply{items, normaliser.OK{}, failure}), func(_ context.Context, units []scopedUnit) {
+		offered = units
+	})()
+
+	named := Some(typeid.Must(typeid.Parse[engine.RequestID](requestID)))
+	assert.Equal(t, []scopedUnit{
+		{
+			Unit:      normaliser.Unit{Route: "SELECT", Key: normaliser.Key{Statement: "SELECT `id`,`sku` FROM `items`"}, Reply: items},
+			requestID: named, pairing: pairing{Key: normaliser.Key{Statement: "SELECT `id`,`sku` FROM `items`"}},
+		},
+		{
+			Unit:      normaliser.Unit{Route: "SELECT", Key: normaliser.Key{Statement: "SELECT `id` FROM `missing`"}, Reply: failure},
+			requestID: named, pairing: pairing{Key: normaliser.Key{Statement: "SELECT `id` FROM `missing`"}},
+		},
+	}, offered)
+	assert.False(t, server.candidates.QuarantineStatus().Ok())
+}
+
+// resultsOf encodes the results of a command's statements, each but the last saying more follow.
+func resultsOf(results []normaliser.Reply) []byte {
+	stream := []byte{}
+	for index, result := range results {
+		status := uint16(0)
+		if index < len(results)-1 {
+			status = mysql.SERVER_MORE_RESULTS_EXISTS
+		}
+		stream = append(stream, packetsOf(result, status, true)...)
+	}
+	return stream
+}
+
 // egressReason is the reason MySQL traffic of route quarantined the candidate for.
 func egressReason(kind model.QuarantineKind, route model.Route, detail string) model.QuarantineReason {
 	return model.QuarantineReason{
@@ -395,7 +489,7 @@ func readerOf(deprecateEOF bool) *replyReader {
 }
 
 // readByteByByte reads stream one byte at a time, as the slowest database would send it.
-func readByteByByte(t *testing.T, reader *replyReader, stream []byte) Option[normaliser.Reply] {
+func readByteByByte(t *testing.T, reader *replyReader, stream []byte) Option[[]normaliser.Reply] {
 	t.Helper()
 	framer := newFramer()
 	for _, b := range stream {
@@ -412,7 +506,7 @@ func readByteByByte(t *testing.T, reader *replyReader, stream []byte) Option[nor
 			}
 		}
 	}
-	return None[normaliser.Reply]()
+	return None[[]normaliser.Reply]()
 }
 
 // packetsOf encodes reply as a database sends it, ending with status.

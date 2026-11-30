@@ -76,15 +76,11 @@ func pairing(command normaliser.Command) (text, database string, selects bool) {
 	case normaliser.UnparsedQuery:
 		return command.SQL, "", false
 	case normaliser.Query:
-		restored := make([]string, 0, len(command.Statements))
-		for _, statement := range command.Statements {
-			var text strings.Builder
-			if err := statement.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &text)); err != nil {
-				return command.SQL, "", false
-			}
-			restored = append(restored, text.String())
+		var text strings.Builder
+		if err := command.Statement.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &text)); err != nil {
+			return command.SQL, "", false
 		}
-		return strings.Join(restored, "; "), "", false
+		return text.String(), "", false
 	}
 	return "", "", false
 }

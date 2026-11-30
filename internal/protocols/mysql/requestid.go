@@ -5,44 +5,13 @@ import (
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"go.jetify.com/typeid"
 
 	"github.com/block/spectre/internal/engine"
-	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 )
 
-// pairsNothing reports whether a command of requestID does no work to pair: it selects a database, or holds only SET
-// statements, transaction starts, and endings of a transaction of no request. Drivers send these without an ID.
-func pairsNothing(command normaliser.Command, requestID Option[engine.RequestID]) bool {
-	if _, selects := normaliser.SelectedDatabase(command); selects {
-		return true
-	}
-	query, ok := command.(normaliser.Query)
-	if !ok {
-		return false
-	}
-	for _, statement := range query.Statements {
-		switch statement := statement.(type) {
-		case *ast.SetStmt, *ast.BeginStmt:
-		case *ast.CommitStmt:
-			if requestID.Ok() {
-				return false
-			}
-		case *ast.RollbackStmt:
-			// A rollback to a savepoint leaves the transaction open, so it is work in it, not its ending.
-			if requestID.Ok() || statement.SavepointName != "" {
-				return false
-			}
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// statementRequestID returns the SPECTRE request ID that a statement's comments carry, if any.
-// Errors never quote the value, because quarantine reasons are reported outside the mirror.
+// statementRequestID returns the request ID a command's comments carry, which its statements share as one
+// client call. Errors never quote the value, because quarantine reasons are reported outside the mirror.
 func statementRequestID(sql string) (Option[engine.RequestID], error) {
 	values := []string{}
 	for _, comment := range comments(sql) {

@@ -387,18 +387,34 @@ TRANSACTION`, which drivers send themselves. The proxy accepts the candidate's
 itself, and forwards the reference's. Neither side's settings are compared yet,
 so a candidate that sets up its session differently, such as with another
 `time_zone` or `sql_mode`, or that starts transactions with other options, such
-as `READ ONLY`, is not detected. A query counts as one of these only when every
-statement in it is a `SET` statement or a transaction start.
+as `READ ONLY`, is not detected. A `SET GLOBAL` or `SET PERSIST` changes the
+server rather than the session, so it pairs like any other statement.
 
-The candidate can send only text statements and select a database. A prepared
-statement, a column listing, or any other command gets an error and quarantines
-the candidate as `unable`, with the route `command`. A reference prepared
-statement reaches the server, and quarantines the candidate the same way,
-because no candidate statement can match it. Reference pings and other commands
-are only forwarded. So are reference statements with several results, such as multiple statements or stored
-procedure calls, and `LOAD DATA LOCAL INFILE`, which offer the candidate
-nothing to match. A statement that fails part way through its rows offers its
-error.
+A settings read selects only system variables and constants from no table, such
+as `SELECT @@session.transaction_isolation` or a pool's `SELECT 1`. Each client
+stack reads its own settings, so settings reads are not paired and need no
+request ID. A reference settings read is only forwarded. A candidate settings
+read gets an error and quarantines the candidate as `unable`, with the route
+`command`, because the proxy cannot answer it yet.
+
+A command may hold several statements, separated by `;`. Each statement pairs
+on its own, with the command's request ID, so one service may send together
+what the other sends apart, in any order. As with the server, the candidate may
+send several statements only once it has turned them on, when it connects or
+with the set option command. The server runs no statement after one that fails,
+and neither does the candidate: it gets the same error.
+
+The candidate can send only text statements, select a database, and turn
+multiple statements on or off. A prepared statement, a column listing, or any
+other command gets an error and quarantines the candidate as `unable`, with the
+route `command`. So do the statements the proxy cannot follow: `PREPARE`,
+`EXECUTE` and `DEALLOCATE`, `SHOW VARIABLES`, and `COMMIT` or `ROLLBACK` with
+`AND CHAIN` or `RELEASE`. The reference's reach the server, and quarantine the
+candidate the same way, because no candidate statement can match them.
+Reference pings and other commands are only forwarded. So are stored procedure
+calls, whose results do not match their statements, and `LOAD DATA LOCAL
+INFILE`, which offer the candidate nothing to match. A statement that fails part
+way through its rows offers its error.
 
 Statements pair only with statements of the same mirrored request. Both
 services must copy the `spectre_request_id` from each request's `baggage` into a
@@ -415,25 +431,26 @@ A transaction belongs to one request. A statement without a request ID that runs
 inside a transaction belongs to the request that the transaction's other
 statements name, so a `COMMIT` or `ROLLBACK` that a driver sends itself still
 pairs. A `COMMIT` or `ROLLBACK` that ends a transaction in which no statement
-named a request, or that runs outside any transaction, is not paired and needs
-no ID, so a driver can end an empty transaction itself. Work in such a
-transaction on either side still goes unmatched. Whether statements run in a
-transaction is still compared, because the first paired statement of a
-transaction pairs only with the first of another. A statement that names
-another request than the rest of its transaction, as one left open on a pooled
-connection would, quarantines the candidate as `pairing`, even a `SET`
-statement.
-A connection reset, which a pool may send between requests, ends
-the connection's transaction and turns autocommit back on, so a statement after
-it never takes the ID of a statement before it.
+named a request is not paired and needs no ID, so a driver can end an empty
+transaction itself. Neither is a `COMMIT`, a `ROLLBACK` or a savepoint statement
+outside any transaction. Work in a transaction of no request on either side
+still goes unmatched. Whether statements run in a transaction is still compared,
+because the first paired statement of a transaction pairs only with the first of
+another. A statement that names another request than the rest of its
+transaction, as one left open on a pooled connection would, quarantines the
+candidate as `pairing`, even a `SET` statement. A connection reset, which a pool
+may send between requests, ends the connection's transaction and turns
+autocommit back on, so a statement after it never takes the ID of a statement
+before it.
 
 A candidate statement without a request ID gets an error and quarantines the
 candidate as `pairing`, as does one whose ID is malformed or that names
 different IDs. A reference statement without a valid request ID still reaches
 the server, but no candidate statement can pair with it, so it quarantines the
-candidate as `pairing` too. Only `SET` statements, transaction starts, endings
-of transactions that belong to no request, and database selections need no ID.
-A malformed ID quarantines the candidate even on one of these.
+candidate as `pairing` too. Only statements that are not paired need no ID:
+`SET` statements, settings reads, transaction starts, endings of transactions
+that belong to no request, and database selections. A malformed ID quarantines
+the candidate even on one of these.
 
 Each reference statement answers one candidate statement of the same request.
 A candidate statement that no reference statement matches within

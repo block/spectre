@@ -84,7 +84,7 @@ func TestTransactionsFollowTheConnectionsStatements(t *testing.T) {
 			transactions := newTransactions()
 			positions := []position{}
 			for _, statement := range test.statements {
-				transaction, inside, _, err := transactions.next(parser.Parse(statement), None[engine.RequestID]())
+				transaction, inside, _, err := transactions.next(parser.Parse(statement)[0], None[engine.RequestID]())
 				assert.NoError(t, err)
 				positions = append(positions, position{transaction, inside})
 			}
@@ -151,7 +151,7 @@ func TestTransactionsLendTheirRequestToStatementsThatNameNone(t *testing.T) {
 			transactions := newTransactions()
 			requests := []Option[engine.RequestID]{}
 			for index, statement := range test.statements {
-				_, _, requestID, err := transactions.next(parser.Parse(statement), test.named[index])
+				_, _, requestID, err := transactions.next(parser.Parse(statement)[0], test.named[index])
 				assert.NoError(t, err)
 				requests = append(requests, requestID)
 			}
@@ -200,7 +200,7 @@ func TestTransactionsThatNameAnotherRequestFail(t *testing.T) {
 			transactions := newTransactions()
 			requests, failed := []Option[engine.RequestID]{}, []bool{}
 			for index, statement := range test.statements {
-				_, _, requestID, err := transactions.next(parser.Parse(statement), test.named[index])
+				_, _, requestID, err := transactions.next(parser.Parse(statement)[0], test.named[index])
 				requests, failed = append(requests, requestID), append(failed, err != nil)
 			}
 			assert.Equal(t, test.expected, requests)

@@ -92,9 +92,7 @@ func (t *transactions) next(command normaliser.Command, named Option[engine.Requ
 func (t *transactions) follow(command normaliser.Command) (inside bool) {
 	switch command := command.(type) {
 	case normaliser.Query:
-		for _, statement := range command.Statements {
-			inside = t.statement(statement)
-		}
+		inside = t.statement(command.Statement)
 	case normaliser.UnparsedQuery:
 		inside = t.other()
 	case normaliser.UseDatabase:
@@ -161,22 +159,23 @@ func (r *referenceTransactions) reset() {
 	*r = *newReferenceTransactions()
 }
 
-// follow follows a command whose units are not offered, and returns the request it belongs to.
-func (r *referenceTransactions) follow(command normaliser.Command, named Option[engine.RequestID]) (Option[engine.RequestID], error) {
-	_, _, requestID, err := r.transactions.next(command, named)
-	return requestID, err
+// follow follows a command whose units are not offered, and returns the request it belongs to, whether it ran in a
+// transaction, and why it has no request when its transaction names another.
+func (r *referenceTransactions) follow(command normaliser.Command, named Option[engine.RequestID],
+) (requestID Option[engine.RequestID], inside bool, err error) {
+	_, inside, requestID, err = r.transactions.next(command, named)
+	return requestID, inside, err
 }
 
-// scope follows a command, and returns its request and its units keyed by their request and transaction, or why it
-// has no request. The transaction's first paired unit pairs with any transaction's first, and names it to the candidate.
+// scope follows a command, and returns its request and the units it ran in a transaction or not, keyed by both, or
+// why it has no request. A transaction's first unit pairs with any transaction's first, and names it to its claimant.
 func (r *referenceTransactions) scope(command normaliser.Command, named Option[engine.RequestID],
-	units func() []normaliser.Unit,
+	units func(inside bool, requestID Option[engine.RequestID]) []normaliser.Unit,
 ) (Option[engine.RequestID], []scopedUnit, error) {
 	started, inside, requestID, err := r.transactions.next(command, named)
-	offered := units()
+	offered := units(inside, requestID)
 	scoped := make([]scopedUnit, 0, len(offered))
-	// Units that pair nothing are never offered, so they must not open the transaction's pairing.
-	if !inside || pairsNothing(command, requestID) {
+	if !inside {
 		for _, unit := range offered {
 			scoped = append(scoped, scopedUnit{Unit: unit, requestID: requestID, pairing: pairing{Key: unit.Key}})
 		}
@@ -224,6 +223,11 @@ func (c *candidateTransactions) next(command normaliser.Command, named Option[en
 	}
 	c.inside, c.request = inside, requestID
 	return err
+}
+
+// inTransaction reports whether the current command runs in a transaction.
+func (c *candidateTransactions) inTransaction() bool {
+	return c.inside
 }
 
 // requestID is the request that the current command belongs to, if any.

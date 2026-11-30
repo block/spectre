@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -284,26 +285,38 @@ func (s *Server) serverVersion(ctx context.Context) string {
 // serveCandidate answers a candidate connection without a database. It accepts any
 // credentials, and reports the version the reference sees.
 func (s *Server) serveCandidate(ctx context.Context, conn net.Conn) {
-	wire := server.NewServerWithAuth(s.serverVersion(ctx), mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil, acceptAny{})
-	s.serve(ctx, conn, wire, anyUser{}, newCandidateConn(ctx, s, s.normaliser.NewSession()))
-}
-
-// serve runs the wire protocol on a connection until it closes.
-func (s *Server) serve(ctx context.Context, conn net.Conn, wireServer *server.Server, users server.AuthenticationHandler,
-	handler server.Handler,
-) {
-	wire, err := wireServer.NewCustomizedConn(conn, users, handler)
+	wireServer := server.NewServerWithAuth(s.serverVersion(ctx), mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil, acceptAny{})
+	candidate := newCandidateConn(ctx, s, s.normaliser.NewSession())
+	wire, err := wireServer.NewCustomizedConn(newMultiStatementHandshake(conn), anyUser{}, candidate)
 	if err != nil {
 		if ctx.Err() == nil {
 			logger.FromContext(ctx).WarnContext(ctx, "MySQL handshake failed", "error", err)
 		}
 		return
 	}
-	for ctx.Err() == nil && !wire.Closed() {
-		if err := wire.HandleCommand(); err != nil {
-			return
+	candidate.serve(wire)
+}
+
+// multiStatementHandshake advertises CLIENT_MULTI_STATEMENTS in the handshake, its connection's
+// first write, as the wire library offers no way to. Drivers send several statements only if offered.
+type multiStatementHandshake struct {
+	net.Conn
+	written bool
+}
+
+func newMultiStatementHandshake(conn net.Conn) *multiStatementHandshake {
+	return &multiStatementHandshake{Conn: conn}
+}
+
+func (c *multiStatementHandshake) Write(data []byte) (n int, err error) {
+	if !c.written {
+		c.written = true
+		// The flag is bit 16, in the upper capability bytes 19 bytes past the server version's end.
+		if end := bytes.IndexByte(data[5:], 0); end >= 0 && 5+end+19 < len(data) {
+			data[5+end+19] |= byte(mysql.CLIENT_MULTI_STATEMENTS >> 16)
 		}
 	}
+	return errors.WithStack2(c.Conn.Write(data))
 }
 
 // offering reports whether the candidate still takes units, so reference replies
@@ -312,10 +325,10 @@ func (s *Server) offering() bool {
 	return !s.candidates.QuarantineStatus().Ok()
 }
 
-// command is what a normaliser sees of a text statement or database selection.
-func (s *Server) command(code byte, text string) normaliser.Command { //nolint:ireturn // Commands are a sum type.
+// commands is what a normaliser sees of a database selection, or of each statement of a text command.
+func (s *Server) commands(code byte, text string) []normaliser.Command {
 	if code == mysql.COM_INIT_DB {
-		return normaliser.UseDatabase{Name: text}
+		return []normaliser.Command{normaliser.UseDatabase{Name: text}}
 	}
 	return s.parser.Parse(text)
 }

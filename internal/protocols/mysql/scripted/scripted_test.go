@@ -380,7 +380,7 @@ func renamed(column normaliser.Column, table, name string) normaliser.Column {
 }
 
 func parse(sql string) normaliser.Command { //nolint:ireturn // Commands are a sum type.
-	return normaliser.NewParser().Parse(sql)
+	return normaliser.NewParser().Parse(sql)[0]
 }
 
 func newNormaliser(t *testing.T, script string) *scripted.Normaliser {

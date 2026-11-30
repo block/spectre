@@ -7,7 +7,7 @@ package normaliser
 import (
 	"context"
 	"fmt"
-	"slices"
+	"strings"
 	"sync"
 
 	. "github.com/alecthomas/types/optional"
@@ -69,11 +69,11 @@ type Command interface {
 	command()
 }
 
-// Query is a text statement, and what it parsed to: several statements when the
-// text holds several. A normaliser must not change them.
+// Query is one statement, as text and as what it parsed to. Text that holds several
+// statements is split into a Query for each. A normaliser must not change the statement.
 type Query struct {
-	SQL        string
-	Statements []ast.StmtNode
+	SQL       string
+	Statement ast.StmtNode
 }
 
 func (Query) command() {}
@@ -100,7 +100,7 @@ func SelectedDatabase(command Command) (database string, selects bool) {
 	case UseDatabase:
 		return command.Name, true
 	case Query:
-		if use, ok := command.Statements[0].(*ast.UseStmt); ok && len(command.Statements) == 1 {
+		if use, ok := command.Statement.(*ast.UseStmt); ok {
 			return use.DBName, true
 		}
 	case UnparsedQuery:
@@ -164,8 +164,8 @@ func NewParser() *Parser {
 	return &Parser{parsers: &sync.Pool{New: func() any { return parser.New() }}}
 }
 
-// Parse returns the Query that sql parses to, or an UnparsedQuery.
-func (p *Parser) Parse(sql string) Command { //nolint:ireturn // Commands are a sum type.
+// Parse returns a Query for each statement that sql holds, in order, or one UnparsedQuery.
+func (p *Parser) Parse(sql string) []Command {
 	sqlParser, ok := p.parsers.Get().(*parser.Parser)
 	if !ok {
 		sqlParser = parser.New()
@@ -174,10 +174,15 @@ func (p *Parser) Parse(sql string) Command { //nolint:ireturn // Commands are a 
 	statements, _, err := sqlParser.Parse(sql, "", "")
 	switch {
 	case err != nil:
-		return UnparsedQuery{SQL: sql, Reason: err.Error()}
+		return []Command{UnparsedQuery{SQL: sql, Reason: err.Error()}}
 	case len(statements) == 0:
-		return UnparsedQuery{SQL: sql, Reason: "no statement"}
+		return []Command{UnparsedQuery{SQL: sql, Reason: "no statement"}}
 	}
-	// The parser reuses the slice it returns for its next statement.
-	return Query{SQL: sql, Statements: slices.Clone(statements)}
+	commands := make([]Command, 0, len(statements))
+	for _, statement := range statements {
+		// A statement's text runs from the end of the one before, so it holds the spacing and separator between them.
+		text := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(statement.Text()), ";"))
+		commands = append(commands, Query{SQL: text, Statement: statement})
+	}
+	return commands
 }

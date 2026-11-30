@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/alecthomas/errors"
@@ -82,10 +83,10 @@ func (o *observer) received(data []byte) (offer Option[func()]) {
 	}
 	for {
 		payload, framed := o.framer.next()
-		reply := None[normaliser.Reply]()
+		results := None[[]normaliser.Reply]()
 		if framed {
 			var err error
-			if reply, err = reader.read(payload); err != nil {
+			if results, err = reader.read(payload); err != nil {
 				o.stop()
 				logger.FromContext(o.ctx).WarnContext(o.ctx, "MySQL reply is not offered", "event", logger.EventCorrelation, "reason", err)
 				return Some(o.follow(o.pending))
@@ -97,22 +98,22 @@ func (o *observer) received(data []byte) (offer Option[func()]) {
 		}
 		if !o.hold(reader.size() + o.framer.pending()) {
 			o.stop()
-			return Some(o.units(o.pending, normaliser.Rows{}, func(ctx context.Context, units []scopedUnit) {
+			return Some(o.units(o.pending, None[[]normaliser.Reply](), func(ctx context.Context, units []scopedUnit) {
 				o.server.exceed(ctx, units)
 			}))
 		}
-		finished, ok := reply.Get()
+		finished, ok := results.Get()
 		if !framed {
 			return None[func()]()
 		}
 		if !ok {
 			continue
 		}
-		// The saved reply takes over what the reply held once it is offered.
+		// The saved replies take over what the reply held once they are offered.
 		held := o.held
 		o.held = 0
 		o.stop()
-		return Some(o.units(o.pending, finished, func(ctx context.Context, units []scopedUnit) {
+		return Some(o.units(o.pending, Some(finished), func(ctx context.Context, units []scopedUnit) {
 			o.server.release(held)
 			o.server.offer(ctx, units)
 		}))
@@ -145,63 +146,121 @@ func (o *observer) stop() {
 	o.reading, o.framer, o.held = None[*replyReader](), newFramer(), 0
 }
 
-// units returns what turns a finished command into units, and hands them to use.
-// The relay queues it once the reference has the reply, so normalising never delays it.
-func (o *observer) units(sent sentCommand, reply normaliser.Reply,
+// units returns what turns a finished command into units for use, queued once the reference has the
+// reply so normalising never delays it. Without results, as beyond the budget, statements offer empty rows.
+func (o *observer) units(sent sentCommand, results Option[[]normaliser.Reply],
 	use func(ctx context.Context, units []scopedUnit),
 ) (deliver func()) {
 	return func() {
 		// A connection's offers run in order on one goroutine, so the session sees commands in order.
-		command := o.server.command(sent.code, sent.text)
+		commands := o.server.commands(sent.code, sent.text)
 		named, malformed := o.requestID(sent)
-		requestID, units, conflict := o.transactions.scope(command, named, func() []normaliser.Unit {
-			units, err := o.session.Reference(o.ctx, command, reply)
-			if err != nil {
-				logger.FromContext(o.ctx).WarnContext(o.ctx, "Reference command is not offered", "event", logger.EventCorrelation, "reason", err)
-				// use still gets no units, so the reply's hold on the budget is returned.
-				return nil
-			}
-			return units
-		})
-		route := unsupportedRoute
-		if len(units) > 0 {
-			route = units[0].Route
+		replies, read := results.Get()
+		if !read {
+			replies = slices.Repeat([]normaliser.Reply{normaliser.Rows{}}, len(commands))
 		}
-		if conflict != nil {
-			malformed = Some(conflict)
+		if !ranInOrder(commands, replies) {
+			// The results are not one for each statement that ran, such as those of a procedure.
+			o.followCommands(commands, named, malformed)
+			use(o.ctx, nil)
+			return
 		}
-		if !o.pairs(command, requestID, malformed, route) {
-			units = nil
+		units := []scopedUnit{}
+		for index, reply := range replies {
+			units = append(units, o.statementUnits(commands[index], reply, named, malformed)...)
 		}
 		use(o.ctx, units)
 	}
 }
 
+// ranInOrder reports whether replies are the results of the statements that ran: each statement's
+// in order, up to and including the first that failed.
+func ranInOrder(commands []normaliser.Command, replies []normaliser.Reply) bool {
+	if len(replies) == len(commands) {
+		return true
+	}
+	if len(replies) == 0 || len(replies) > len(commands) {
+		return false
+	}
+	_, failed := replies[len(replies)-1].(normaliser.Error)
+	return failed
+}
+
+// statementUnits returns the units that one statement and its result offer, if it is paired.
+func (o *observer) statementUnits(command normaliser.Command, reply normaliser.Reply, named Option[engine.RequestID],
+	malformed Option[error],
+) []scopedUnit {
+	kind, unsupported := classify(command)
+	route, pairs := unsupportedRoute, false
+	requestID, units, conflict := o.transactions.scope(command, named, func(inside bool, requestID Option[engine.RequestID]) []normaliser.Unit {
+		pairs = paired(kind, inside, requestID)
+		units, err := o.session.Reference(o.ctx, command, reply)
+		if err != nil {
+			logger.FromContext(o.ctx).WarnContext(o.ctx, "Reference command is not offered", "event", logger.EventCorrelation, "reason", err)
+			// use still gets no units, so the reply's hold on the budget is returned.
+			return nil
+		}
+		if len(units) > 0 {
+			route = units[0].Route
+		}
+		if !pairs {
+			// The session follows it, but it offers nothing, so it cannot open a transaction's pairing.
+			return nil
+		}
+		return units
+	})
+	switch {
+	case o.invalid(malformed, conflict, route):
+		return nil
+	case kind == unsupportedStatement:
+		o.server.unable(o.ctx, unsupportedRoute, unsupported)
+		return nil
+	case !pairs, !o.pairs(requestID, route):
+		return nil
+	}
+	return units
+}
+
 // follow returns what follows a command whose reply is not offered through the connection's transactions.
 func (o *observer) follow(sent sentCommand) (deliver func()) {
 	return func() {
-		command := o.server.command(sent.code, sent.text)
 		named, malformed := o.requestID(sent)
-		requestID, conflict := o.transactions.follow(command, named)
-		if conflict != nil {
-			malformed = Some(conflict)
-		}
-		o.pairs(command, requestID, malformed, unsupportedRoute)
+		o.followCommands(o.server.commands(sent.code, sent.text), named, malformed)
 	}
 }
 
-// pairs reports whether a command's units are paired. One whose request ID is invalid quarantines the candidate even
-// if it pairs nothing, and any other that pairs work but names no request does, as no candidate statement can pair with it.
-func (o *observer) pairs(command normaliser.Command, requestID Option[engine.RequestID], malformed Option[error],
-	route model.Route,
-) (paired bool) {
+// followCommands follows statements whose replies are not offered, and quarantines the candidate
+// for those it cannot answer: ones with an invalid request ID, unsupported ones, and paired ones that name no request.
+func (o *observer) followCommands(commands []normaliser.Command, named Option[engine.RequestID], malformed Option[error]) {
+	for _, command := range commands {
+		kind, unsupported := classify(command)
+		requestID, inside, conflict := o.transactions.follow(command, named)
+		switch {
+		case o.invalid(malformed, conflict, unsupportedRoute):
+		case kind == unsupportedStatement:
+			o.server.unable(o.ctx, unsupportedRoute, unsupported)
+		case paired(kind, inside, requestID):
+			o.pairs(requestID, unsupportedRoute)
+		}
+	}
+}
+
+// invalid reports whether a statement's request ID is malformed or conflicts with its transaction's. Either
+// quarantines the candidate even if the statement pairs nothing.
+func (o *observer) invalid(malformed Option[error], conflict error, route model.Route) bool {
+	if conflict != nil {
+		malformed = Some(conflict)
+	}
 	if invalid, ok := malformed.Get(); ok {
 		o.server.unpaired(o.ctx, route, invalid)
-		return false
+		return true
 	}
-	if pairsNothing(command, requestID) {
-		return false
-	}
+	return false
+}
+
+// pairs reports whether a paired statement names a request. One that names none quarantines
+// the candidate, because no candidate statement can pair with it.
+func (o *observer) pairs(requestID Option[engine.RequestID], route model.Route) (valid bool) {
 	if !requestID.Ok() {
 		o.server.unpaired(o.ctx, route, errors.New("reference statement carries no SPECTRE request ID"))
 		return false

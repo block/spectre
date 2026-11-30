@@ -56,9 +56,10 @@ const (
 		}
 	`
 
-	selectOrdersDigest = "SELECT `id` , `label` FROM `orders` WHERE `merchant_id` = ? ORDER BY `id`"
-	selectItemsDigest  = "SELECT `id` , `sku` , `quantity` FROM `items` WHERE `order_id` = ? ORDER BY `id`"
-	selectJoinDigest   = "SELECT `o` . `id` , `o` . `label` , `i` . `id` AS `item` , `i` . `sku` , `i` . `quantity` " +
+	selectMerchantOneOrders = "SELECT id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
+	selectOrdersDigest      = "SELECT `id` , `label` FROM `orders` WHERE `merchant_id` = ? ORDER BY `id`"
+	selectItemsDigest       = "SELECT `id` , `sku` , `quantity` FROM `items` WHERE `order_id` = ? ORDER BY `id`"
+	selectJoinDigest        = "SELECT `o` . `id` , `o` . `label` , `i` . `id` AS `item` , `i` . `sku` , `i` . `quantity` " +
 		"FROM `orders` `o` LEFT JOIN `items` `i` ON `i` . `order_id` = `o` . `id` WHERE `o` . `merchant_id` = ? ORDER BY `o` . `id` , `i` . `id`"
 
 	// Merchant 1's orders 7 and 9 have items; order 8 has none, so it has no totals.
@@ -152,6 +153,200 @@ func TestMySQLSetStatementsAreNotPaired(t *testing.T) {
 	m.ExpectCalls(it.Calls{merchantOneOrdersRoute: 1})
 }
 
+// Settings reads pair with nothing, so they need no request ID, and the reference's do not quarantine.
+func TestMySQLReferenceSettingsReadsAreNotPaired(t *testing.T) {
+	m := startOrdersMirror(t)
+
+	rows, err := m.MySQL().Reference.QueryContext(t.Context(), "SELECT @@session.transaction_isolation AS isolation, 1")
+	assert.NoError(t, err)
+	_, values := described(t, rows)
+	assert.Equal(t, [][]Option[string]{{Some("REPEATABLE-READ"), Some("1")}}, values)
+
+	m.Ingress.Get("/merchants/1/orders").ExpectStatus(http.StatusOK).ExpectBodyContains(merchantOneOrders)
+	m.ExpectCalls(it.Calls{merchantOneOrdersRoute: 1})
+}
+
+// The candidate's settings reads are not answered yet, because nothing knows its settings.
+func TestMySQLCandidateSettingsReadsQuarantine(t *testing.T) {
+	m := startOrdersMirror(t)
+
+	_, err := m.MySQL().Candidate.ExecContext(t.Context(), "SELECT @@session.transaction_isolation")
+	assert.Contains(t, err.Error(), "SPECTRE: settings reads are not supported")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "command", "settings reads are not supported"))
+}
+
+func TestMySQLUnsupportedStatementsQuarantine(t *testing.T) {
+	for name, test := range map[string]struct {
+		reference bool
+		statement string
+		detail    string
+	}{
+		"CandidateShowVariables": {statement: "SHOW VARIABLES LIKE 'sql_mode'", detail: "SHOW VARIABLES is not supported"},
+		"CandidatePrepare":       {statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: "prepared statements are not supported"},
+		"ReferencePrepare":       {reference: true, statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: "prepared statements are not supported"},
+		"ReferenceCommitAndChain": {
+			reference: true, statement: "COMMIT AND CHAIN", detail: "COMMIT AND CHAIN and COMMIT RELEASE are not supported",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t)
+
+			database := m.MySQL().Candidate
+			if test.reference {
+				database = m.MySQL().Reference
+			}
+			_, err := database.ExecContext(t.Context(), test.statement)
+			if test.reference {
+				assert.NoError(t, err)
+			} else {
+				assert.Contains(t, err.Error(), "SPECTRE: "+test.detail)
+			}
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "command", test.detail))
+		})
+	}
+}
+
+// Each statement of a command pairs on its own, so one side may send in one command what the
+// other sends in several, in another order.
+func TestMySQLStatementsOfOneCommandPairOnTheirOwn(t *testing.T) {
+	const selectSKU = "SELECT sku FROM items WHERE id = 3"
+	for name, test := range map[string]struct{ referenceTogether bool }{
+		"ReferenceTogether": {referenceTogether: true},
+		"CandidateTogether": {referenceTogether: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			together := func(database *sql.DB) [][][]Option[string] {
+				return resultSets(t, database, it.InTestRequest(selectMerchantOneOrders+"; "+selectSKU))
+			}
+			apart := func(database *sql.DB) [][][]Option[string] {
+				_, sku := queried(t, database, selectSKU)
+				_, orders := queried(t, database, selectMerchantOneOrders)
+				return [][][]Option[string]{orders, sku}
+			}
+			referenceSends, candidateSends := apart, together
+			if test.referenceTogether {
+				referenceSends, candidateSends = together, apart
+			}
+
+			expected := referenceSends(m.MySQL().Reference)
+			assert.Equal(t, [][][]Option[string]{
+				{{Some("7"), Some("A")}, {Some("8"), Some("B")}, {Some("9"), Some("C")}},
+				{{Some("pear")}},
+			}, expected)
+			assert.Equal(t, expected, candidateSends(m.MySQL().Candidate))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// The database runs no statement of a command after one that fails, and neither does the candidate.
+func TestMySQLStatementsAfterAFailedStatementDoNotRun(t *testing.T) {
+	const statements = "SELECT sku FROM items WHERE id = 3; SELECT id FROM missing; UPDATE items SET quantity = 9 WHERE id = 3"
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+
+	_, referenceErr := m.MySQL().Reference.ExecContext(t.Context(), it.InTestRequest(statements))
+	_, candidateErr := m.MySQL().Candidate.ExecContext(t.Context(), it.InTestRequest(statements))
+
+	assert.Error(t, referenceErr)
+	assert.EqualError(t, candidateErr, referenceErr.Error())
+	m.ExpectCalls(it.Calls{})
+	m.MySQL().ExpectStatements(map[string]uint64{
+		"SELECT `sku` FROM `items` WHERE `id` = ?": 1, "SELECT `id` FROM `missing`": 1,
+	})
+}
+
+// Rails sets a transaction's isolation and starts it in one command when the connection allows several
+// statements, and in two otherwise, where Spring turns autocommit off. Neither start is paired.
+func TestMySQLTransactionsPairHoweverTheyStart(t *testing.T) {
+	for name, test := range map[string]struct {
+		railsIsReference bool
+		combined         bool
+	}{
+		"RailsReferenceInOneCommand":  {railsIsReference: true, combined: true},
+		"RailsReferenceInTwoCommands": {railsIsReference: true},
+		"RailsCandidateInOneCommand":  {combined: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			connectRails, connectSpring := m.MySQL().ConnectCandidate, m.MySQL().ConnectReference
+			if test.railsIsReference {
+				connectRails, connectSpring = connectSpring, connectRails
+			}
+			railsConn := connectRails(func(conn *client.Conn) error {
+				if test.combined {
+					return conn.SetCapability(gomysql.CLIENT_MULTI_STATEMENTS)
+				}
+				return nil
+			})
+			springConn := connectSpring()
+			rails := func() [][]Option[string] { return railsOrders(t, railsConn, test.combined) }
+			spring := func() [][]Option[string] { return springOrders(t, springConn) }
+
+			reference, candidate := spring, rails
+			if test.railsIsReference {
+				reference, candidate = rails, spring
+			}
+			expected := reference()
+			assert.Equal(t, [][]Option[string]{{Some("7"), Some("A")}, {Some("8"), Some("B")}, {Some("9"), Some("C")}}, expected)
+			assert.Equal(t, expected, candidate())
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// railsOrders reads merchant one's orders in a READ COMMITTED transaction, as Rails starts one.
+func railsOrders(t *testing.T, conn *client.Conn, combined bool) [][]Option[string] {
+	t.Helper()
+	const isolation = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+	if combined {
+		_, err := conn.ExecuteMultiple(isolation+"; BEGIN", func(_ *gomysql.Result, err error) { assert.NoError(t, err) })
+		assert.NoError(t, err)
+	} else {
+		for _, statement := range []string{isolation, "BEGIN"} {
+			_, err := conn.Execute(statement)
+			assert.NoError(t, err)
+		}
+	}
+	orders, err := conn.Execute(it.InTestRequest(selectMerchantOneOrders))
+	assert.NoError(t, err)
+	_, err = conn.Execute("COMMIT")
+	assert.NoError(t, err)
+	return rowsOf(t, orders)
+}
+
+// springOrders reads merchant one's orders in a transaction, as Spring starts one.
+func springOrders(t *testing.T, conn *client.Conn) [][]Option[string] {
+	t.Helper()
+	var orders *gomysql.Result
+	for _, statement := range []string{"SET autocommit=0", it.InTestRequest(selectMerchantOneOrders), "COMMIT", "SET autocommit=1"} {
+		result, err := conn.Execute(statement)
+		assert.NoError(t, err)
+		if statement == it.InTestRequest(selectMerchantOneOrders) {
+			orders = result
+		}
+	}
+	return rowsOf(t, orders)
+}
+
+// The candidate refuses several statements in one command unless it asked to send them, as the database does.
+func TestMySQLCandidateSendsSeveralStatementsOnlyOnceTurnedOn(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	candidate := m.MySQL().ConnectCandidate()
+
+	_, err := candidate.Execute("SET @a = 1; SET @b = 2")
+	assert.Contains(t, err.Error(), "ERROR 1064")
+	assert.Equal(t, gomysql.EOF_HEADER, command(t, candidate, gomysql.COM_SET_OPTION, gomysql.MYSQL_OPTION_MULTI_STATEMENTS_ON, 0))
+	results := 0
+	_, err = candidate.ExecuteMultiple("SET @a = 1; SET @b = 2", func(_ *gomysql.Result, err error) {
+		assert.NoError(t, err)
+		results++
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, 2, results)
+	m.ExpectCalls(it.Calls{})
+}
+
 // The candidate reads another order's items than the reference read for the same request,
 // so egress reports how the two statements differ, without their values.
 func TestMySQLCandidateStatementWithOtherValuesDiverges(t *testing.T) {
@@ -229,13 +424,12 @@ func TestMySQLCandidateTransactionsReadTheirOwnReferenceTransaction(t *testing.T
 // A SET statement pairs with nothing, so when it starts a transaction's work, the transaction's
 // first paired statement still opens the transaction's pairing on both sides.
 func TestMySQLSetStatementsDoNotOpenTransactionsPairing(t *testing.T) {
-	const selectOrders = "SELECT id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
 	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
 	inTransaction := func(database *sql.DB) [][]Option[string] {
 		transaction := begin(t, database)
 		_, err := transaction.ExecContext(t.Context(), "SET @mark = 1")
 		assert.NoError(t, err)
-		_, orders := queried(t, transaction, selectOrders)
+		_, orders := queried(t, transaction, selectMerchantOneOrders)
 		commit(t, transaction)
 		return orders
 	}
@@ -247,18 +441,17 @@ func TestMySQLSetStatementsDoNotOpenTransactionsPairing(t *testing.T) {
 // The reference reads merchant 1's orders on their own, then in a transaction; the
 // candidate runs its transaction first, which still pairs with the reference's transaction.
 func TestMySQLCandidateTransactionsPairOnlyWithReferenceTransactions(t *testing.T) {
-	const selectOrders = "SELECT id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
 	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
 	inTransaction := func(database *sql.DB) {
 		transaction := begin(t, database)
-		queried(t, transaction, selectOrders)
+		queried(t, transaction, selectMerchantOneOrders)
 		commit(t, transaction)
 	}
 
-	queried(t, m.MySQL().Reference, selectOrders)
+	queried(t, m.MySQL().Reference, selectMerchantOneOrders)
 	inTransaction(m.MySQL().Reference)
 	inTransaction(m.MySQL().Candidate)
-	queried(t, m.MySQL().Candidate, selectOrders)
+	queried(t, m.MySQL().Candidate, selectMerchantOneOrders)
 
 	m.ExpectCalls(it.Calls{})
 }
@@ -283,8 +476,8 @@ func TestMySQLTransactionThatNamesAnotherRequestQuarantines(t *testing.T) {
 		statement string
 		route     string
 	}{
-		"Reference":    {statement: "SELECT 1", route: "SELECT"},
-		"Candidate":    {candidate: true, statement: "SELECT 1", route: "SELECT"},
+		"Reference":    {statement: "SELECT id FROM orders", route: "SELECT"},
+		"Candidate":    {candidate: true, statement: "SELECT id FROM orders", route: "SELECT"},
 		"ReferenceSet": {statement: "SET @other = 1", route: "SET"},
 		"CandidateSet": {candidate: true, statement: "SET @other = 1", route: "SET"},
 	} {
@@ -1098,6 +1291,14 @@ func described(t *testing.T, rows *sql.Rows) ([]columnType, [][]Option[string]) 
 		columns = append(columns, columnType{Name: column.Name(), Type: column.DatabaseTypeName(), Nullable: nullable,
 			Precision: precision, Scale: scale, Length: length})
 	}
+	return columns, values(t, rows)
+}
+
+// values reads every row of the current result of rows as text.
+func values(t *testing.T, rows *sql.Rows) [][]Option[string] {
+	t.Helper()
+	types, err := rows.ColumnTypes()
+	assert.NoError(t, err)
 	read := [][]Option[string]{}
 	for rows.Next() {
 		values := make([]sql.NullString, len(types))
@@ -1117,7 +1318,7 @@ func described(t *testing.T, rows *sql.Rows) ([]columnType, [][]Option[string]) 
 		read = append(read, row)
 	}
 	assert.NoError(t, rows.Err())
-	return columns, read
+	return read
 }
 
 // orderTotal is how many items an order has, and their total quantity.
@@ -1190,7 +1391,7 @@ func totalsGroupedInSQL(ctx context.Context, database *sql.DB, tag func(statemen
 	return totals, errors.Wrap(rows.Err(), "read totals")
 }
 
-// selectOrders selects the orders, then the items of each order with a statement of its own.
+// selectMerchantOneOrders selects the orders, then the items of each order with a statement of its own.
 func selectOrders(ctx context.Context, database *sql.DB, tag func(statement string) string, merchant int64) ([]order, error) {
 	rows, err := database.QueryContext(ctx, tag("SELECT id, label FROM orders WHERE merchant_id = ? ORDER BY id"), merchant)
 	if err != nil {
@@ -1236,6 +1437,39 @@ func selectItemsOf(ctx context.Context, database *sql.DB, tag func(statement str
 		items = append(items, read)
 	}
 	return items, errors.Wrap(rows.Err(), "read items")
+}
+
+// resultSets returns the rows of each result of a command of several statements.
+func resultSets(t *testing.T, database *sql.DB, statements string) [][][]Option[string] {
+	t.Helper()
+	rows, err := database.QueryContext(t.Context(), statements)
+	assert.NoError(t, err)
+	defer rows.Close()
+	sets := [][][]Option[string]{}
+	for {
+		sets = append(sets, values(t, rows))
+		if !rows.NextResultSet() {
+			break
+		}
+	}
+	assert.NoError(t, rows.Err())
+	return sets
+}
+
+// rowsOf returns a protocol result's rows as text.
+func rowsOf(t *testing.T, result *gomysql.Result) [][]Option[string] {
+	t.Helper()
+	values := [][]Option[string]{}
+	for row := range result.RowNumber() {
+		line := []Option[string]{}
+		for column := range result.ColumnNumber() {
+			text, err := result.GetString(row, column)
+			assert.NoError(t, err)
+			line = append(line, Some(text))
+		}
+		values = append(values, line)
+	}
+	return values
 }
 
 // command sends a command without a statement on conn, and returns the first byte of the reply.

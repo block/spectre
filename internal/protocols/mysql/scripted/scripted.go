@@ -207,16 +207,16 @@ type matched struct {
 	values []normaliser.Value
 }
 
-// match reads a command that is one SELECT statement, which may match a pattern.
+// match reads a command that is a SELECT statement, which may match a pattern.
 func (s *session) match(command normaliser.Command) (matched, bool) {
 	query, ok := command.(normaliser.Query)
-	if !ok || len(query.Statements) != 1 || len(s.rules) == 0 {
+	if !ok || len(s.rules) == 0 {
 		return matched{}, false
 	}
-	if _, selects := query.Statements[0].(*ast.SelectStmt); !selects {
+	if _, selects := query.Statement.(*ast.SelectStmt); !selects {
 		return matched{}, false
 	}
-	return matched{digest: digest(query.SQL), values: valuesOf(query.Statements[0])}, true
+	return matched{digest: digest(query.SQL), values: valuesOf(query.Statement)}, true
 }
 
 // rowlessError carries a claimed reply that has no rows for the script to combine.
