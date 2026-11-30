@@ -67,7 +67,7 @@ func TestDecode(t *testing.T) {
 		"NestedObjects":      {declared: rootType, data: `{"name":"a","nick":null,"items":[{"id":"1"}],"child":null,"byKey":{"k":null}}`, want: `{"byKey":{"k":null},"child":null,"items":[{"id":"1"}],"name":"a","nick":null}`},
 		"RepeatedKeyLastWon": {declared: schema.MapType{Element: schema.NumberType{}}, data: `{"a":1,"a":2}`, want: `{"a":2}`},
 		"BigInt":             {declared: schema.BigIntType{}, data: `12345678901234567890123`, want: `12345678901234567890123`},
-		"BigIntExponent":     {declared: schema.BigIntType{}, data: `1.5e3`, want: `1500`},
+		"BigIntNegative":     {declared: schema.BigIntType{}, data: `-5`, want: `-5`},
 		"BigIntBeyondFloat":  {declared: schema.BigIntType{}, data: beyondFloat, want: beyondFloat},
 		"UnknownBeyondFloat": {declared: schema.UnknownType{}, data: "[-" + beyondFloat + "]", want: "[-" + beyondFloat + "]"},
 		"UnionMember":        {declared: shapeType, data: `{"side":2,"kind":"square"}`, want: `{"kind":"square","side":2}`},
@@ -112,6 +112,9 @@ func TestDecodeRejects(t *testing.T) {
 		"ObjectNotObject":    {declared: rootType, data: `[]`, error: `$: expected m.Root, found an array`},
 		"BigIntFraction":     {declared: schema.BigIntType{}, data: `1.5`, error: `$: value is not an integer`},
 		"BigIntString":       {declared: schema.BigIntType{}, data: `"1"`, error: `$: expected bigint, found a string`},
+		"BigIntExponent":     {declared: schema.BigIntType{}, data: `1.5e3`, error: `$: value is not an integer`},
+		"BigIntDecimalPoint": {declared: schema.BigIntType{}, data: `1000.0`, error: `$: value is not an integer`},
+		"BigIntTinyExponent": {declared: schema.BigIntType{}, data: `1e-999999`, error: `$: value is not an integer`},
 		"UnionNoMember":      {declared: shapeType, data: `{"kind":"triangle"}`, error: `$: field "kind" does not name a member of m.Circle | m.Square`},
 		"UnionDiscriminant":  {declared: shapeType, data: `{"radius":1}`, error: `$: field "kind" of m.Circle | m.Square is missing or not a string`},
 		"UnionMemberFields":  {declared: shapeType, data: `{"kind":"circle","side":1}`, error: `$: type "m.Circle" has a field it does not declare`},
@@ -291,6 +294,8 @@ func TestEqualIgnoresTypes(t *testing.T) {
 		"BigIntAndNumber":    {left: decoded(schema.BigIntType{}, `3`), right: number(3), equal: true},
 		"BigIntBeyondFloat":  {left: decoded(schema.BigIntType{}, `9007199254740993`), right: decoded(schema.NumberType{}, `9007199254740992`)},
 		"DifferentBigInts":   {left: decoded(schema.BigIntType{}, `1`), right: decoded(schema.BigIntType{}, `2`)},
+		"TinyNumber":         {left: decoded(schema.NumberType{}, `1e-1000001`), right: decoded(schema.BigIntType{}, `0`)},
+		"NumberWithExponent": {left: decoded(schema.NumberType{}, `1e3`), right: decoded(schema.BigIntType{}, `1000`)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, test.equal, test.left.Equal(test.right))

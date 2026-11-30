@@ -307,11 +307,11 @@ func assignBigInt(slot Type, value Value, path string) (Value, error) {
 	case BigIntValue:
 		return BigIntValue{declared: slot, integer: number.integer}, nil
 	case NumberValue:
-		exact := number.exact()
-		if !exact.IsInt() {
+		integer, ok := number.integer()
+		if !ok {
 			return nil, errors.Errorf("%s: value is not an integer", path)
 		}
-		return BigIntValue{declared: slot, integer: new(big.Int).Set(exact.Num())}, nil
+		return BigIntValue{declared: slot, integer: integer}, nil
 	case NullValue, StringValue, BooleanValue, ListValue, ObjectValue:
 	}
 	return nil, mismatch(slot, value, path)
@@ -471,18 +471,24 @@ func (v NumberValue) Equal(other Value) bool {
 	case NumberValue:
 		return v.number == other.number
 	case BigIntValue:
-		return v.exact().Cmp(new(big.Rat).SetInt(other.Int())) == 0
+		integer, ok := v.integer()
+		return ok && integer.Cmp(other.Int()) == 0
 	case NullValue, StringValue, BooleanValue, ListValue, ObjectValue:
 	}
 	return false
 }
 
-// exact returns the number as its literal states it, or as its float when it has none.
-func (v NumberValue) exact() *big.Rat {
-	if exact, ok := new(big.Rat).SetString(v.literal); ok {
-		return exact
+// integer returns the number if it is an integer. A decoded number must be written as plain
+// digits, so a short literal with a large exponent cannot make reading it expensive.
+func (v NumberValue) integer() (integer *big.Int, ok bool) {
+	if v.literal != "" {
+		return new(big.Int).SetString(v.literal, 10)
 	}
-	return new(big.Rat).SetFloat64(v.number)
+	exact := new(big.Rat).SetFloat64(v.number)
+	if !exact.IsInt() {
+		return nil, false
+	}
+	return new(big.Int).Set(exact.Num()), true
 }
 
 // MarshalJSON encodes the number.

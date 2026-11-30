@@ -715,8 +715,8 @@ declare module "processing_fees" {
 
 A `bigint` member holds a JSON number that is an integer of any size. SPECTRE keeps
 it exact, and scripts receive it as a JavaScript `BigInt`. A script may return a
-`BigInt` wherever JSON allows a number. An integer beyond the range of a `number`
-must be written as plain digits, without an exponent.
+`BigInt` wherever JSON allows a number. A `bigint` must be written as plain
+digits, without a decimal point or an exponent.
 
 A union of object types names each member by its interface or alias. The members
 must share a required member of string literals that no two members share, such as
