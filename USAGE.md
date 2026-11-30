@@ -413,10 +413,15 @@ unchanged, and ignores it.
 A transaction belongs to one request. A statement without a request ID that runs
 inside a transaction belongs to the request that the transaction's other
 statements name, so a `COMMIT` or `ROLLBACK` that a driver sends itself still
-pairs. Whether statements run in a transaction is still compared, because the
-first paired statement of a transaction pairs only with the first of another. A
-statement that names another request than the rest of its transaction, as one
-left open on a pooled connection would, quarantines the candidate as `pairing`.
+pairs. A `COMMIT` or `ROLLBACK` that ends a transaction in which no statement
+named a request, or that runs outside any transaction, is not paired and needs
+no ID, so a driver can end an empty transaction itself. Work in such a
+transaction on either side still goes unmatched. Whether statements run in a
+transaction is still compared, because the first paired statement of a
+transaction pairs only with the first of another. A statement that names
+another request than the rest of its transaction, as one left open on a pooled
+connection would, quarantines the candidate as `pairing`, even a `SET`
+statement.
 A connection reset, which a pool may send between requests, ends
 the connection's transaction and turns autocommit back on, so a statement after
 it never takes the ID of a statement before it.
@@ -425,8 +430,9 @@ A candidate statement without a request ID gets an error and quarantines the
 candidate as `pairing`, as does one whose ID is malformed or that names
 different IDs. A reference statement without a valid request ID still reaches
 the server, but no candidate statement can pair with it, so it quarantines the
-candidate as `pairing` too. Only `SET` statements, transaction starts and
-database selections need no ID.
+candidate as `pairing` too. Only `SET` statements, transaction starts, endings
+of transactions that belong to no request, and database selections need no ID.
+A malformed ID quarantines the candidate even on one of these.
 
 Each reference statement answers one candidate statement of the same request.
 A candidate statement that no reference statement matches within

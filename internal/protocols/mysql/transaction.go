@@ -168,14 +168,15 @@ func (r *referenceTransactions) follow(command normaliser.Command, named Option[
 }
 
 // scope follows a command, and returns its request and its units keyed by their request and transaction, or why it
-// has no request. The transaction's first unit pairs with any transaction's first, and names it to the candidate that claims it.
+// has no request. The transaction's first paired unit pairs with any transaction's first, and names it to the candidate.
 func (r *referenceTransactions) scope(command normaliser.Command, named Option[engine.RequestID],
 	units func() []normaliser.Unit,
 ) (Option[engine.RequestID], []scopedUnit, error) {
 	started, inside, requestID, err := r.transactions.next(command, named)
 	offered := units()
 	scoped := make([]scopedUnit, 0, len(offered))
-	if !inside {
+	// Units that pair nothing are never offered, so they must not open the transaction's pairing.
+	if !inside || pairsNothing(command, requestID) {
 		for _, unit := range offered {
 			scoped = append(scoped, scopedUnit{Unit: unit, requestID: requestID, pairing: pairing{Key: unit.Key}})
 		}

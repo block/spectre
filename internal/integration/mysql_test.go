@@ -263,22 +263,43 @@ func TestMySQLCandidateTransactionsPairOnlyWithReferenceTransactions(t *testing.
 	m.ExpectCalls(it.Calls{})
 }
 
+// A driver ends a transaction that did no work without naming a request, so the ending pairs nothing on either side.
+func TestMySQLEmptyTransactionsPairNothing(t *testing.T) {
+	for name, end := range map[string]func(transaction *sql.Tx) error{"Commit": (*sql.Tx).Commit, "Rollback": (*sql.Tx).Rollback} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			assert.NoError(t, end(begin(t, m.MySQL().Reference)))
+			assert.NoError(t, end(begin(t, m.MySQL().Candidate)))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
 // A transaction belongs to one request, so a statement in it that names another quarantines the candidate,
-// whichever side sends it. A SET statement names the transaction's request without being paired.
+// whichever side sends it and even if it pairs nothing. A SET statement names the transaction's request without being paired.
 func TestMySQLTransactionThatNamesAnotherRequestQuarantines(t *testing.T) {
-	for name, candidate := range map[string]bool{"Reference": false, "Candidate": true} {
+	for name, test := range map[string]struct {
+		candidate bool
+		statement string
+		route     string
+	}{
+		"Reference":    {statement: "SELECT 1", route: "SELECT"},
+		"Candidate":    {candidate: true, statement: "SELECT 1", route: "SELECT"},
+		"ReferenceSet": {statement: "SET @other = 1", route: "SET"},
+		"CandidateSet": {candidate: true, statement: "SET @other = 1", route: "SET"},
+	} {
 		t.Run(name, func(t *testing.T) {
 			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
 			database := m.MySQL().Reference
-			if candidate {
+			if test.candidate {
 				database = m.MySQL().Candidate
 			}
 			transaction := begin(t, database)
 			_, err := transaction.ExecContext(t.Context(), it.InTestRequest("SET @mark = 1"))
 			assert.NoError(t, err)
-			_, err = transaction.ExecContext(t.Context(), it.InRequest(typeid.Must(typeid.New[engine.RequestID]()), "SELECT 1"))
-			assert.Equal(t, candidate, err != nil)
-			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, "SELECT", "transaction carries conflicting SPECTRE request IDs"))
+			_, err = transaction.ExecContext(t.Context(), it.InRequest(typeid.Must(typeid.New[engine.RequestID]()), test.statement))
+			assert.Equal(t, test.candidate, err != nil)
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, test.route, "transaction carries conflicting SPECTRE request IDs"))
 		})
 	}
 }

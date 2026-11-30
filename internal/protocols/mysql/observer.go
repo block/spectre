@@ -161,10 +161,6 @@ func (o *observer) units(sent sentCommand, reply normaliser.Reply,
 				// use still gets no units, so the reply's hold on the budget is returned.
 				return nil
 			}
-			if sessionCommand(command) {
-				// The session follows it, but it offers nothing, so it cannot open a transaction's pairing.
-				return nil
-			}
 			return units
 		})
 		route := unsupportedRoute
@@ -194,16 +190,16 @@ func (o *observer) follow(sent sentCommand) (deliver func()) {
 	}
 }
 
-// pairs reports whether a command's units are paired. Commands that change session state never are, and any
-// other that names no valid request quarantines the candidate, because no candidate statement can pair with it.
+// pairs reports whether a command's units are paired. One whose request ID is invalid quarantines the candidate even
+// if it pairs nothing, and any other that pairs work but names no request does, as no candidate statement can pair with it.
 func (o *observer) pairs(command normaliser.Command, requestID Option[engine.RequestID], malformed Option[error],
 	route model.Route,
 ) (paired bool) {
-	if sessionCommand(command) {
-		return false
-	}
 	if invalid, ok := malformed.Get(); ok {
 		o.server.unpaired(o.ctx, route, invalid)
+		return false
+	}
+	if pairsNothing(command, requestID) {
 		return false
 	}
 	if !requestID.Ok() {

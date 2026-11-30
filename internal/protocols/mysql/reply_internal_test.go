@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"strings"
 	"testing"
 
 	"github.com/alecthomas/assert/v2"
@@ -163,6 +164,12 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyChangeSessionState(t 
 			expected: Some(egressReason(model.QuarantineUnable, "command", "prepared statements are not supported")),
 		},
 		"Set": {command: mysql.COM_QUERY, text: "SET time_zone = '+00:00'; SET @mark = 1", expected: None[model.QuarantineReason]()},
+		"SetMalformed": {
+			command: mysql.COM_QUERY, text: "SET @mark = 1 /* srid_nonsense */",
+			expected: Some(egressReason(model.QuarantinePairing, "SET", "statement carries a malformed SPECTRE request ID")),
+		},
+		// Drivers end transactions themselves, so one outside any transaction carries no request ID.
+		"Rollback": {command: mysql.COM_QUERY, text: "ROLLBACK", expected: None[model.QuarantineReason]()},
 		// Drivers start transactions themselves, so they carry no request ID.
 		"Begin":            {command: mysql.COM_QUERY, text: "BEGIN", expected: None[model.QuarantineReason]()},
 		"StartTransaction": {command: mysql.COM_QUERY, text: "START TRANSACTION READ ONLY", expected: None[model.QuarantineReason]()},
@@ -185,6 +192,61 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyChangeSessionState(t 
 			}
 			assert.Equal(t, test.expected, reason)
 			assert.True(t, budget.Reserve(budget.Limit()))
+		})
+	}
+}
+
+// A transaction's ending pairs only when the transaction belongs to a request, so a driver can end an empty one
+// without an ID. A statement in a transaction that names another request quarantines, even if it pairs nothing.
+func TestReferenceTransactionsPairByTheirRequest(t *testing.T) {
+	requestID := typeid.Must(typeid.New[engine.RequestID]())
+	named := " /* " + requestID.String() + " */"
+	other := " /* " + typeid.Must(typeid.New[engine.RequestID]()).String() + " */"
+	for name, test := range map[string]struct {
+		statements         []string
+		expectedRequests   []Option[engine.RequestID]
+		expectedQuarantine Option[model.QuarantineReason]
+	}{
+		"EmptyCommit":   {statements: []string{"BEGIN", "COMMIT"}},
+		"EmptyRollback": {statements: []string{"START TRANSACTION", "ROLLBACK"}},
+		"EmptyAutocommitOff": {
+			statements: []string{"SET autocommit = 0", "SET @mark = 1", "COMMIT"},
+		},
+		"Commit": {
+			statements:       []string{"BEGIN", "SELECT id, sku FROM items" + named, "COMMIT"},
+			expectedRequests: []Option[engine.RequestID]{Some(requestID), Some(requestID)},
+		},
+		"RollbackToSavepoint": {
+			statements:         []string{"BEGIN", "ROLLBACK TO SAVEPOINT mark"},
+			expectedQuarantine: Some(egressReason(model.QuarantinePairing, "ROLLBACK", "reference statement carries no SPECTRE request ID")),
+		},
+		"SetOfAnotherRequest": {
+			statements:         []string{"BEGIN", "SELECT id, sku FROM items" + named, "SET @mark = 1" + other},
+			expectedRequests:   []Option[engine.RequestID]{Some(requestID)},
+			expectedQuarantine: Some(egressReason(model.QuarantinePairing, "SET", "transaction carries conflicting SPECTRE request IDs")),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := budgetedServer()
+			reference := &recordingAcceptor{}
+			server.reference = reference
+			observer := newObserver(t.Context(), server, exact.New().NewSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+
+			for _, statement := range test.statements {
+				observer.sent(append([]byte{mysql.COM_QUERY}, statement...), true)
+				reply := frame(1, ok(0, 0, mysql.SERVER_STATUS_IN_TRANS, 0))
+				if strings.HasPrefix(statement, "SELECT") {
+					reply = packetsOf(items, mysql.SERVER_STATUS_IN_TRANS, true)
+				}
+				receive(observer, reply)
+			}
+
+			assert.Equal(t, test.expectedRequests, reference.requests)
+			reason := None[model.QuarantineReason]()
+			if quarantine, ok := server.candidates.QuarantineStatus().Get(); ok {
+				reason = Some(quarantine.Reason)
+			}
+			assert.Equal(t, test.expectedQuarantine, reason)
 		})
 	}
 }
