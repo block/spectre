@@ -50,7 +50,7 @@ func (o *observer) sent(payload []byte, whole bool) {
 		return
 	}
 	switch payload[0] {
-	case mysql.COM_QUERY, mysql.COM_INIT_DB:
+	case mysql.COM_QUERY, mysql.COM_INIT_DB, mysql.COM_RESET_CONNECTION:
 		o.reading, o.pending = Some(newReplyReader(o.capability)), sentCommand{code: payload[0], text: string(payload[1:])}
 	case mysql.COM_STMT_PREPARE, mysql.COM_STMT_EXECUTE:
 		// The candidate cannot send prepared statements, so the reference's would never be matched.
@@ -68,6 +68,18 @@ func (o *observer) received(data []byte) (offer Option[func()]) {
 		return None[func()]()
 	}
 	o.framer.write(data)
+	if o.pending.code == mysql.COM_RESET_CONNECTION {
+		// The database accepts a reset with one OK packet, after which the connection has no transaction.
+		payload, framed := o.framer.next()
+		if !framed {
+			return None[func()]()
+		}
+		o.stop()
+		if len(payload) == 0 || payload[0] != mysql.OK_HEADER {
+			return None[func()]()
+		}
+		return Some(o.transactions.reset)
+	}
 	for {
 		payload, framed := o.framer.next()
 		reply := None[normaliser.Reply]()
@@ -142,15 +154,11 @@ func (o *observer) units(sent sentCommand, reply normaliser.Reply,
 		// A connection's offers run in order on one goroutine, so the session sees commands in order.
 		command := o.server.command(sent.code, sent.text)
 		named, malformed := o.requestID(sent)
-		requestID, units := o.transactions.scope(command, named, func() []normaliser.Unit {
+		requestID, units, conflict := o.transactions.scope(command, named, func() []normaliser.Unit {
 			units, err := o.session.Reference(o.ctx, command, reply)
 			if err != nil {
 				logger.FromContext(o.ctx).WarnContext(o.ctx, "Reference command is not offered", "event", logger.EventCorrelation, "reason", err)
 				// use still gets no units, so the reply's hold on the budget is returned.
-				return nil
-			}
-			if sessionCommand(command) {
-				// The session follows it, but it offers nothing, so it cannot open a transaction's pairing.
 				return nil
 			}
 			return units
@@ -158,6 +166,9 @@ func (o *observer) units(sent sentCommand, reply normaliser.Reply,
 		route := unsupportedRoute
 		if len(units) > 0 {
 			route = units[0].Route
+		}
+		if conflict != nil {
+			malformed = Some(conflict)
 		}
 		if !o.pairs(command, requestID, malformed, route) {
 			units = nil
@@ -171,20 +182,24 @@ func (o *observer) follow(sent sentCommand) (deliver func()) {
 	return func() {
 		command := o.server.command(sent.code, sent.text)
 		named, malformed := o.requestID(sent)
-		o.pairs(command, o.transactions.follow(command, named), malformed, unsupportedRoute)
+		requestID, conflict := o.transactions.follow(command, named)
+		if conflict != nil {
+			malformed = Some(conflict)
+		}
+		o.pairs(command, requestID, malformed, unsupportedRoute)
 	}
 }
 
-// pairs reports whether a command's units are paired. Commands that change session state never are, and any
-// other that names no valid request quarantines the candidate, because no candidate statement can pair with it.
+// pairs reports whether a command's units are paired. One whose request ID is invalid quarantines the candidate even
+// if it pairs nothing, and any other that pairs work but names no request does, as no candidate statement can pair with it.
 func (o *observer) pairs(command normaliser.Command, requestID Option[engine.RequestID], malformed Option[error],
 	route model.Route,
 ) (paired bool) {
-	if sessionCommand(command) {
-		return false
-	}
 	if invalid, ok := malformed.Get(); ok {
 		o.server.unpaired(o.ctx, route, invalid)
+		return false
+	}
+	if pairsNothing(command, requestID) {
 		return false
 	}
 	if !requestID.Ok() {

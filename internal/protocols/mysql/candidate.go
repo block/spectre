@@ -95,15 +95,17 @@ func (c *candidateConn) answer(command normaliser.Command, named Option[engine.R
 			saved.Release()
 		}
 	}()
-	c.transactions.next(command, named)
+	if conflict := c.transactions.next(command, named); conflict != nil {
+		malformed = Some(conflict)
+	}
 	reply, err := c.session.Candidate(ctx, command, func(ctx context.Context, route model.Route, key normaliser.Key) (normaliser.Reply, error) {
-		if sessionCommand(command) {
-			// The reference's SET statements are never offered, so the proxy accepts the candidate's.
-			return normaliser.OK{}, nil
-		}
 		if invalid, ok := malformed.Get(); ok {
 			c.server.unpaired(ctx, route, invalid)
 			return nil, errors.WithStack(invalid)
+		}
+		if pairsNothing(command, c.transactions.requestID()) {
+			// The reference never offers such commands, so the proxy accepts the candidate's.
+			return normaliser.OK{}, nil
 		}
 		saved, err := c.server.claim(ctx, &claimed, c.transactions.requestID(), route, c.transactions.key(key))
 		if err != nil {

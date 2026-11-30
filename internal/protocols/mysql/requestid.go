@@ -12,9 +12,9 @@ import (
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 )
 
-// sessionCommand reports whether a command only changes session state: it selects a database, or
-// holds only SET statements. Neither is paired, so neither needs a request ID.
-func sessionCommand(command normaliser.Command) bool {
+// pairsNothing reports whether a command of requestID does no work to pair: it selects a database, or holds only SET
+// statements, transaction starts, and endings of a transaction of no request. Drivers send these without an ID.
+func pairsNothing(command normaliser.Command, requestID Option[engine.RequestID]) bool {
 	if _, selects := normaliser.SelectedDatabase(command); selects {
 		return true
 	}
@@ -23,7 +23,18 @@ func sessionCommand(command normaliser.Command) bool {
 		return false
 	}
 	for _, statement := range query.Statements {
-		if _, set := statement.(*ast.SetStmt); !set {
+		switch statement := statement.(type) {
+		case *ast.SetStmt, *ast.BeginStmt:
+		case *ast.CommitStmt:
+			if requestID.Ok() {
+				return false
+			}
+		case *ast.RollbackStmt:
+			// A rollback to a savepoint leaves the transaction open, so it is work in it, not its ending.
+			if requestID.Ok() || statement.SavepointName != "" {
+				return false
+			}
+		default:
 			return false
 		}
 	}

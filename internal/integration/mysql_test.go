@@ -18,7 +18,9 @@ import (
 	. "github.com/alecthomas/types/optional"
 	"github.com/go-mysql-org/go-mysql/client"
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
+	"go.jetify.com/typeid"
 
+	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/integration/it"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
@@ -196,7 +198,7 @@ func TestMySQLCandidateWritesReplayTheReferenceReplies(t *testing.T) {
 func TestMySQLCandidateTransactionsReadTheirOwnReferenceTransaction(t *testing.T) {
 	const selectOrders = "SELECT id, label FROM orders WHERE merchant_id = 3 ORDER BY id"
 	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
-	insert := func(transaction *sql.Conn, id int, label string) {
+	insert := func(transaction *sql.Tx, id int, label string) {
 		_, err := transaction.ExecContext(t.Context(), it.InTestRequest("INSERT INTO orders (id, merchant_id, label) VALUES (?, 3, ?)"), id, label)
 		assert.NoError(t, err)
 	}
@@ -258,6 +260,94 @@ func TestMySQLCandidateTransactionsPairOnlyWithReferenceTransactions(t *testing.
 	inTransaction(m.MySQL().Candidate)
 	queried(t, m.MySQL().Candidate, selectOrders)
 
+	m.ExpectCalls(it.Calls{})
+}
+
+// A driver ends a transaction that did no work without naming a request, so the ending pairs nothing on either side.
+func TestMySQLEmptyTransactionsPairNothing(t *testing.T) {
+	for name, end := range map[string]func(transaction *sql.Tx) error{"Commit": (*sql.Tx).Commit, "Rollback": (*sql.Tx).Rollback} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			assert.NoError(t, end(begin(t, m.MySQL().Reference)))
+			assert.NoError(t, end(begin(t, m.MySQL().Candidate)))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// A transaction belongs to one request, so a statement in it that names another quarantines the candidate,
+// whichever side sends it and even if it pairs nothing. A SET statement names the transaction's request without being paired.
+func TestMySQLTransactionThatNamesAnotherRequestQuarantines(t *testing.T) {
+	for name, test := range map[string]struct {
+		candidate bool
+		statement string
+		route     string
+	}{
+		"Reference":    {statement: "SELECT 1", route: "SELECT"},
+		"Candidate":    {candidate: true, statement: "SELECT 1", route: "SELECT"},
+		"ReferenceSet": {statement: "SET @other = 1", route: "SET"},
+		"CandidateSet": {candidate: true, statement: "SET @other = 1", route: "SET"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			database := m.MySQL().Reference
+			if test.candidate {
+				database = m.MySQL().Candidate
+			}
+			transaction := begin(t, database)
+			_, err := transaction.ExecContext(t.Context(), it.InTestRequest("SET @mark = 1"))
+			assert.NoError(t, err)
+			_, err = transaction.ExecContext(t.Context(), it.InRequest(typeid.Must(typeid.New[engine.RequestID]()), test.statement))
+			assert.Equal(t, test.candidate, err != nil)
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, test.route, "transaction carries conflicting SPECTRE request IDs"))
+		})
+	}
+}
+
+// A shadowed run's ID is the request ID of all of its work, as one that ingress gives is, so the
+// statements each side runs for the run pair with each other.
+func TestMySQLStatementsOfARunPairByItsRequestID(t *testing.T) {
+	const selectOrders = "SELECT id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService), it.Events(), it.Scripts(`
+		import { ingress } from "spectre";
+
+		ingress.event("jobs/refresh-orders").triggers();
+	`))
+	runs := m.Events().Receive()
+	requestID := m.Events().Start("jobs/refresh-orders")
+	assert.Equal(t, requestID.String(), it.NextRun(t, runs).GetRunId())
+	inRun := func(database *sql.DB) [][]Option[string] {
+		rows, err := database.QueryContext(t.Context(), it.InRequest(requestID, selectOrders))
+		assert.NoError(t, err)
+		_, orders := described(t, rows)
+		return orders
+	}
+
+	assert.Equal(t, inRun(m.MySQL().Reference), inRun(m.MySQL().Candidate))
+	m.ExpectCalls(it.Calls{})
+}
+
+// A pool resets the reference's connection between requests, which ends its transaction and turns
+// autocommit back on, so the statement after the reset pairs outside any transaction, as the candidate's does.
+func TestMySQLReferenceConnectionResetEndsItsTransaction(t *testing.T) {
+	const selectOrders = "SELECT id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	reference := m.MySQL().ConnectReference()
+	_, err := reference.Execute("SET autocommit = 0")
+	assert.NoError(t, err)
+	_, err = reference.Execute(it.InTestRequest(selectOrders))
+	assert.NoError(t, err)
+	assert.Equal(t, gomysql.OK_HEADER, command(t, reference, gomysql.COM_RESET_CONNECTION))
+	_, err = reference.Execute(it.InTestRequest(selectOrders))
+	assert.NoError(t, err)
+
+	transaction, err := m.MySQL().Candidate.Conn(t.Context())
+	assert.NoError(t, err)
+	t.Cleanup(func() { _ = transaction.Close() })
+	_, err = transaction.ExecContext(t.Context(), "SET autocommit = 0")
+	assert.NoError(t, err)
+	queried(t, transaction, selectOrders)
+	queried(t, m.MySQL().Candidate, selectOrders)
 	m.ExpectCalls(it.Calls{})
 }
 
@@ -828,47 +918,38 @@ func startOrdersMirror(t *testing.T, settings ...it.Setting) *it.Mirror {
 }
 
 // addItem adds an item to order 8 in a transaction of the test's mirrored request, and returns
-// the rows it added. Its COMMIT names no request, as one a driver sends itself does.
+// the rows it added. The driver starts and commits the transaction without naming a request.
 func addItem(ctx context.Context, database *sql.DB) (int64, error) {
-	conn, err := database.Conn(ctx)
+	transaction, err := database.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, errors.Wrap(err, "connect")
-	}
-	defer conn.Close()
-	// The driver's own START TRANSACTION would name no request, so the test sends its own.
-	if _, err := conn.ExecContext(ctx, it.InTestRequest("START TRANSACTION")); err != nil {
 		return 0, errors.Wrap(err, "begin")
 	}
-	result, err := conn.ExecContext(ctx, it.InTestRequest("INSERT INTO items (id, order_id, sku, quantity) VALUES (?, ?, ?, ?)"), 5, 8, "fig", 3)
+	result, err := transaction.ExecContext(ctx, it.InTestRequest("INSERT INTO items (id, order_id, sku, quantity) VALUES (?, ?, ?, ?)"), 5, 8, "fig", 3)
 	if err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		_ = transaction.Rollback()
 		return 0, errors.Wrap(err, "insert item")
 	}
 	added, err := result.RowsAffected()
 	if err != nil {
+		_ = transaction.Rollback()
 		return 0, errors.Wrap(err, "count added items")
 	}
-	_, err = conn.ExecContext(ctx, "COMMIT")
-	return added, errors.Wrap(err, "commit")
+	return added, errors.Wrap(transaction.Commit(), "commit")
 }
 
-// begin starts a transaction of the test's mirrored request on a connection of its own. The
-// driver's own START TRANSACTION would name no request, so the test sends its own.
-func begin(t *testing.T, database *sql.DB) *sql.Conn {
+// begin starts a transaction as the driver does, without naming a request.
+func begin(t *testing.T, database *sql.DB) *sql.Tx {
 	t.Helper()
-	conn, err := database.Conn(t.Context())
+	transaction, err := database.BeginTx(t.Context(), nil)
 	assert.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
-	_, err = conn.ExecContext(t.Context(), it.InTestRequest("START TRANSACTION"))
-	assert.NoError(t, err)
-	return conn
+	t.Cleanup(func() { _ = transaction.Rollback() })
+	return transaction
 }
 
-// commit commits a transaction without naming a request, as a driver does.
-func commit(t *testing.T, transaction *sql.Conn) {
+// commit commits a transaction as the driver does, without naming a request.
+func commit(t *testing.T, transaction *sql.Tx) {
 	t.Helper()
-	_, err := transaction.ExecContext(t.Context(), "COMMIT")
-	assert.NoError(t, err)
+	assert.NoError(t, transaction.Commit())
 }
 
 // order is a merchant's order with its items, as the orders service returns it.

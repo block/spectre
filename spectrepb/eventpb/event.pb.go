@@ -235,7 +235,9 @@ func (x *ReportRequest) GetResult() *Result {
 
 type ReportResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// RunID is the run a shadowed start event begins.
+	// RunID is the run a shadowed start event begins. It is also the run's
+	// SPECTRE request ID, which the reference passes on to every dependency call
+	// of the run's work, as it does the ID of a mirrored request.
 	RunId *string `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3,oneof" json:"run_id,omitempty"`
 	// Result is what the candidate's send returns, built from the reference's.
 	Result        *Result `protobuf:"bytes,2,opt,name=result,proto3,oneof" json:"result,omitempty"`
@@ -325,7 +327,9 @@ func (*ReceiveRequest) Descriptor() ([]byte, []int) {
 
 type ReceiveResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// RunID is the run the candidate starts, which it reports its events in.
+	// RunID is the run the candidate starts, which it reports its events in. It
+	// is also the run's SPECTRE request ID, which the candidate passes on to
+	// every dependency call of the run's work, as it does the ID of a mirrored request.
 	RunId string `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	// Event is the event to start work for, in the candidate's terms.
 	Event         *Event `protobuf:"bytes,2,opt,name=event,proto3" json:"event,omitempty"`
