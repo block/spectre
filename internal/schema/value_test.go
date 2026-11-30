@@ -2,6 +2,8 @@ package schema_test
 
 import (
 	"math"
+	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/alecthomas/assert/v2"
@@ -11,7 +13,8 @@ import (
 )
 
 var (
-	itemType = &schema.ObjectType{Name: "m.Item", Fields: []schema.Field{
+	beyondFloat = "1" + strings.Repeat("0", 400)
+	itemType    = &schema.ObjectType{Name: "m.Item", Fields: []schema.Field{
 		{Name: "id", Type: schema.StringType{}},
 	}}
 	nullableString = schema.NullableType{Type: schema.StringType{}}
@@ -29,6 +32,15 @@ var (
 		{Name: "child", Optional: true, Type: schema.NullableType{Type: itemType}},
 		{Name: "extra", Optional: true, Type: schema.UnknownType{}},
 	}}
+	circleType = &schema.ObjectType{Name: "m.Circle", Fields: []schema.Field{
+		{Name: "kind", Type: schema.EnumType{Literals: []string{"circle"}}},
+		{Name: "radius", Type: schema.NumberType{}},
+	}}
+	squareType = &schema.ObjectType{Name: "m.Square", Fields: []schema.Field{
+		{Name: "kind", Type: schema.EnumType{Literals: []string{"square"}}},
+		{Name: "side", Type: schema.BigIntType{}},
+	}}
+	shapeType = &schema.UnionType{Discriminant: "kind", Members: []*schema.ObjectType{circleType, squareType}}
 )
 
 func TestDecode(t *testing.T) {
@@ -54,6 +66,11 @@ func TestDecode(t *testing.T) {
 		"OptionalAbsent":     {declared: rootType, data: `{"name":"a","nick":"n"}`, want: `{"name":"a","nick":"n"}`},
 		"NestedObjects":      {declared: rootType, data: `{"name":"a","nick":null,"items":[{"id":"1"}],"child":null,"byKey":{"k":null}}`, want: `{"byKey":{"k":null},"child":null,"items":[{"id":"1"}],"name":"a","nick":null}`},
 		"RepeatedKeyLastWon": {declared: schema.MapType{Element: schema.NumberType{}}, data: `{"a":1,"a":2}`, want: `{"a":2}`},
+		"BigInt":             {declared: schema.BigIntType{}, data: `12345678901234567890123`, want: `12345678901234567890123`},
+		"BigIntExponent":     {declared: schema.BigIntType{}, data: `1.5e3`, want: `1500`},
+		"BigIntBeyondFloat":  {declared: schema.BigIntType{}, data: beyondFloat, want: beyondFloat},
+		"UnknownBeyondFloat": {declared: schema.UnknownType{}, data: "[-" + beyondFloat + "]", want: "[-" + beyondFloat + "]"},
+		"UnionMember":        {declared: shapeType, data: `{"side":2,"kind":"square"}`, want: `{"kind":"square","side":2}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			value, err := schema.Decode(test.declared, []byte(test.data))
@@ -77,6 +94,7 @@ func TestDecodeRejects(t *testing.T) {
 		"TrailingValue":      {declared: schema.UnknownType{}, data: `1 2`, error: "invalid JSON"},
 		"TrailingGarbage":    {declared: schema.UnknownType{}, data: `{} x`, error: "invalid JSON"},
 		"OutOfRangeNumber":   {declared: schema.UnknownType{}, data: `1e999`, error: "invalid JSON"},
+		"NumberBeyondFloat":  {declared: schema.NumberType{}, data: beyondFloat, error: "$: value is beyond the range of a number"},
 		"NullInPlainSlot":    {declared: schema.StringType{}, data: `null`, error: "$: expected string, found null"},
 		"WrongScalar":        {declared: schema.BooleanType{}, data: `1`, error: "$: expected boolean, found a number"},
 		"NumberString":       {declared: ratioType, data: `"Infinity"`, error: `$: expected number | "NaN", found a string`},
@@ -92,6 +110,12 @@ func TestDecodeRejects(t *testing.T) {
 		"NestedUndeclared":   {declared: rootType, data: `{"name":"a","nick":null,"items":[{"id":"1","x":2}]}`, error: `$.items[0]: type "m.Item" has a field it does not declare`},
 		"NullOptionalNotNil": {declared: rootType, data: `{"name":"a","nick":null,"count":null}`, error: `$.count: expected number, found null`},
 		"ObjectNotObject":    {declared: rootType, data: `[]`, error: `$: expected m.Root, found an array`},
+		"BigIntFraction":     {declared: schema.BigIntType{}, data: `1.5`, error: `$: value is not an integer`},
+		"BigIntString":       {declared: schema.BigIntType{}, data: `"1"`, error: `$: expected bigint, found a string`},
+		"UnionNoMember":      {declared: shapeType, data: `{"kind":"triangle"}`, error: `$: field "kind" does not name a member of m.Circle | m.Square`},
+		"UnionDiscriminant":  {declared: shapeType, data: `{"radius":1}`, error: `$: field "kind" of m.Circle | m.Square is missing or not a string`},
+		"UnionMemberFields":  {declared: shapeType, data: `{"kind":"circle","side":1}`, error: `$: type "m.Circle" has a field it does not declare`},
+		"UnionNotObject":     {declared: shapeType, data: `1`, error: `$: expected m.Circle | m.Square, found a number`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := schema.Decode(test.declared, []byte(test.data))
@@ -141,6 +165,62 @@ func TestDecodeTypesEachNodeAsItsSlot(t *testing.T) {
 			assert.Equal(t, test.want, test.value.Type())
 		})
 	}
+}
+
+func TestDecodeTypesUnionValuesWithTheirMember(t *testing.T) {
+	nullableShape := schema.NullableType{Type: shapeType}
+	square := schema.UnionMemberType{Union: shapeType, Member: squareType}
+	circle := schema.UnionMemberType{Union: shapeType, Member: circleType}
+	for name, test := range map[string]struct {
+		declared schema.Type
+		data     string
+		want     schema.Type
+	}{
+		"Member":         {declared: shapeType, data: `{"kind":"square","side":1}`, want: square},
+		"NullableMember": {declared: nullableShape, data: `{"kind":"circle","radius":1}`, want: schema.NullableType{Type: circle}},
+		"Null":           {declared: nullableShape, data: `null`, want: nullableShape},
+	} {
+		t.Run(name, func(t *testing.T) {
+			value, err := schema.Decode(test.declared, []byte(test.data))
+			assert.NoError(t, err)
+			assert.Equal(t, test.want, value.Type())
+		})
+	}
+}
+
+func TestAsKeepsBigIntsExact(t *testing.T) {
+	huge, ok := new(big.Int).SetString("12345678901234567890123", 10)
+	assert.True(t, ok)
+	decoded, err := schema.Decode(schema.UnknownType{}, []byte(`12345678901234567890123`))
+	assert.NoError(t, err)
+	viaNumber, err := schema.As(schema.NumberType{}, schema.NewBigInt(huge))
+	assert.NoError(t, err)
+	for name, value := range map[string]schema.Value{"Decoded": decoded, "ViaNumberSlot": viaNumber} {
+		t.Run(name, func(t *testing.T) {
+			integer, err := schema.As(schema.BigIntType{}, value)
+			assert.NoError(t, err)
+			assert.Equal(t, huge, integer.(schema.BigIntValue).Int())
+		})
+	}
+}
+
+func TestAsKeepsTypedUnionMember(t *testing.T) {
+	relaxed := &schema.ObjectType{Name: "m.Square", Fields: []schema.Field{
+		{Name: "kind", Optional: true, Type: schema.EnumType{Literals: []string{"square"}}},
+		{Name: "side", Type: schema.BigIntType{}},
+	}}
+	union := &schema.UnionType{Discriminant: "kind", Members: []*schema.ObjectType{circleType, relaxed}}
+	untyped, err := schema.Decode(schema.UnknownType{}, []byte(`{"side":2}`))
+	assert.NoError(t, err)
+	member, err := schema.As(relaxed, untyped)
+	assert.NoError(t, err)
+
+	assigned, err := schema.As(schema.NullableType{Type: union}, member)
+	assert.NoError(t, err)
+	assert.Equal(t, schema.Type(schema.NullableType{Type: schema.UnionMemberType{Union: union, Member: relaxed}}), assigned.Type())
+
+	_, err = schema.As(union, untyped)
+	assert.EqualError(t, err, `$: field "kind" of m.Circle | m.Square is missing or not a string`)
 }
 
 func TestAs(t *testing.T) {
@@ -208,6 +288,9 @@ func TestEqualIgnoresTypes(t *testing.T) {
 		"MemberKeys":         {left: object(map[string]schema.Value{"a": number(1)}), right: object(map[string]schema.Value{"b": number(1)})},
 		"KeyOrder":           {left: decoded(schema.UnknownType{}, `{"a":1,"b":2}`), right: decoded(schema.UnknownType{}, `{"b":2,"a":1}`), equal: true},
 		"EmptyListAndObject": {left: list(), right: object(nil)},
+		"BigIntAndNumber":    {left: decoded(schema.BigIntType{}, `3`), right: number(3), equal: true},
+		"BigIntBeyondFloat":  {left: decoded(schema.BigIntType{}, `9007199254740993`), right: decoded(schema.NumberType{}, `9007199254740992`)},
+		"DifferentBigInts":   {left: decoded(schema.BigIntType{}, `1`), right: decoded(schema.BigIntType{}, `2`)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, test.equal, test.left.Equal(test.right))
@@ -239,6 +322,7 @@ func TestMarshalJSON(t *testing.T) {
 		"String":          {value: schema.NewString(`a"b`), want: `"a\"b"`},
 		"Boolean":         {value: schema.NewBoolean(false), want: `false`},
 		"ZeroNumberValue": {value: schema.NumberValue{}, want: `0`},
+		"BigInt":          {value: schema.NewBigInt(big.NewInt(-7)), want: `-7`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			encoded, err := test.value.MarshalJSON()
@@ -284,6 +368,12 @@ func TestValuesDoNotShareCallerState(t *testing.T) {
 	members["a"] = schema.NewString("changed")
 	object.(schema.ObjectValue).Members()["a"] = schema.NewString("changed")
 	assert.Equal(t, `{"a":"a"}`, marshal(t, object))
+
+	integer := big.NewInt(1)
+	bigint := schema.NewBigInt(integer)
+	integer.SetInt64(2)
+	bigint.(schema.BigIntValue).Int().SetInt64(3)
+	assert.Equal(t, `1`, marshal(t, bigint))
 }
 
 func TestValueAccessors(t *testing.T) {

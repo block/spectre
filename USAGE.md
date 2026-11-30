@@ -693,8 +693,8 @@ contains only `declare module "name" { ... }` blocks. A type's name is its modul
 name followed by its namespace path, such as `weather.GetForecastV2Response`, so
 separate services cannot collide. Modules share nothing unless one imports another.
 Use interfaces or object aliases, namespaces, optional members, scalar types, arrays,
-`Record<string, T>`, string-literal unions, and `unknown` for JSON of any shape.
-Unsupported constructs fail at startup. Raw JSON must match the declared shape;
+`Record<string, T>`, string-literal unions, unions of object types, and `unknown` for
+JSON of any shape. Unsupported constructs fail at startup. Raw JSON must match the declared shape;
 unknown keys, missing required members, and nulls are rejected.
 
 A value holds null only if its type is `T | null` or `null | T`, where `T` is any
@@ -710,6 +710,25 @@ declare module "processing_fees" {
     fee_plan_id: string | null;
     note?: string | null;
   }
+}
+```
+
+A `bigint` member holds a JSON number that is an integer of any size. SPECTRE keeps
+it exact, and scripts receive it as a JavaScript `BigInt`. A script may return a
+`BigInt` wherever JSON allows a number. An integer beyond the range of a `number`
+must be written as plain digits, without an exponent.
+
+A union of object types names each member by its interface or alias. The members
+must share a required member of string literals that no two members share, such as
+`kind` below. SPECTRE uses it to choose the member that checks a value. When the
+reference and candidate hold different members, their fields are reported as
+differences. Message normalisers of a member apply wherever a union holds that member:
+
+```ts
+declare module "payments" {
+  export type Source = Card | Account;
+  export interface Card { kind: "card"; last4: string }
+  export interface Account { kind: "account"; balance: bigint }
 }
 ```
 
@@ -822,8 +841,9 @@ arrives.
 
 `.match<T>(normalise?)` decodes the body as `T` and compares the responses after the
 normaliser, which returns a new `{ status, body }`; members it leaves out are not
-compared. `T` may be `Text` to compare the body as exact text, or `unknown` to
-compare JSON of any shape. Protobuf responses cannot be decoded as `unknown`.
+compared. `T` may be `Text` to compare the body as exact text, `unknown` to
+compare JSON of any shape, or a named union of object types. Protobuf responses
+cannot be decoded as `unknown` or a union.
 `.ignore()` skips comparison, so the responses never quarantine the candidate:
 
 ```ts

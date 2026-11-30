@@ -301,7 +301,7 @@ func (d *definition) bodyType(name schema.TypeRef) schema.Type {
 	case javascript.UnknownTypeName:
 		return schema.UnknownType{}
 	}
-	declared, err := d.scope.Schema().Type(name)
+	declared, err := d.scope.Schema().Named(name)
 	if err != nil {
 		panic(d.runtime.NewTypeError("spectre.IngressHTTPRule.match: %v", err))
 	}

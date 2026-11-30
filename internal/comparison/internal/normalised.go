@@ -1,6 +1,7 @@
 package comparisoninternal
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"strings"
@@ -112,7 +113,11 @@ func (n *normalisedTypes) changes(declared schema.Type) bool {
 		return n.changes(declared.Element)
 	case schema.MapType:
 		return n.changes(declared.Element)
-	case schema.StringType, schema.NumberType, schema.BooleanType, schema.EnumType, schema.UnknownType:
+	case *schema.UnionType:
+		return slices.ContainsFunc(declared.Members, func(member *schema.ObjectType) bool { return n.changes(member) })
+	case schema.UnionMemberType:
+		return n.changes(declared.Union)
+	case schema.StringType, schema.NumberType, schema.BigIntType, schema.BooleanType, schema.EnumType, schema.UnknownType:
 	}
 	return false
 }
@@ -136,9 +141,24 @@ func (n *normalisedTypes) slot(declared schema.Type) schema.Type {
 		return schema.ListType{Element: n.slot(declared.Element)}
 	case schema.MapType:
 		return schema.MapType{Element: n.slot(declared.Element)}
-	case schema.StringType, schema.NumberType, schema.BooleanType, schema.EnumType, schema.UnknownType:
+	case *schema.UnionType:
+		return n.union(declared)
+	case schema.UnionMemberType:
+		return schema.UnionMemberType{Union: n.union(declared.Union), Member: n.of(declared.Member)}
+	case schema.StringType, schema.NumberType, schema.BigIntType, schema.BooleanType, schema.EnumType, schema.UnknownType:
 	}
 	return declared
+}
+
+// union returns declared with each member replaced by its normalised type.
+func (n *normalisedTypes) union(declared *schema.UnionType) *schema.UnionType {
+	members := make([]*schema.ObjectType, len(declared.Members))
+	for index, member := range declared.Members {
+		members[index] = n.of(member)
+	}
+	// Normalised types may sort differently from the types they normalise, and unions order members by name.
+	slices.SortFunc(members, func(left, right *schema.ObjectType) int { return cmp.Compare(left.Name, right.Name) })
+	return &schema.UnionType{Name: declared.Name, Discriminant: declared.Discriminant, Members: members}
 }
 
 // checkDeclared requires normalised to be incoming with only fields made optional,
@@ -182,7 +202,12 @@ func (n *normalisedTypes) derivedHint(expected schema.Type) string {
 			visit(declared.Element)
 		case schema.MapType:
 			visit(declared.Element)
-		case schema.StringType, schema.NumberType, schema.BooleanType, schema.EnumType, schema.UnknownType:
+		case *schema.UnionType:
+			for _, member := range declared.Members {
+				visit(member)
+			}
+		case schema.StringType, schema.NumberType, schema.BigIntType, schema.BooleanType, schema.EnumType, schema.UnknownType,
+			schema.UnionMemberType:
 		}
 	}
 	visit(expected)
@@ -224,7 +249,13 @@ func sameType(left, right schema.Type) bool {
 	case schema.MapType:
 		mapped, ok := right.(schema.MapType)
 		return ok && sameType(left.Element, mapped.Element)
-	case schema.StringType, schema.NumberType, schema.BooleanType, schema.EnumType, schema.UnknownType:
+	case *schema.UnionType:
+		union, ok := right.(*schema.UnionType)
+		return ok && slices.EqualFunc(left.Members, union.Members, func(left, right *schema.ObjectType) bool { return left == right })
+	case schema.UnionMemberType:
+		member, ok := right.(schema.UnionMemberType)
+		return ok && left.Member == member.Member && sameType(left.Union, member.Union)
+	case schema.StringType, schema.NumberType, schema.BigIntType, schema.BooleanType, schema.EnumType, schema.UnknownType:
 		return left.Equal(right)
 	}
 	return false

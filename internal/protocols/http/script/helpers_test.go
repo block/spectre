@@ -20,6 +20,9 @@ const programDeclarations = `
 declare module "test.v1" {
   export interface Response { value: string; values: string[]; owner?: string }
   export interface User { name: string }
+  export type Shape = Circle | Square;
+  export interface Circle { kind: "circle"; radius: number }
+  export interface Square { kind: "square"; side: number }
 }
 `
 

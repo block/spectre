@@ -39,6 +39,9 @@ type NumberType struct {
 	Literals []string
 }
 
+// BigIntType is a JSON number that is an integer of any size, written bigint.
+type BigIntType struct{}
+
 // BooleanType is a JSON boolean.
 type BooleanType struct{}
 
@@ -80,6 +83,24 @@ type ObjectType struct {
 	Fields []Field
 }
 
+// UnionType is a union of object types, which values tell apart by Discriminant: a required field
+// that each member declares with string literals that no other member declares.
+type UnionType struct {
+	// Name is the alias the union was declared with, if any.
+	Name Option[TypeRef]
+	// Discriminant is set once every member's fields are read.
+	Discriminant string
+	// Members are ordered by name.
+	Members []*ObjectType
+}
+
+// UnionMemberType is the type of a value in a union slot: the union, and the member the value
+// matched. Only values have it, never declarations. Fields come from Member; equality from Union.
+type UnionMemberType struct {
+	Union  *UnionType
+	Member *ObjectType
+}
+
 // Field is one member of an object type.
 type Field struct {
 	// Name is the JSON key.
@@ -92,6 +113,7 @@ type Field struct {
 
 func (StringType) isType()            {}
 func (NumberType) isType()            {}
+func (BigIntType) isType()            {}
 func (BooleanType) isType()           {}
 func (EnumType) isType()              {}
 func (UnknownType) isType()           {}
@@ -99,8 +121,11 @@ func (NullableType) isType()          {}
 func (ListType) isType()              {}
 func (MapType) isType()               {}
 func (*ObjectType) isType()           {}
+func (*UnionType) isType()            {}
+func (UnionMemberType) isType()       {}
 func (t StringType) String() string   { return t.Format(storedName) }
 func (t NumberType) String() string   { return t.Format(storedName) }
+func (t BigIntType) String() string   { return t.Format(storedName) }
 func (t BooleanType) String() string  { return t.Format(storedName) }
 func (t EnumType) String() string     { return t.Format(storedName) }
 func (t UnknownType) String() string  { return t.Format(storedName) }
@@ -108,6 +133,10 @@ func (t NullableType) String() string { return t.Format(storedName) }
 func (t ListType) String() string     { return t.Format(storedName) }
 func (t MapType) String() string      { return t.Format(storedName) }
 func (t *ObjectType) String() string  { return t.Format(storedName) }
+func (t *UnionType) String() string   { return t.Format(storedName) }
+
+// String renders the member as TypeScript, as its fields are what the value has.
+func (t UnionMemberType) String() string { return t.Format(storedName) }
 
 // Format renders the type as TypeScript.
 func (StringType) Format(func(name TypeRef) string) string { return "string" }
@@ -119,6 +148,9 @@ func (t NumberType) Format(reference func(name TypeRef) string) string {
 	}
 	return strings.Join(append([]string{"number"}, quoted(t.Literals)...), " | ")
 }
+
+// Format renders the type as TypeScript.
+func (BigIntType) Format(func(name TypeRef) string) string { return "bigint" }
 
 // Format renders the type as TypeScript.
 func (BooleanType) Format(func(name TypeRef) string) string { return "boolean" }
@@ -158,6 +190,30 @@ func (t *ObjectType) Format(reference func(name TypeRef) string) string {
 	return reference(t.Name)
 }
 
+// Format renders the type as TypeScript, naming it by its alias if it has one.
+func (t *UnionType) Format(reference func(name TypeRef) string) string {
+	if name, ok := t.Name.Get(); ok {
+		return reference(name)
+	}
+	members := make([]string, 0, len(t.Members))
+	for _, member := range t.Members {
+		members = append(members, reference(member.Name))
+	}
+	return strings.Join(members, " | ")
+}
+
+// Format renders the member as TypeScript, by name.
+func (t UnionMemberType) Format(reference func(name TypeRef) string) string {
+	return t.Member.Format(reference)
+}
+
+// Equal reports whether other is a member of an equal union. Values of different members of
+// one union slot have equal types, so they are compared rather than rejected.
+func (t UnionMemberType) Equal(other Type) bool {
+	member, ok := other.(UnionMemberType)
+	return ok && t.Union.Equal(member.Union)
+}
+
 // Equal reports whether other is also a string.
 func (StringType) Equal(other Type) bool {
 	_, ok := other.(StringType)
@@ -168,6 +224,12 @@ func (StringType) Equal(other Type) bool {
 func (t NumberType) Equal(other Type) bool {
 	number, ok := other.(NumberType)
 	return ok && sameLiterals(t.Literals, number.Literals)
+}
+
+// Equal reports whether other is also a bigint.
+func (BigIntType) Equal(other Type) bool {
+	_, ok := other.(BigIntType)
+	return ok
 }
 
 // Equal reports whether other is also a boolean.
@@ -212,6 +274,37 @@ func (t *ObjectType) Equal(other Type) bool {
 	return ok && t.Name == object.Name
 }
 
+// Equal reports whether other is a union of the object types of the same names.
+func (t *UnionType) Equal(other Type) bool {
+	union, ok := other.(*UnionType)
+	return ok && slices.EqualFunc(t.Members, union.Members, func(left, right *ObjectType) bool { return left.Name == right.Name })
+}
+
+// Member returns the member whose discriminant accepts a literal.
+func (t *UnionType) Member(discriminant string) (member *ObjectType, found bool) {
+	for _, member := range t.Members {
+		field, _ := member.Field(t.Discriminant)
+		if enum, ok := field.Type.(EnumType); ok && slices.Contains(enum.Literals, discriminant) {
+			return member, true
+		}
+	}
+	return nil, false
+}
+
+// MemberOf returns the member value is typed as, or else the one its discriminant names.
+// A normaliser may remove a discriminant that the member's normalised type makes optional.
+func (t *UnionType) MemberOf(value ObjectValue) (member *ObjectType, found bool) {
+	if typed, ok := ObjectTypeOf(value.Type()); ok && slices.Contains(t.Members, typed) {
+		return typed, true
+	}
+	field, _ := value.Member(t.Discriminant)
+	discriminant, ok := field.(StringValue)
+	if !ok {
+		return nil, false
+	}
+	return t.Member(discriminant.Text())
+}
+
 // Field returns the member with the given JSON key.
 func (t *ObjectType) Field(name string) (field Field, found bool) {
 	for _, field := range t.Fields {
@@ -230,6 +323,19 @@ func NonNull(t Type) Type {
 	return t
 }
 
+// ObjectTypeOf returns the object type whose fields a value of declared has: the object
+// type itself or a union member, either of which may be nullable.
+func ObjectTypeOf(declared Type) (object *ObjectType, ok bool) {
+	switch declared := NonNull(declared).(type) {
+	case *ObjectType:
+		return declared, true
+	case UnionMemberType:
+		return declared.Member, true
+	case StringType, NumberType, BigIntType, BooleanType, EnumType, UnknownType, NullableType, ListType, MapType, *UnionType:
+	}
+	return nil, false
+}
+
 func storedName(name TypeRef) string {
 	return string(name)
 }
@@ -243,7 +349,9 @@ func isUnion(t Type) bool {
 		return !t.Name.Ok() && len(t.Literals) > 1
 	case NumberType:
 		return !t.Name.Ok() && len(t.Literals) > 0
-	case StringType, BooleanType, UnknownType, ListType, MapType, *ObjectType:
+	case *UnionType:
+		return !t.Name.Ok()
+	case StringType, BigIntType, BooleanType, UnknownType, ListType, MapType, *ObjectType, UnionMemberType:
 	}
 	return false
 }
@@ -302,21 +410,38 @@ type Method struct {
 	Result TypeRef
 }
 
-// Schema indexes object types and methods whose references all resolve.
+// Schema indexes object types, named unions of them, and methods whose references all resolve.
 type Schema struct {
 	types   map[TypeRef]*ObjectType
+	unions  map[TypeRef]*UnionType
 	methods []Method
 }
 
-// New takes ownership of types and validates them. It rejects duplicate names, and
-// fields of object types it was not given.
-func New(types []*ObjectType, methods []Method) (*Schema, error) {
-	loaded := &Schema{types: map[TypeRef]*ObjectType{}}
+// New takes ownership of types and unions and validates them. It rejects duplicate
+// names, unnamed unions, and references to object types it was not given.
+func New(types []*ObjectType, unions []*UnionType, methods []Method) (*Schema, error) {
+	loaded := &Schema{types: map[TypeRef]*ObjectType{}, unions: map[TypeRef]*UnionType{}}
 	for _, declared := range types {
 		if _, duplicate := loaded.types[declared.Name]; duplicate {
 			return nil, errors.Errorf("type %q is declared more than once", declared.Name)
 		}
 		loaded.types[declared.Name] = declared
+	}
+	for _, declared := range unions {
+		name, named := declared.Name.Get()
+		if !named {
+			return nil, errors.Errorf("union %s has no name", declared)
+		}
+		_, object := loaded.types[name]
+		if _, union := loaded.unions[name]; object || union {
+			return nil, errors.Errorf("type %q is declared more than once", name)
+		}
+		loaded.unions[name] = declared
+	}
+	for _, declared := range unions {
+		if err := loaded.check(declared); err != nil {
+			return nil, errors.Wrapf(err, "union %s", declared)
+		}
 	}
 	declaredMethods := map[Method]bool{}
 	for _, method := range methods {
@@ -373,7 +498,18 @@ func (s *Schema) check(declared Type) error {
 		if len(declared.Literals) == 0 {
 			return errors.New("enum has no literals")
 		}
-	case StringType, NumberType, BooleanType, UnknownType:
+	case *UnionType:
+		if declared.Discriminant == "" {
+			return errors.New("union has no discriminant")
+		}
+		for _, member := range declared.Members {
+			if err := s.check(member); err != nil {
+				return err
+			}
+		}
+	case UnionMemberType:
+		return errors.Errorf("union member type %s is only the type of a value", declared)
+	case StringType, NumberType, BigIntType, BooleanType, UnknownType:
 	}
 	return nil
 }
@@ -383,6 +519,18 @@ func (s *Schema) Type(name TypeRef) (*ObjectType, error) {
 	declared, ok := s.types[name]
 	if !ok {
 		return nil, errors.Errorf("type %q is not declared", name)
+	}
+	return declared, nil
+}
+
+// Named returns the named object type or union of object types.
+func (s *Schema) Named(name TypeRef) (Type, error) {
+	if declared, ok := s.unions[name]; ok {
+		return declared, nil
+	}
+	declared, err := s.Type(name)
+	if err != nil {
+		return nil, err
 	}
 	return declared, nil
 }

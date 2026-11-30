@@ -6,7 +6,8 @@ type TypeArguments int
 const (
 	// TypeArgumentsSchema name schema types, which compile passes at run time. It is the default.
 	TypeArgumentsSchema TypeArguments = iota
-	// TypeArgumentsBody are TypeArgumentsSchema, except that the first may also be Text or unknown.
+	// TypeArgumentsBody are TypeArgumentsSchema, except that the first may also be Text, unknown,
+	// or a named union of object types.
 	TypeArgumentsBody
 	// TypeArgumentsCheckOnly only check scripts, and are not passed at run time.
 	TypeArgumentsCheckOnly

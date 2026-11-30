@@ -219,7 +219,7 @@ func (s *Scripts) Identify(ctx context.Context, identity string, side string, pa
 // normalise gives each object payload a fresh evaluator, so script state cannot carry
 // between payloads. Normalisers apply only to object types; others compare as they are.
 func (s *Scripts) normalise(ctx context.Context, side string, payload schema.Value) (*comparisoninternal.Normalised, error) {
-	root, isObject := schema.NonNull(payload.Type()).(*schema.ObjectType)
+	root, isObject := schema.ObjectTypeOf(payload.Type())
 	if !isObject {
 		return comparisoninternal.Raw(payload), nil
 	}

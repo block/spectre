@@ -55,6 +55,7 @@ const (
 
 // Type flags Spectre inspects.
 const (
+	TypeFlagsBigInt        = checker.TypeFlagsBigInt
 	TypeFlagsBoolean       = checker.TypeFlagsBoolean
 	TypeFlagsEnumLiteral   = checker.TypeFlagsEnumLiteral
 	TypeFlagsNull          = checker.TypeFlagsNull

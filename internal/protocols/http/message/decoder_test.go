@@ -306,6 +306,8 @@ func TestBindsTextWithoutDescriptors(t *testing.T) {
 		"NumberLiteral":       {request: apiRequest("/ratio", "ratio=NaN"), expected: ratio(map[string]any{"ratio": "NaN"})},
 		"Number":              {request: apiRequest("/ratio", "ratio=1"), expected: ratio(map[string]any{"ratio": float64(1)})},
 		"NonFiniteNumber":     {request: apiRequest("/ratio", "ratio=Infinity"), message: "number must be finite"},
+		"BigInt":              {request: apiRequest("/items/one", "total=7"), expected: item(map[string]any{"id": "one", "total": float64(7)})},
+		"BigIntFraction":      {request: apiRequest("/items/one", "total=1.5"), message: "parse bigint: value is not an integer"},
 		"MissingRequiredText": {request: apiRequest("/ratio", ""), message: `required field "ratio" of type "raw.Ratio" is missing`},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -356,7 +358,7 @@ declare module "raw" {
     metadata?: Record<string, string>;
   }
   interface Optional { stable?: string; }
-  interface Item { id: string; count?: number; }
+  interface Item { id: string; count?: number; total?: bigint; }
   interface Ratio { ratio: number | "NaN"; }
 }
 `

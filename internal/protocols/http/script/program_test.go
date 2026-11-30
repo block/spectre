@@ -29,6 +29,26 @@ func TestDeclaresRulesAndEndpoints(t *testing.T) {
 	assert.Equal(t, []endpoint{}, endpoints(program, model.Ingress))
 }
 
+func TestMatchesNamedUnions(t *testing.T) {
+	program, handle, err := newProgram(t, `
+		type Local = v1.Square | v1.Circle;
+		spectre.ingress.http("GET /v1/shape").match<v1.Shape>();
+		spectre.ingress.http("GET /v1/local").match<Local>();
+	`)
+	assert.NoError(t, err)
+
+	shape, err := program.Schema().Named("test.v1.Shape")
+	assert.NoError(t, err)
+	local, err := program.Schema().Named("Local")
+	assert.NoError(t, err)
+	members := []*schema.ObjectType{objectType(t, program, "test.v1.Circle"), objectType(t, program, "test.v1.Square")}
+	assert.Equal(t, schema.Type(&schema.UnionType{Name: Some(schema.TypeRef("test.v1.Shape")), Discriminant: "kind", Members: members}), shape)
+	assert.Equal(t, []rule{
+		{`http("GET /v1/shape")`, script.ActionMatch{Type: shape}},
+		{`http("GET /v1/local")`, script.ActionMatch{Type: local}},
+	}, rules(program, handle))
+}
+
 func TestDeclaresConnectError(t *testing.T) {
 	program, _, err := newProgram(t, ``)
 	assert.NoError(t, err)
@@ -178,6 +198,21 @@ func TestRejectsUncheckedRegistrations(t *testing.T) {
 		"UnknownEgress": {
 			files:   fstest.MapFS{"test.ts": scriptFile(`spectre.egress.http("GET weather.example/v1/forecast").match<unknown>();`)},
 			message: "error TS2344",
+		},
+		"UnionEgress": {
+			files:   fstest.MapFS{"test.ts": scriptFile(`spectre.egress.http("GET weather.example/v1/shape").match<v1.Shape>();`)},
+			message: "expected an object type, found test.v1.Shape",
+		},
+		"UnnamedUnionBody": {
+			files:   fstest.MapFS{"test.ts": scriptFile(`spectre.ingress.http("GET /v1/shape").match<v1.Circle | v1.Square>();`)},
+			message: "object types must be declared by name",
+		},
+		"DuplicateScriptUnionName": {
+			files: fstest.MapFS{
+				"a.ts": scriptFile(`type Same = v1.Circle | v1.Square; spectre.ingress.http("GET /a").match<Same>();`),
+				"b.ts": scriptFile(`type Same = v1.Square | v1.Circle; spectre.ingress.http("GET /b").match<Same>();`),
+			},
+			message: `types declared at scripts/a.ts:1:`,
 		},
 		"ScalarBody": {
 			files:   fstest.MapFS{"test.ts": scriptFile(`spectre.ingress.http("GET /root").match<string>();`)},

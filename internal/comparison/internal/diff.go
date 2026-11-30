@@ -68,7 +68,7 @@ func (d *differ) diff(reference, candidate schema.Value, path documentPath) {
 		for index := range max(referenceValue.Len(), candidateValue.Len()) {
 			d.diffItem(elementAt(referenceValue, index), elementAt(candidateValue, index), path.appendIndex(index))
 		}
-	case schema.NullValue, schema.StringValue, schema.NumberValue, schema.BooleanValue:
+	case schema.NullValue, schema.StringValue, schema.NumberValue, schema.BigIntValue, schema.BooleanValue:
 		if reference.JSONType() != candidate.JSONType() {
 			d.retyped(path.reported(), reference, candidate)
 			return
@@ -103,7 +103,7 @@ func elementAt(list schema.ListValue, index int) Option[schema.Value] {
 // member returns the path of an object's key. Only a field that the object's type
 // declares is named; other keys are payload data, so the path holds a wildcard.
 func member(path documentPath, object schema.Type, key string) documentPath {
-	if declared, ok := schema.NonNull(object).(*schema.ObjectType); ok {
+	if declared, ok := schema.ObjectTypeOf(object); ok {
 		if _, found := declared.Field(key); found {
 			return path.appendField(key)
 		}
