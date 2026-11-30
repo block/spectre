@@ -85,10 +85,12 @@ jobs:
         with:
           fetch-depth: 0
       - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # ratchet:cashapp/activate-hermit@v1
+      # Building every target at once runs out of memory and kills the runner.
+      # Each go build already uses every CPU, so building two at a time costs little.
       - name: Publish binary release
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: goreleaser release --clean --fail-fast
+        run: goreleaser release --clean --fail-fast --parallelism 2
 
   # Moving the aliases waits for the whole release, so cleanup never strands them.
   promote:
