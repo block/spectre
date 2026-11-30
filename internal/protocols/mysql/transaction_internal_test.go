@@ -84,7 +84,8 @@ func TestTransactionsFollowTheConnectionsStatements(t *testing.T) {
 			transactions := newTransactions()
 			positions := []position{}
 			for _, statement := range test.statements {
-				transaction, inside, _ := transactions.next(parser.Parse(statement), None[engine.RequestID]())
+				transaction, inside, _, err := transactions.next(parser.Parse(statement), None[engine.RequestID]())
+				assert.NoError(t, err)
 				positions = append(positions, position{transaction, inside})
 			}
 			assert.Equal(t, test.expected, positions)
@@ -127,10 +128,17 @@ func TestTransactionsLendTheirRequestToStatementsThatNameNone(t *testing.T) {
 				None[engine.RequestID](), None[engine.RequestID](), None[engine.RequestID](),
 			},
 		},
-		"StatementsKeepTheirOwn": {
-			statements: []string{"BEGIN", "SELECT 1", "SELECT 2", "COMMIT"},
-			named:      []Option[engine.RequestID]{Some(first), Some(second), None[engine.RequestID](), None[engine.RequestID]()},
-			expected:   []Option[engine.RequestID]{Some(first), Some(second), Some(second), Some(second)},
+		"StatementsOutsideKeepTheirOwn": {
+			statements: []string{"SELECT 1", "SELECT 2"},
+			named:      []Option[engine.RequestID]{Some(first), Some(second)},
+			expected:   []Option[engine.RequestID]{Some(first), Some(second)},
+		},
+		"NextTransactionMayNameAnother": {
+			statements: []string{"BEGIN", "SELECT 1", "COMMIT", "BEGIN", "SELECT 1"},
+			named: []Option[engine.RequestID]{
+				Some(first), None[engine.RequestID](), None[engine.RequestID](), Some(second), None[engine.RequestID](),
+			},
+			expected: []Option[engine.RequestID]{Some(first), Some(first), Some(first), Some(second), Some(second)},
 		},
 		"AutocommitOff": {
 			statements: []string{"SET autocommit=0", "SELECT 1", "COMMIT", "SELECT 1"},
@@ -143,10 +151,60 @@ func TestTransactionsLendTheirRequestToStatementsThatNameNone(t *testing.T) {
 			transactions := newTransactions()
 			requests := []Option[engine.RequestID]{}
 			for index, statement := range test.statements {
-				_, _, requestID := transactions.next(parser.Parse(statement), test.named[index])
+				_, _, requestID, err := transactions.next(parser.Parse(statement), test.named[index])
+				assert.NoError(t, err)
 				requests = append(requests, requestID)
 			}
 			assert.Equal(t, test.expected, requests)
+		})
+	}
+}
+
+// A transaction belongs to one request, so a statement in it that names another request fails, and
+// belongs to neither. Such a transaction outlived its request, as one left open on a pooled connection does.
+func TestTransactionsThatNameAnotherRequestFail(t *testing.T) {
+	first, second := typeid.Must(typeid.New[engine.RequestID]()), typeid.Must(typeid.New[engine.RequestID]())
+	for name, test := range map[string]struct {
+		statements []string
+		named      []Option[engine.RequestID]
+		expected   []Option[engine.RequestID]
+		failed     []bool
+	}{
+		"Statement": {
+			statements: []string{"BEGIN", "SELECT 1", "SELECT 2", "COMMIT"},
+			named:      []Option[engine.RequestID]{Some(first), Some(second), None[engine.RequestID](), None[engine.RequestID]()},
+			expected:   []Option[engine.RequestID]{Some(first), None[engine.RequestID](), Some(first), Some(first)},
+			failed:     []bool{false, true, false, false},
+		},
+		"Commit": {
+			statements: []string{"BEGIN", "SELECT 1", "COMMIT"},
+			named:      []Option[engine.RequestID]{None[engine.RequestID](), Some(first), Some(second)},
+			expected:   []Option[engine.RequestID]{None[engine.RequestID](), Some(first), None[engine.RequestID]()},
+			failed:     []bool{false, false, true},
+		},
+		"AutocommitOff": {
+			statements: []string{"SET autocommit=0", "SELECT 1", "SELECT 2"},
+			named:      []Option[engine.RequestID]{None[engine.RequestID](), Some(first), Some(second)},
+			expected:   []Option[engine.RequestID]{None[engine.RequestID](), Some(first), None[engine.RequestID]()},
+			failed:     []bool{false, false, true},
+		},
+		"SameRequest": {
+			statements: []string{"BEGIN", "SELECT 1", "COMMIT"},
+			named:      []Option[engine.RequestID]{Some(first), Some(first), Some(first)},
+			expected:   []Option[engine.RequestID]{Some(first), Some(first), Some(first)},
+			failed:     []bool{false, false, false},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			parser := normaliser.NewParser()
+			transactions := newTransactions()
+			requests, failed := []Option[engine.RequestID]{}, []bool{}
+			for index, statement := range test.statements {
+				_, _, requestID, err := transactions.next(parser.Parse(statement), test.named[index])
+				requests, failed = append(requests, requestID), append(failed, err != nil)
+			}
+			assert.Equal(t, test.expected, requests)
+			assert.Equal(t, test.failed, failed)
 		})
 	}
 }

@@ -47,7 +47,9 @@ message ReportRequest {
 }
 
 message ReportResponse {
-  // RunID is the run a shadowed start event begins.
+  // RunID is the run a shadowed start event begins. It is also the run's
+  // SPECTRE request ID, which the reference passes on to every dependency call
+  // of the run's work, as it does the ID of a mirrored request.
   optional string run_id = 1;
   // Result is what the candidate's send returns, built from the reference's.
   optional Result result = 2;
@@ -56,7 +58,9 @@ message ReportResponse {
 message ReceiveRequest {}
 
 message ReceiveResponse {
-  // RunID is the run the candidate starts, which it reports its events in.
+  // RunID is the run the candidate starts, which it reports its events in. It
+  // is also the run's SPECTRE request ID, which the candidate passes on to
+  // every dependency call of the run's work, as it does the ID of a mirrored request.
   string run_id = 1;
   // Event is the event to start work for, in the candidate's terms.
   Event event = 2;

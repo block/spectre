@@ -12,8 +12,8 @@ import (
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 )
 
-// sessionCommand reports whether a command only changes session state: it selects a database, or
-// holds only SET statements. Neither is paired, so neither needs a request ID.
+// sessionCommand reports whether a command only changes session state: it selects a database, or holds
+// only SET statements and transaction starts, which drivers send themselves. None is paired or needs a request ID.
 func sessionCommand(command normaliser.Command) bool {
 	if _, selects := normaliser.SelectedDatabase(command); selects {
 		return true
@@ -23,7 +23,9 @@ func sessionCommand(command normaliser.Command) bool {
 		return false
 	}
 	for _, statement := range query.Statements {
-		if _, set := statement.(*ast.SetStmt); !set {
+		switch statement.(type) {
+		case *ast.SetStmt, *ast.BeginStmt:
+		default:
 			return false
 		}
 	}

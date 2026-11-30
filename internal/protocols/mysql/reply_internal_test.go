@@ -10,12 +10,15 @@ import (
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"go.jetify.com/typeid"
 
+	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/mysql/exact"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
 	"github.com/block/spectre/internal/proxy"
+	"github.com/block/spectre/internal/schema"
 )
 
 var items = normaliser.Rows{
@@ -159,9 +162,12 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyChangeSessionState(t 
 			command: mysql.COM_STMT_PREPARE, text: "SELECT sku FROM items WHERE id = ?",
 			expected: Some(egressReason(model.QuarantineUnable, "command", "prepared statements are not supported")),
 		},
-		"Set":    {command: mysql.COM_QUERY, text: "SET time_zone = '+00:00'; SET @mark = 1", expected: None[model.QuarantineReason]()},
-		"Use":    {command: mysql.COM_QUERY, text: "USE shop", expected: None[model.QuarantineReason]()},
-		"InitDB": {command: mysql.COM_INIT_DB, text: "shop", expected: None[model.QuarantineReason]()},
+		"Set": {command: mysql.COM_QUERY, text: "SET time_zone = '+00:00'; SET @mark = 1", expected: None[model.QuarantineReason]()},
+		// Drivers start transactions themselves, so they carry no request ID.
+		"Begin":            {command: mysql.COM_QUERY, text: "BEGIN", expected: None[model.QuarantineReason]()},
+		"StartTransaction": {command: mysql.COM_QUERY, text: "START TRANSACTION READ ONLY", expected: None[model.QuarantineReason]()},
+		"Use":              {command: mysql.COM_QUERY, text: "USE shop", expected: None[model.QuarantineReason]()},
+		"InitDB":           {command: mysql.COM_INIT_DB, text: "shop", expected: None[model.QuarantineReason]()},
 		"SetAndOther": {
 			command: mysql.COM_QUERY, text: "SET @mark = 1; SELECT id, sku FROM items",
 			expected: Some(egressReason(model.QuarantinePairing, "SET", "reference statement carries no SPECTRE request ID")),
@@ -182,6 +188,70 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyChangeSessionState(t 
 		})
 	}
 }
+
+// A pool resets a connection between requests, which ends its open transaction, so a statement
+// after the reset never takes the request of the transaction before it. A refused reset ends nothing.
+func TestConnectionResetsEndTheTransactionsRequest(t *testing.T) {
+	requestID := typeid.Must(typeid.New[engine.RequestID]())
+	for name, test := range map[string]struct {
+		reply              []byte
+		expectedRequests   []Option[engine.RequestID]
+		expectedQuarantine Option[model.QuarantineReason]
+	}{
+		"Accepted": {
+			reply:              frame(1, ok(0, 0, mysql.SERVER_STATUS_AUTOCOMMIT, 0)),
+			expectedRequests:   []Option[engine.RequestID]{Some(requestID)},
+			expectedQuarantine: Some(egressReason(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID")),
+		},
+		"Refused": {
+			reply:              frame(1, errorPayload(mysql.NewError(mysql.ER_UNKNOWN_ERROR, "refused"))),
+			expectedRequests:   []Option[engine.RequestID]{Some(requestID), Some(requestID)},
+			expectedQuarantine: None[model.QuarantineReason](),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := budgetedServer()
+			reference := &recordingAcceptor{}
+			server.reference = reference
+			observer := newObserver(t.Context(), server, exact.New().NewSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			named := " /* " + requestID.String() + " */"
+
+			observer.sent(append([]byte{mysql.COM_QUERY}, "BEGIN"+named...), true)
+			receive(observer, frame(1, ok(0, 0, mysql.SERVER_STATUS_IN_TRANS, 0)))
+			observer.sent(append([]byte{mysql.COM_QUERY}, "SELECT id, sku FROM items"+named...), true)
+			receive(observer, packetsOf(items, mysql.SERVER_STATUS_IN_TRANS, true))
+			observer.sent([]byte{mysql.COM_RESET_CONNECTION}, true)
+			receive(observer, test.reply)
+			observer.sent(append([]byte{mysql.COM_QUERY}, "SELECT id, sku FROM items"...), true)
+			receive(observer, packetsOf(items, 0, true))
+
+			assert.Equal(t, test.expectedRequests, reference.requests)
+			reason := None[model.QuarantineReason]()
+			if quarantine, ok := server.candidates.QuarantineStatus().Get(); ok {
+				reason = Some(quarantine.Reason)
+			}
+			assert.Equal(t, test.expectedQuarantine, reason)
+		})
+	}
+}
+
+// recordingAcceptor records the request of each reference unit offered to egress, and releases its reply.
+type recordingAcceptor struct {
+	requests []Option[engine.RequestID]
+}
+
+func (r *recordingAcceptor) ProcessRequest(_ context.Context, requestID Option[engine.RequestID], _ model.Route, _ Option[string],
+	_ func(ctx context.Context) (schema.Value, error),
+) (engine.Decision, error) {
+	r.requests = append(r.requests, requestID)
+	return engine.DecisionForward{}, nil
+}
+
+func (r *recordingAcceptor) ProcessResponse(_ context.Context, _ engine.Exchange, response engine.Response) {
+	response.Raw.Release()
+}
+
+func (r *recordingAcceptor) Unable(context.Context, engine.Exchange, error) {}
 
 // egressReason is the reason MySQL traffic of route quarantined the candidate for.
 func egressReason(kind model.QuarantineKind, route model.Route, detail string) model.QuarantineReason {

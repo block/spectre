@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
@@ -52,8 +53,8 @@ type transactions struct {
 	open   bool
 	// started counts the connection's transactions, so a new one is told from the last.
 	started uint64
-	// requestID is the last request a statement of the current transaction named. A transaction
-	// belongs to one request, so it is the request of its statements that name none.
+	// requestID is the request that the current transaction's statements named. A transaction
+	// belongs to one request, so it is also the request of its statements that name none.
 	requestID Option[engine.RequestID]
 }
 
@@ -61,25 +62,30 @@ func newTransactions() *transactions {
 	return &transactions{}
 }
 
-// next follows a command that names a request, if any, and returns the transaction it ran
-// in and the request it belongs to. One inside a transaction that names none takes the transaction's.
+// next follows a command that names a request, if any, and returns the transaction it ran in and the request it
+// belongs to. One inside a transaction that names none takes the transaction's, and one that names another fails.
 func (t *transactions) next(command normaliser.Command, named Option[engine.RequestID],
-) (transaction uint64, inside bool, requestID Option[engine.RequestID]) {
+) (transaction uint64, inside bool, requestID Option[engine.RequestID], err error) {
 	before := t.started
 	inside = t.follow(command)
 	if t.started != before {
 		t.requestID = None[engine.RequestID]()
 	}
-	if _, ok := named.Get(); ok {
-		if t.open {
-			t.requestID = named
-		}
-		return t.started, inside, named
+	id, ok := named.Get()
+	switch {
+	case !ok && inside:
+		return t.started, inside, t.requestID, nil
+	case !ok:
+		return t.started, inside, None[engine.RequestID](), nil
 	}
-	if inside {
-		return t.started, inside, t.requestID
+	// A transaction that outlives its request, such as one left open on a pooled connection, names two.
+	if current, opened := t.requestID.Get(); inside && opened && current != id {
+		return t.started, inside, None[engine.RequestID](), errors.New("transaction carries conflicting SPECTRE request IDs")
 	}
-	return t.started, inside, None[engine.RequestID]()
+	if t.open {
+		t.requestID = named
+	}
+	return t.started, inside, named, nil
 }
 
 // follow follows a command, and reports whether it ran in a transaction.
@@ -149,25 +155,31 @@ func newReferenceTransactions() *referenceTransactions {
 	return &referenceTransactions{transactions: newTransactions()}
 }
 
-// follow follows a command whose units are not offered, and returns the request it belongs to.
-func (r *referenceTransactions) follow(command normaliser.Command, named Option[engine.RequestID]) Option[engine.RequestID] {
-	_, _, requestID := r.transactions.next(command, named)
-	return requestID
+// reset forgets the connection's transactions after a connection reset, which ends any open transaction
+// and turns autocommit back on, so no request's ID outlives it on the connection.
+func (r *referenceTransactions) reset() {
+	*r = *newReferenceTransactions()
 }
 
-// scope follows a command, and returns its request and its units keyed by their request and transaction. The
-// transaction's first unit pairs with any transaction's first, and names the transaction to the candidate that claims it.
+// follow follows a command whose units are not offered, and returns the request it belongs to.
+func (r *referenceTransactions) follow(command normaliser.Command, named Option[engine.RequestID]) (Option[engine.RequestID], error) {
+	_, _, requestID, err := r.transactions.next(command, named)
+	return requestID, err
+}
+
+// scope follows a command, and returns its request and its units keyed by their request and transaction, or why it
+// has no request. The transaction's first unit pairs with any transaction's first, and names it to the candidate that claims it.
 func (r *referenceTransactions) scope(command normaliser.Command, named Option[engine.RequestID],
 	units func() []normaliser.Unit,
-) (Option[engine.RequestID], []scopedUnit) {
-	started, inside, requestID := r.transactions.next(command, named)
+) (Option[engine.RequestID], []scopedUnit, error) {
+	started, inside, requestID, err := r.transactions.next(command, named)
 	offered := units()
 	scoped := make([]scopedUnit, 0, len(offered))
 	if !inside {
 		for _, unit := range offered {
 			scoped = append(scoped, scopedUnit{Unit: unit, requestID: requestID, pairing: pairing{Key: unit.Key}})
 		}
-		return requestID, scoped
+		return requestID, scoped, err
 	}
 	id, ok := r.current.Get()
 	if !ok || r.started != started {
@@ -184,7 +196,7 @@ func (r *referenceTransactions) scope(command normaliser.Command, named Option[e
 		}
 		scoped = append(scoped, scopedUnit{Unit: unit, requestID: requestID, pairing: pairing{Key: unit.Key, Transaction: Some(id)}})
 	}
-	return requestID, scoped
+	return requestID, scoped, err
 }
 
 // candidateTransactions keys a candidate connection's claims by the request the current
@@ -202,13 +214,15 @@ func newCandidateTransactions() *candidateTransactions {
 	return &candidateTransactions{transactions: newTransactions()}
 }
 
-// next follows the command whose units are claimed next, which names a request, if any.
-func (c *candidateTransactions) next(command normaliser.Command, named Option[engine.RequestID]) {
-	started, inside, requestID := c.transactions.next(command, named)
+// next follows the command whose units are claimed next, which names a request, if any, and returns why
+// the command has no request when its transaction names another.
+func (c *candidateTransactions) next(command normaliser.Command, named Option[engine.RequestID]) error {
+	started, inside, requestID, err := c.transactions.next(command, named)
 	if !inside || started != c.started {
 		c.started, c.claims = started, None[transactionID]()
 	}
 	c.inside, c.request = inside, requestID
+	return err
 }
 
 // requestID is the request that the current command belongs to, if any.

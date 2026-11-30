@@ -239,12 +239,14 @@ the W3C `baggage` header. Both services must pass `baggage` on from each request
 to the dependency calls they make for it, as OpenTelemetry's `baggage`
 propagator does. Egress removes the member before a call reaches a dependency,
 and ingress replaces any that a client sends. MySQL statements carry the ID in
-a comment instead, as [MySQL](#mysql) describes.
+a comment instead, as [MySQL](#mysql) describes. A shadowed run of background
+work has an ID too, its run ID, which both services pass on in the same way, as
+[Events](#events) describes.
 
 A candidate call without a request ID gets a `502` and quarantines the candidate
 as `pairing`, as does one whose ID is malformed. A reference call without one
 belongs to no mirrored request, such as a call for a request ingress did not
-mirror or for background work. It is forwarded but never paired, so it
+mirror or for background work that is not shadowed. It is forwarded but never paired, so it
 never quarantines. MySQL statements are the exception: a reference statement
 without an ID quarantines the candidate, as [MySQL](#mysql) describes.
 
@@ -379,11 +381,13 @@ candidate's selections itself, and follows the reference's once the server
 accepts them. Selections are not paired.
 
 `SET` statements only change session state, so they are not paired either, and
-need no request ID. The proxy accepts the candidate's itself, and forwards the
-reference's. Neither side's settings are compared yet, so a candidate that sets
-up its session differently, such as with another `time_zone` or `sql_mode`, is
-not detected. A query is a `SET` statement only when every statement in it is
-one.
+need no request ID. Neither are transaction starts, `BEGIN` and `START
+TRANSACTION`, which drivers send themselves. The proxy accepts the candidate's
+itself, and forwards the reference's. Neither side's settings are compared yet,
+so a candidate that sets up its session differently, such as with another
+`time_zone` or `sql_mode`, or that starts transactions with other options, such
+as `READ ONLY`, is not detected. A query counts as one of these only when every
+statement in it is a `SET` statement or a transaction start.
 
 The candidate can send only text statements and select a database. A prepared
 statement, a column listing, or any other command gets an error and quarantines
@@ -406,18 +410,23 @@ may be anywhere in the statement, but not in a string, a quoted name, an
 optimiser hint or an executable comment. The server receives the comment
 unchanged, and ignores it.
 
-A statement without a request ID that runs inside a transaction belongs to the
-request named by the transaction's last statement that had one. A `COMMIT` or
-`ROLLBACK` that a driver sends itself therefore still pairs. A `START
-TRANSACTION` that a driver sends itself runs in no transaction, so it needs an
-ID of its own.
+A transaction belongs to one request. A statement without a request ID that runs
+inside a transaction belongs to the request that the transaction's other
+statements name, so a `COMMIT` or `ROLLBACK` that a driver sends itself still
+pairs. Whether statements run in a transaction is still compared, because the
+first paired statement of a transaction pairs only with the first of another. A
+statement that names another request than the rest of its transaction, as one
+left open on a pooled connection would, quarantines the candidate as `pairing`.
+A connection reset, which a pool may send between requests, ends
+the connection's transaction and turns autocommit back on, so a statement after
+it never takes the ID of a statement before it.
 
 A candidate statement without a request ID gets an error and quarantines the
 candidate as `pairing`, as does one whose ID is malformed or that names
 different IDs. A reference statement without a valid request ID still reaches
 the server, but no candidate statement can pair with it, so it quarantines the
-candidate as `pairing` too. Only `SET` statements and database selections need
-no ID.
+candidate as `pairing` too. Only `SET` statements, transaction starts and
+database selections need no ID.
 
 Each reference statement answers one candidate statement of the same request.
 A candidate statement that no reference statement matches within
@@ -573,6 +582,11 @@ work produces, such as a job it enqueues:
 - For an event that work produces, the reference passes the run ID and what its
   send returned, either a message or a failure. Events outside a run are not
   compared.
+
+A run ID is the run's request ID, as an ID that ingress gives a mirrored request
+is. Both services must pass it on to every dependency call their work for the
+run makes: as the `spectre_request_id` member of the `baggage` header, and in a
+comment on each MySQL statement. Egress then pairs those calls within the run.
 
 The candidate keeps a `Receive` stream open, runs each run it receives, and calls
 `Report` with the run ID for each event the work produces. `Report` returns the

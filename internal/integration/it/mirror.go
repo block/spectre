@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,8 @@ import (
 
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols"
+	eventprotocol "github.com/block/spectre/internal/protocols/event"
+	eventscript "github.com/block/spectre/internal/protocols/event/script"
 	httpprotocol "github.com/block/spectre/internal/protocols/http"
 	"github.com/block/spectre/internal/protocols/http/script"
 	mysqlprotocol "github.com/block/spectre/internal/protocols/mysql"
@@ -56,6 +59,7 @@ const (
 const (
 	httpProtocol  = script.Protocol
 	mysqlProtocol = scripted.Protocol
+	eventProtocol = eventscript.Protocol
 )
 
 // Egress is where a service sends its dependency calls, with the transport to
@@ -103,6 +107,8 @@ type setup struct {
 	mysql Option[[]string]
 	// mysqlSavedRepliesSize overrides the bytes of reference replies the MySQL proxy saves.
 	mysqlSavedRepliesSize Option[int]
+	// events serves the event protocol.
+	events bool
 }
 
 func newSetup() *setup {
@@ -148,6 +154,11 @@ func MySQL(statements ...string) Setting {
 // MySQLSavedRepliesBytes sets how many bytes of reference replies the MySQL proxy saves.
 func MySQLSavedRepliesBytes(size int) Setting {
 	return func(setup *setup) { setup.mysqlSavedRepliesSize = Some(size) }
+}
+
+// Events serves the event protocol, which the test reports events to and receives runs from.
+func Events() Setting {
+	return func(setup *setup) { setup.events = true }
 }
 
 // ScriptsDir loads the comparison scripts in dir instead.
@@ -196,6 +207,23 @@ func (s *setup) createDatabase(t *testing.T, w *watch, listeners proxies.Listene
 		args = append(args, "--mysql-saved-replies-bytes="+strconv.Itoa(size))
 	}
 	return args, Some(created)
+}
+
+// serveEvents opens the event listeners, if the mirror serves events, and returns the proxy's flags for them.
+func (s *setup) serveEvents(t *testing.T, listeners proxies.Listeners) (args []string, events Option[*EventServices]) {
+	t.Helper()
+	if !s.events {
+		return nil, None[*EventServices]()
+	}
+	reference, candidate := listen(t), listen(t)
+	listeners.Providers[eventProtocol] = map[string]net.Listener{
+		eventprotocol.ReferenceListener: reference, eventprotocol.CandidateListener: candidate,
+	}
+	args = []string{
+		"--event-reference-listen=" + reference.Addr().String(),
+		"--event-candidate-listen=" + candidate.Addr().String(),
+	}
+	return args, Some(&EventServices{t: t, reference: eventClient(reference), candidate: eventClient(candidate)})
 }
 
 // writeScripts returns the directory of the comparison scripts, writing those
@@ -275,6 +303,7 @@ type Mirror struct {
 	Candidate    *Counter
 	t            *testing.T
 	mysql        Option[*Database]
+	events       Option[*EventServices]
 	dependencies map[string]*Counter
 	client       *http.Client
 	server       *client.Client
@@ -321,6 +350,8 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	m.CandidateEgress = newEgressEndpoint(t, httpClient, baseURL(bound[httpprotocol.CandidateEgressListener]))
 	mysqlArgs, database := setup.createDatabase(t, m.watch, listeners)
 	m.mysql = database
+	eventArgs, events := setup.serveEvents(t, listeners)
+	m.events = events
 	referenceListener, candidateListener := listen(t), listen(t)
 	m.Reference = serveService(t, referenceListener, referenceService, m.ReferenceEgress.url(), m.mysqlHandle(false))
 	m.Candidate = serveService(t, candidateListener, candidateService, m.CandidateEgress.url(), m.mysqlHandle(true))
@@ -331,7 +362,8 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	registry := protocols.NewRegistry()
 	assert.NoError(t, registry.Register(httpprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(mysqlprotocol.NewProvider()))
-	protocolstest.Configure(t, registry.Plugins(), append(httpArgs, mysqlArgs...)...)
+	assert.NoError(t, registry.Register(eventprotocol.NewProvider()))
+	protocolstest.Configure(t, registry.Plugins(), slices.Concat(httpArgs, mysqlArgs, eventArgs)...)
 	proxy, err := proxies.New(ctx, proxyConfig, registry)
 	assert.NoError(t, err)
 	assert.NoError(t, proxy.StartListeners(ctx, listeners))
@@ -358,6 +390,16 @@ func (m *Mirror) MySQL() *Database {
 		m.t.Fatal("the mirror has no MySQL database")
 	}
 	return database
+}
+
+// Events returns where the test reports the services' events.
+func (m *Mirror) Events() *EventServices {
+	m.t.Helper()
+	events, ok := m.events.Get()
+	if !ok {
+		m.t.Fatal("the mirror does not serve events")
+	}
+	return events
 }
 
 // mysqlHandle returns where the reference or the candidate reaches the mirror's database, if it has one.
