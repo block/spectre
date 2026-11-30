@@ -2,8 +2,10 @@ package javascript_test
 
 import (
 	"context"
+	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
@@ -372,7 +374,7 @@ func TestNormaliserResults(t *testing.T) {
 		"Function":                 {normaliser: `() => () => true`, expected: result{Failed: true}},
 		"NestedFunction":           {normaliser: `() => ({nested: () => true})`, expected: result{Failed: true}},
 		"NaN":                      {normaliser: `() => NaN`, expected: result{Failed: true}},
-		"BigInt":                   {normaliser: `() => 1n`, expected: result{Failed: true}},
+		"BigInt":                   {normaliser: `() => 12345678901234567890123n`, expected: result{Normalised: Some(unknownValue(t, `12345678901234567890123`))}},
 		"Throws":                   {normaliser: `() => { throw new Error("failed"); }`, expected: result{Failed: true}},
 	}
 	for name, test := range tests {
@@ -391,6 +393,26 @@ func TestNormaliserResults(t *testing.T) {
 			assert.Equal(t, test.expected, result{Normalised: normalised, Failed: err != nil})
 		})
 	}
+}
+
+// assert.Equal prints a big.Int field as its address, so this compares the encoded result.
+func TestNormaliserReturnsBigIntBeyondFloatRange(t *testing.T) {
+	program, err := newProgram(t, `
+		spectre.field<v1.Response, "values">((() => 10n ** 400n) as (value: string[]) => any);
+	`)
+	assert.NoError(t, err)
+	evaluator, err := program.NewEvaluator(t.Context())
+	assert.NoError(t, err)
+	defer evaluator.Close()
+
+	normalised, err := evaluator.NormaliseField(javascript.NewFieldTarget("test.v1.Response", "values"), Some(unknownValue(t, `["b","a"]`)))
+
+	assert.NoError(t, err)
+	value, ok := normalised.Get()
+	assert.True(t, ok)
+	encoded, err := value.MarshalJSON()
+	assert.NoError(t, err)
+	assert.Equal(t, "1"+strings.Repeat("0", 400), string(encoded))
 }
 
 func TestNormalisersCannotReplaceJSONHelpers(t *testing.T) {
@@ -451,6 +473,37 @@ func TestEvaluatorProtectsArgumentsFromMutation(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, Some(unknownValue(t, `{"value":"changed"}`)), normalised)
 	assert.Equal(t, unknownValue(t, `{"value":"original"}`), value)
+}
+
+func TestEvaluatorCopiesArgumentsIntoScripts(t *testing.T) {
+	huge, ok := new(big.Int).SetString("12345678901234567890123", 10)
+	assert.True(t, ok)
+	tests := map[string]struct {
+		normaliser string
+		argument   schema.Value
+		expected   schema.Value
+	}{
+		"BigIntStaysExact": {normaliser: `(value) => value + 1n`, argument: schema.NewBigInt(huge), expected: unknownValue(t, `12345678901234567890124`)},
+		"ProtoKeyIsOwn":    {normaliser: `(value) => Object.keys(value)`, argument: unknownValue(t, `{"__proto__":1}`), expected: unknownValue(t, `["__proto__"]`)},
+		"KeysAreSorted":    {normaliser: `(value) => Object.keys(value)`, argument: unknownValue(t, `{"d":1,"b":2,"e":3,"a":4,"c":5}`), expected: unknownValue(t, `["a","b","c","d","e"]`)},
+		"NestedValues":     {normaliser: `(value) => value`, argument: unknownValue(t, `{"a":[1,"b",true,null],"c":{}}`), expected: unknownValue(t, `{"a":[1,"b",true,null],"c":{}}`)},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			program, err := newProgram(t, `
+				spectre.field<v1.Response, "values">((`+test.normaliser+`) as (value: any) => any);
+			`)
+			assert.NoError(t, err)
+			evaluator, err := program.NewEvaluator(t.Context())
+			assert.NoError(t, err)
+			defer evaluator.Close()
+
+			normalised, err := evaluator.NormaliseField(javascript.NewFieldTarget("test.v1.Response", "values"), Some(test.argument))
+
+			assert.NoError(t, err)
+			assert.Equal(t, Some(test.expected), normalised)
+		})
+	}
 }
 
 func TestEvaluatorsKeepConcurrentRuntimesIsolated(t *testing.T) {

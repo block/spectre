@@ -71,6 +71,9 @@ declare module "raw" {
   interface Holder {
     id: string;
   }
+  interface Account { kind: "account"; id: string; balance: bigint }
+  interface Card { kind: "card"; number: string }
+  interface Wallet { source: Account | Card }
 }
 `
 
@@ -379,6 +382,46 @@ func TestCompareAppliesNormalisers(t *testing.T) {
 			reference: `{"stable":"same","users":[` + strings.Repeat(`{"name":"alice"},`, 100) + `{"name":"alice"}]}`,
 			candidate: `{"stable":"same","users":[` + strings.Repeat(`{"name":"bob"},`, 100) + `{"name":"bob"}]}`,
 			expected:  []string{"~ $.users[*].name ×100", "… more"},
+		},
+		"MessageNormaliserAppliesToUnionMember": {
+			typeName:  "raw.Wallet",
+			script:    `spectre.message<raw.Card>((card) => card && { ...card, number: card.number.slice(-4) });`,
+			reference: `{"source":{"kind":"card","number":"11114242"}}`,
+			candidate: `{"source":{"kind":"card","number":"22224242"}}`,
+		},
+		"NormaliserMayRemoveUnionDiscriminant": {
+			typeName: "raw.Wallet",
+			script: `
+				interface NormalisedCard { kind?: "card"; number: string }
+				spectre.message<raw.Card, NormalisedCard>((card) => card && { number: card.number.slice(-4) });
+			`,
+			reference: `{"source":{"kind":"card","number":"11114242"}}`,
+			candidate: `{"source":{"kind":"card","number":"22224242"}}`,
+		},
+		"NormalisedUnionMembersSortByName": {
+			typeName: "raw.Wallet",
+			script: `
+				interface ZAccount { kind: "account"; id: string; balance: bigint }
+				interface YCard { kind: "card"; number: string }
+				interface NormalisedWallet { source: ZAccount | YCard }
+				spectre.message<raw.Account, ZAccount>();
+				spectre.message<raw.Card, YCard>((card) => card && { ...card, number: card.number.slice(-4) });
+				spectre.message<raw.Wallet, NormalisedWallet>();
+			`,
+			reference: `{"source":{"kind":"card","number":"11114242"}}`,
+			candidate: `{"source":{"kind":"card","number":"22224242"}}`,
+		},
+		"BigIntIsJavaScriptBigInt": {
+			typeName:  "raw.Wallet",
+			script:    `spectre.field<raw.Account, "balance">((balance) => balance / 10n);`,
+			reference: `{"source":{"kind":"account","id":"a","balance":12345678901234567890123}}`,
+			candidate: `{"source":{"kind":"account","id":"a","balance":12345678901234567890129}}`,
+		},
+		"DifferencesNameUnionMemberFields": {
+			typeName:  "raw.Wallet",
+			reference: `{"source":{"kind":"account","id":"a","balance":12345678901234567890123}}`,
+			candidate: `{"source":{"kind":"account","id":"a","balance":12345678901234567890124}}`,
+			expected:  []string{"~ $.source.balance"},
 		},
 		"ExplicitDefaultsRemainPresent": {
 			typeName:  "raw.Response",

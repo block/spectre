@@ -95,9 +95,16 @@ func ParseSources(ctx context.Context, sources map[string]string, payloads ...st
 	return FromProgram(program, sources, payloads, nil)
 }
 
+// Reference is a script's type argument that names a schema type. Only one that
+// AllowsUnion may name a union of object types instead of an object type.
+type Reference struct {
+	Node        *ts.Node
+	AllowsUnion bool
+}
+
 // FromProgram reads the types that sources, payloads and references declare in a program
 // built from ProgramFiles. Payload modules are under "spectre." and sources cannot declare them.
-func FromProgram(program *ts.Program, sources map[string]string, payloads []string, references []*ts.Node) (*Schema, error) {
+func FromProgram(program *ts.Program, sources map[string]string, payloads []string, references []Reference) (*Schema, error) {
 	payloadModules := map[string]bool{}
 	for index := range payloads {
 		file := program.SourceFile(payloadFile(index))
@@ -228,28 +235,36 @@ type pendingType struct {
 	t        *ts.Type
 }
 
+// pendingUnion is a union whose discriminant needs its members' fields, which may not be read yet.
+type pendingUnion struct {
+	declared *UnionType
+	at       *ts.Node
+}
+
 // reader converts checked declarations to the schema model. It creates each named
 // object type once and fills in its fields later, so recursive references terminate.
 type reader struct {
 	checker *ts.Checker
 	pending []pendingType
+	unions  []pendingUnion
 	objects map[TypeRef]*ObjectType
+	named   map[TypeRef]*UnionType
 	symbols map[TypeRef]*ts.Symbol
 	methods []Method
 }
 
 func newReader(checker *ts.Checker) *reader {
-	return &reader{checker: checker, objects: map[TypeRef]*ObjectType{}, symbols: map[TypeRef]*ts.Symbol{}}
+	return &reader{checker: checker, objects: map[TypeRef]*ObjectType{}, named: map[TypeRef]*UnionType{}, symbols: map[TypeRef]*ts.Symbol{}}
 }
 
-func (r *reader) read(modules map[string]bool, references []*ts.Node) (*Schema, error) {
+func (r *reader) read(modules map[string]bool, references []Reference) (*Schema, error) {
 	for _, module := range slices.Sorted(maps.Keys(modules)) {
 		if err := r.members(r.checker.TryFindAmbientModule(module)); err != nil {
 			return nil, err
 		}
 	}
 	for _, reference := range references {
-		if _, err := r.objectReference(r.checker.GetTypeFromTypeNode(reference), reference); err != nil {
+		if err := r.reference(reference); err != nil {
 			return nil, err
 		}
 	}
@@ -262,7 +277,36 @@ func (r *reader) read(modules map[string]bool, references []*ts.Node) (*Schema, 
 		}
 		types = append(types, next.declared)
 	}
-	return New(types, r.methods)
+	for _, union := range r.unions {
+		discriminant, err := discriminantOf(union.declared)
+		if err != nil {
+			return nil, errors.Errorf("%s: %v", ts.Location(union.at), err)
+		}
+		union.declared.Discriminant = discriminant
+	}
+	return New(types, slices.Collect(maps.Values(r.named)), r.methods)
+}
+
+func (r *reader) reference(reference Reference) error {
+	t := r.checker.GetTypeFromTypeNode(reference.Node)
+	if !reference.AllowsUnion {
+		_, err := r.objectReference(t, reference.Node)
+		return err
+	}
+	read, err := r.typeOf(t, reference.Node)
+	if err != nil {
+		return err
+	}
+	switch read := read.(type) {
+	case *ObjectType:
+		return nil
+	case *UnionType:
+		if read.Name.Ok() {
+			return nil
+		}
+	case StringType, NumberType, BigIntType, BooleanType, EnumType, UnknownType, NullableType, ListType, MapType, UnionMemberType:
+	}
+	return errors.Errorf("%s: expected an object type or a named union of them, found %s", ts.Location(reference.Node), read)
 }
 
 // members reads every export of a module or namespace, so unreferenced types are
@@ -391,6 +435,8 @@ func (r *reader) nonNullType(t *ts.Type, at *ts.Node) (Type, error) {
 		return StringType{}, nil
 	case flags&ts.TypeFlagsNumber != 0:
 		return NumberType{}, nil
+	case flags&ts.TypeFlagsBigInt != 0:
+		return BigIntType{}, nil
 	case flags&(ts.TypeFlagsStringLiteral|ts.TypeFlagsUnion) != 0:
 		return r.union(t, at)
 	case flags&ts.TypeFlagsObject != 0:
@@ -403,12 +449,15 @@ func (r *reader) unsupported(t *ts.Type, at *ts.Node) error {
 	return errors.Errorf("%s: type %s is not supported in schemas", ts.Location(at), r.checker.TypeToString(t))
 }
 
-// union reads string literals as an enum, or as a number's literals when the
-// union also contains number.
+// union reads string literals as an enum, as a number's literals when the union also
+// contains number, or object types as a union of them.
 func (r *reader) union(t *ts.Type, at *ts.Node) (Type, error) {
 	members := []*ts.Type{t}
 	if t.Flags()&ts.TypeFlagsUnion != 0 {
 		members = t.Types()
+	}
+	if slices.ContainsFunc(members, func(member *ts.Type) bool { return member.Flags()&ts.TypeFlagsObject != 0 }) {
+		return r.objectUnion(t, members, at)
 	}
 	literals := make([]string, 0, len(members))
 	number := false
@@ -425,17 +474,88 @@ func (r *reader) union(t *ts.Type, at *ts.Node) (Type, error) {
 	}
 	// The checker orders union members itself, so declaration order is lost.
 	slices.Sort(literals)
-	name := None[TypeRef]()
-	if alias := t.Alias(); alias != nil {
-		// The alias name only renders the union, so one declared outside a module is dropped.
-		if qualified, err := qualifiedName(alias.Symbol()); err == nil {
-			name = Some(qualified)
-		}
-	}
+	name := aliasName(t)
 	if number {
 		return NumberType{Name: name, Literals: literals}, nil
 	}
 	return EnumType{Name: name, Literals: literals}, nil
+}
+
+// objectUnion reads a named union once, so the schema can look it up by its name.
+func (r *reader) objectUnion(t *ts.Type, members []*ts.Type, at *ts.Node) (Type, error) {
+	alias := aliasName(t)
+	name, named := alias.Get()
+	if named {
+		if err := r.claim(name, t.Alias().Symbol(), at); err != nil {
+			return nil, err
+		}
+		if declared, read := r.named[name]; read {
+			return declared, nil
+		}
+	}
+	declared := &UnionType{Name: alias, Members: make([]*ObjectType, 0, len(members))}
+	if named {
+		r.named[name] = declared
+	}
+	for _, member := range members {
+		read, err := r.typeOf(member, at)
+		if err != nil {
+			return nil, err
+		}
+		object, ok := read.(*ObjectType)
+		if !ok {
+			return nil, errors.Errorf("%s: unions may only mix object types with other object types, found %s", ts.Location(at), read)
+		}
+		declared.Members = append(declared.Members, object)
+	}
+	slices.SortFunc(declared.Members, func(left, right *ObjectType) int { return cmp.Compare(left.Name, right.Name) })
+	r.unions = append(r.unions, pendingUnion{declared: declared, at: at})
+	return declared, nil
+}
+
+// discriminantOf picks the first field, by name, that every member requires as string literals
+// that no other member has.
+func discriminantOf(union *UnionType) (string, error) {
+	names := []string{}
+	for _, field := range union.Members[0].Fields {
+		names = append(names, field.Name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if discriminates(union.Members, name) {
+			return name, nil
+		}
+	}
+	return "", errors.Errorf("unions of object types must share a required field of string literals that tells the members apart: %s", union)
+}
+
+func discriminates(members []*ObjectType, name string) bool {
+	seen := map[string]bool{}
+	for _, member := range members {
+		field, found := member.Field(name)
+		enum, isEnum := field.Type.(EnumType)
+		if !found || field.Optional || !isEnum {
+			return false
+		}
+		for _, literal := range enum.Literals {
+			if seen[literal] {
+				return false
+			}
+			seen[literal] = true
+		}
+	}
+	return true
+}
+
+// aliasName names a union by its alias. The name only renders the union, so one declared
+// outside a module is dropped.
+func aliasName(t *ts.Type) Option[TypeRef] {
+	if alias := t.Alias(); alias != nil {
+		if qualified, err := qualifiedName(alias.Symbol()); err == nil {
+			return Some(qualified)
+		}
+	}
+	return None[TypeRef]()
 }
 
 func (r *reader) object(t *ts.Type, at *ts.Node) (Type, error) {
@@ -463,19 +583,30 @@ func (r *reader) object(t *ts.Type, at *ts.Node) (Type, error) {
 	if err != nil {
 		return nil, errors.Errorf("%s: %s: %v", ts.Location(at), r.checker.TypeToString(t), err)
 	}
-	symbol := namedSymbol(t)
+	if err := r.claim(name, namedSymbol(t), at); err != nil {
+		return nil, err
+	}
 	declared, queued := r.objects[name]
 	if !queued {
 		declared = &ObjectType{Name: name}
 		r.objects[name] = declared
-		r.symbols[name] = symbol
 		r.pending = append(r.pending, pendingType{declared: declared, t: t})
 	}
-	if other := r.symbols[name]; other != symbol {
-		return nil, errors.Errorf("%s: types declared at %s and %s are both named %q", ts.Location(at),
+	return declared, nil
+}
+
+// claim gives name to the symbol first read with it. Object types and unions share names.
+func (r *reader) claim(name TypeRef, symbol *ts.Symbol, at *ts.Node) error {
+	other, claimed := r.symbols[name]
+	if !claimed {
+		r.symbols[name] = symbol
+		return nil
+	}
+	if other != symbol {
+		return errors.Errorf("%s: types declared at %s and %s are both named %q", ts.Location(at),
 			ts.Location(other.Declarations()[0]), ts.Location(symbol.Declarations()[0]), name)
 	}
-	return declared, nil
+	return nil
 }
 
 // namedSymbol returns the symbol TypeName names t by: its own, or the alias of a type literal.

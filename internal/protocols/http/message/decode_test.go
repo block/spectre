@@ -405,6 +405,47 @@ func TestRulesSelectEachResponse(t *testing.T) {
 	}
 }
 
+func TestRulesDecodeUnionResponses(t *testing.T) {
+	decoder := newDecoder(t, `
+		interface Circle { kind: "circle"; radius: number }
+		interface Square { kind: "square"; side: number }
+		type Shape = Circle | Square;
+		spectre.ingress.http("GET /shape").match<Shape>();
+		spectre.ingress.http("POST /test.v1.Service/Find").match<Shape>();
+	`)
+	for name, test := range map[string]struct {
+		method      string
+		path        string
+		contentType string
+		response    message.Response
+		expected    decoded
+	}{
+		"Member": {
+			method: http.MethodGet, path: "/shape", response: httpResponse(http.StatusOK, "application/json", `{"kind":"square","side":2}`),
+			expected: decoded{status: Some("200"), message: typed("Square", map[string]any{"kind": "square", "side": 2.0})},
+		},
+		"NoMember": {
+			method: http.MethodGet, path: "/shape", response: httpResponse(http.StatusOK, "application/json", `{"kind":"triangle"}`),
+			expected: decoded{status: Some("200"), failure: `decode response as Shape: validate response: $: field "kind" does not name a member of Shape`},
+		},
+		"Protobuf": {
+			method: http.MethodPost, path: "/test.v1.Service/Find", contentType: "application/x-protobuf",
+			response: protobufResponse(responseProto("first", "", nil)),
+			expected: decoded{status: Some("200"), failure: "protobuf responses cannot be decoded as Shape"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			header := http.Header{}
+			if test.contentType != "" {
+				header.Set("Content-Type", test.contentType)
+			}
+			content := decoder.Responses(test.method, test.path, "", header).Decode(t.Context(), test.response)
+
+			assert.Equal(t, test.expected, describe(t, content))
+		})
+	}
+}
+
 func TestRulesNormaliseResponses(t *testing.T) {
 	decoder := newDecoder(t, `
 		spectre.ingress.http("GET /status").match<spectre.Text>(({ status, body }) => ({ status: status === 201 ? 200 : status, body }));

@@ -203,6 +203,45 @@ func TestSameNameInDifferentModules(t *testing.T) {
 	}, schemaTypes(loaded))
 }
 
+func TestParsesUnionsAndBigInts(t *testing.T) {
+	loaded, err := schema.ParseSources(t.Context(), map[string]string{"a.d.ts": `
+declare module "m" {
+  export type Shape = Square | Circle;
+  export interface Circle { kind: "circle"; radius: number; label: string }
+  export interface Square { kind: "square" | "box"; side: bigint; label: string }
+  export interface A { shape: Shape; maybe: Circle | Square | null; shapes: (Circle | Square)[]; id: bigint }
+}
+`})
+	assert.NoError(t, err)
+	circle, err := loaded.Type("m.Circle")
+	assert.NoError(t, err)
+	square, err := loaded.Type("m.Square")
+	assert.NoError(t, err)
+	members := []*schema.ObjectType{circle, square}
+	unnamed := &schema.UnionType{Discriminant: "kind", Members: members}
+	declared, err := loaded.Type("m.A")
+	assert.NoError(t, err)
+	assert.Equal(t, &schema.ObjectType{Name: "m.A", Fields: []schema.Field{
+		{Name: "shape", Type: &schema.UnionType{Name: Some(schema.TypeRef("m.Shape")), Discriminant: "kind", Members: members}},
+		{Name: "maybe", Type: schema.NullableType{Type: unnamed}},
+		{Name: "shapes", Type: schema.ListType{Element: unnamed}},
+		{Name: "id", Type: schema.BigIntType{}},
+	}}, declared)
+	named, err := loaded.Named("m.Shape")
+	assert.NoError(t, err)
+	assert.Equal(t, schema.Type(&schema.UnionType{Name: Some(schema.TypeRef("m.Shape")), Discriminant: "kind", Members: members}), named)
+	object, err := loaded.Named("m.Circle")
+	assert.NoError(t, err)
+	assert.Equal(t, schema.Type(circle), object)
+	_, err = loaded.Named("m.Missing")
+	assert.EqualError(t, err, `type "m.Missing" is not declared`)
+	assert.Equal(t, []schema.Field{
+		{Name: "kind", Type: schema.EnumType{Literals: []string{"box", "square"}}},
+		{Name: "side", Type: schema.BigIntType{}},
+		{Name: "label", Type: schema.StringType{}},
+	}, square.Fields)
+}
+
 func TestRejectsDeclarations(t *testing.T) {
 	for name, test := range map[string]struct {
 		source string
@@ -242,6 +281,11 @@ func TestRejectsDeclarations(t *testing.T) {
 		"Overloads":         {source: `declare module "m" { interface B {} interface A { Get(a: B): B; Get(a: A): B } }`, error: "must have the form"},
 		"ServiceScalar":     {source: `declare module "m" { interface B {} interface A { Get(request: string): B } }`, error: "expected an object type, found string"},
 		"ServiceAsType":     {source: `declare module "m" { interface B {} interface S { Get(request: B): B } interface A { s: S } }`, error: "object types may only declare properties; m.S mixes them with methods"},
+		"ObjectOrScalar":    {source: `declare module "m" { interface B { k: "b" } interface A { a: B | string } }`, error: "unions may only mix object types with other object types, found string"},
+		"InlineMember":      {source: `declare module "m" { interface B { k: "b" } interface A { a: B | { k: "c" } } }`, error: "object types must be declared by name in a schema module"},
+		"NoDiscriminant":    {source: `declare module "m" { interface B { k: string } interface C { k: string } interface A { a: B | C } }`, error: "schema/a.d.ts:1:88: unions of object types must share a required field of string literals that tells the members apart: m.B | m.C"},
+		"SharedLiteral":     {source: `declare module "m" { interface B { k: "x" } interface C { k: "x" | "y" } interface A { a: B | C } }`, error: "must share a required field of string literals"},
+		"OptionalLiteral":   {source: `declare module "m" { interface B { k?: "b" } interface C { k: "c" } interface A { a: B | C } }`, error: "must share a required field of string literals"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := schema.ParseSources(t.Context(), map[string]string{"a.d.ts": test.source})
@@ -338,6 +382,9 @@ func TestRendersTypes(t *testing.T) {
 		"a.B | null":                 schema.NullableType{Type: object},
 		"(string | null)[]":          schema.ListType{Element: schema.NullableType{Type: schema.StringType{}}},
 		"Record<string, a.B | null>": schema.MapType{Element: schema.NullableType{Type: object}},
+		"bigint":                     schema.BigIntType{},
+		"(a.B | a.C)[]":              schema.ListType{Element: &schema.UnionType{Members: []*schema.ObjectType{object, {Name: "a.C"}}}},
+		"a.Shape | null":             schema.NullableType{Type: &schema.UnionType{Name: Some(schema.TypeRef("a.Shape")), Members: []*schema.ObjectType{object}}},
 	} {
 		assert.Equal(t, expected, declared.String())
 	}
@@ -353,9 +400,31 @@ func TestRejectsInvalidTypes(t *testing.T) {
 		"EnumWithoutLiterals":  {field: schema.EnumType{}, error: `field "a" of type "m.A": enum has no literals`},
 		"NestedNullable":       {field: schema.NullableType{Type: schema.NullableType{Type: schema.StringType{}}}, error: `field "a" of type "m.A": nullable type is nullable`},
 		"UndeclaredObjectType": {field: &schema.ObjectType{Name: "m.B"}, error: `field "a" of type "m.A": type "m.B" is not declared`},
+		"UnionDiscriminant":    {field: &schema.UnionType{}, error: `field "a" of type "m.A": union has no discriminant`},
+		"UndeclaredMember":     {field: &schema.UnionType{Discriminant: "k", Members: []*schema.ObjectType{{Name: "m.B"}}}, error: `field "a" of type "m.A": type "m.B" is not declared`},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := schema.New([]*schema.ObjectType{{Name: "m.A", Fields: []schema.Field{{Name: "a", Type: test.field}}}}, nil)
+			_, err := schema.New([]*schema.ObjectType{{Name: "m.A", Fields: []schema.Field{{Name: "a", Type: test.field}}}}, nil, nil)
+			assert.EqualError(t, err, test.error)
+		})
+	}
+}
+
+func TestRejectsInvalidUnions(t *testing.T) {
+	member := &schema.ObjectType{Name: "m.B", Fields: []schema.Field{{Name: "k", Type: schema.EnumType{Literals: []string{"b"}}}}}
+	named := func(name schema.TypeRef, members ...*schema.ObjectType) *schema.UnionType {
+		return &schema.UnionType{Name: Some(name), Discriminant: "k", Members: members}
+	}
+	for name, test := range map[string]struct {
+		union *schema.UnionType
+		error string
+	}{
+		"Unnamed":          {union: &schema.UnionType{Discriminant: "k", Members: []*schema.ObjectType{member}}, error: `union m.B has no name`},
+		"NameOfObjectType": {union: named("m.B", member), error: `type "m.B" is declared more than once`},
+		"UndeclaredMember": {union: named("m.U", &schema.ObjectType{Name: "m.C"}), error: `union m.U: type "m.C" is not declared`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := schema.New([]*schema.ObjectType{member}, []*schema.UnionType{test.union}, nil)
 			assert.EqualError(t, err, test.error)
 		})
 	}
@@ -363,6 +432,8 @@ func TestRejectsInvalidTypes(t *testing.T) {
 
 func TestTypeEqual(t *testing.T) {
 	object := &schema.ObjectType{Name: "a.B"}
+	other := &schema.ObjectType{Name: "a.C"}
+	pair := &schema.UnionType{Members: []*schema.ObjectType{object, other}}
 	for name, test := range map[string]struct {
 		left, right schema.Type
 		equal       bool
@@ -378,6 +449,13 @@ func TestTypeEqual(t *testing.T) {
 		"NullableVersusPlain": {left: schema.NullableType{Type: object}, right: object},
 		"ListElement":         {left: schema.ListType{Element: schema.StringType{}}, right: schema.ListType{Element: schema.BooleanType{}}},
 		"ListVersusMap":       {left: schema.ListType{Element: schema.StringType{}}, right: schema.MapType{Element: schema.StringType{}}},
+		"BigInt":              {left: schema.BigIntType{}, right: schema.BigIntType{}, equal: true},
+		"BigIntVersusNumber":  {left: schema.BigIntType{}, right: schema.NumberType{}},
+		"UnionIgnoresAlias":   {left: &schema.UnionType{Name: Some(schema.TypeRef("a.U")), Members: []*schema.ObjectType{object}}, right: &schema.UnionType{Members: []*schema.ObjectType{{Name: "a.B"}}}, equal: true},
+		"UnionMembers":        {left: &schema.UnionType{Members: []*schema.ObjectType{object}}, right: &schema.UnionType{Members: []*schema.ObjectType{{Name: "a.C"}}}},
+		"MembersOfOneUnion":   {left: schema.UnionMemberType{Union: pair, Member: object}, right: schema.UnionMemberType{Union: pair, Member: other}, equal: true},
+		"MembersOfOtherUnion": {left: schema.UnionMemberType{Union: pair, Member: object}, right: schema.UnionMemberType{Union: &schema.UnionType{Members: []*schema.ObjectType{object}}, Member: object}},
+		"MemberVersusObject":  {left: schema.UnionMemberType{Union: pair, Member: object}, right: object},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, test.equal, test.left.Equal(test.right))

@@ -2,6 +2,7 @@ package message
 
 import (
 	"maps"
+	"math/big"
 	"net/http"
 	"net/url"
 	"slices"
@@ -128,9 +129,9 @@ func resolveBinding(root *schema.ObjectType, name string, repeatable bool) ([]sc
 		declared = schema.NonNull(list.Element)
 	}
 	switch declared.(type) {
-	case schema.StringType, schema.NumberType, schema.BooleanType, schema.EnumType:
+	case schema.StringType, schema.NumberType, schema.BigIntType, schema.BooleanType, schema.EnumType:
 		return path, nil
-	case *schema.ObjectType, schema.ListType, schema.MapType, schema.UnknownType, schema.NullableType:
+	case *schema.ObjectType, *schema.UnionType, schema.UnionMemberType, schema.ListType, schema.MapType, schema.UnknownType, schema.NullableType:
 		return nil, errors.Errorf("field %q is not a scalar", name)
 	}
 	return nil, errors.Errorf("field %q is not a scalar", name)
@@ -149,6 +150,12 @@ func parseScalar(declared schema.Type, raw string) (schema.Value, error) {
 			return nil, errors.Wrap(numberError(err), "parse number")
 		}
 		return errors.WithStack2(schema.NewNumber(number))
+	case schema.BigIntType:
+		integer, ok := new(big.Int).SetString(raw, 10)
+		if !ok {
+			return nil, errors.New("parse bigint: value is not an integer")
+		}
+		return schema.NewBigInt(integer), nil
 	case schema.BooleanType:
 		boolean, err := strconv.ParseBool(raw)
 		if err != nil {
@@ -160,7 +167,7 @@ func parseScalar(declared schema.Type, raw string) (schema.Value, error) {
 			return nil, errors.New("value is not a declared enum literal")
 		}
 		return schema.NewString(raw), nil
-	case *schema.ObjectType, schema.ListType, schema.MapType, schema.UnknownType, schema.NullableType:
+	case *schema.ObjectType, *schema.UnionType, schema.UnionMemberType, schema.ListType, schema.MapType, schema.UnknownType, schema.NullableType:
 		return nil, errors.Errorf("type %s cannot be bound from text", declared)
 	}
 	return nil, errors.Errorf("type %s cannot be bound from text", declared)

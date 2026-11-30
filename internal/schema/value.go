@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"math/big"
 	"slices"
 	"strconv"
 
@@ -44,6 +45,14 @@ type StringValue struct {
 type NumberValue struct {
 	declared Type
 	number   float64
+	// literal is the number as decoded or converted from a bigint, which a bigint slot reads exactly.
+	literal string
+}
+
+// BigIntValue is a JSON number that is an integer of any size. Its integer is never shared with callers.
+type BigIntValue struct {
+	declared Type
+	integer  *big.Int
 }
 
 // BooleanValue is a JSON boolean.
@@ -85,6 +94,11 @@ func NewNumber(number float64) (Value, error) {
 		return nil, errors.New("number must be finite")
 	}
 	return NumberValue{declared: UnknownType{}, number: number}, nil
+}
+
+// NewBigInt returns a bigint of type unknown holding a copy of integer.
+func NewBigInt(integer *big.Int) Value {
+	return BigIntValue{declared: UnknownType{}, integer: new(big.Int).Set(integer)}
 }
 
 // NewList returns an array of type unknown holding a copy of elements.
@@ -138,11 +152,7 @@ func decodeJSON(decoder *json.Decoder) (Value, error) {
 	case string:
 		return NewString(token), nil
 	case json.Number:
-		number, err := token.Float64()
-		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-		return NewNumber(number)
+		return decodeNumber(token)
 	case json.Delim:
 		if token == '[' {
 			elements := []Value{}
@@ -170,6 +180,19 @@ func decodeJSON(decoder *json.Decoder) (Value, error) {
 		return ObjectValue{declared: UnknownType{}, members: members}, closeJSON(decoder)
 	}
 	return nil, errors.New("unexpected JSON token")
+}
+
+// decodeNumber keeps an integer beyond a float's range as a bigint. Only plain digits qualify,
+// so a short literal with a large exponent cannot expand into a huge integer.
+func decodeNumber(token json.Number) (Value, error) {
+	number, err := token.Float64()
+	if err == nil {
+		return NumberValue{declared: UnknownType{}, number: number, literal: token.String()}, nil
+	}
+	if integer, ok := new(big.Int).SetString(token.String(), 10); ok {
+		return BigIntValue{declared: UnknownType{}, integer: integer}, nil
+	}
+	return nil, errors.WithStack(err)
 }
 
 func closeJSON(decoder *json.Decoder) error {
@@ -206,12 +229,9 @@ func assign(slot Type, value Value, path string) (Value, error) {
 			return StringValue{declared: slot, text: text.text}, nil
 		}
 	case NumberType:
-		if number, ok := value.(NumberValue); ok {
-			return NumberValue{declared: slot, number: number.number}, nil
-		}
-		if text, ok := value.(StringValue); ok && slices.Contains(inner.Literals, text.text) {
-			return StringValue{declared: slot, text: text.text}, nil
-		}
+		return assignNumber(slot, inner.Literals, value, path)
+	case BigIntType:
+		return assignBigInt(slot, value, path)
 	case BooleanType:
 		if boolean, ok := value.(BooleanValue); ok {
 			return BooleanValue{declared: slot, boolean: boolean.boolean}, nil
@@ -225,15 +245,7 @@ func assign(slot Type, value Value, path string) (Value, error) {
 		}
 	case ListType:
 		if list, ok := value.(ListValue); ok {
-			elements := make([]Value, len(list.elements))
-			for index, element := range list.elements {
-				assigned, err := assign(inner.Element, element, path+"["+strconv.Itoa(index)+"]")
-				if err != nil {
-					return nil, err
-				}
-				elements[index] = assigned
-			}
-			return ListValue{declared: slot, elements: elements}, nil
+			return assignList(slot, inner, list.elements, path)
 		}
 	case MapType:
 		if object, ok := value.(ObjectValue); ok {
@@ -252,9 +264,69 @@ func assign(slot Type, value Value, path string) (Value, error) {
 		if object, ok := value.(ObjectValue); ok {
 			return assignObject(slot, inner, object.members, path)
 		}
+	case *UnionType:
+		if object, ok := value.(ObjectValue); ok {
+			return assignMember(slot, inner, object, path)
+		}
+	case UnionMemberType:
+		if object, ok := value.(ObjectValue); ok {
+			return assignObject(slot, inner.Member, object.members, path)
+		}
 	case NullableType:
 	}
-	return nil, errors.Errorf("%s: expected %s, found %s", path, slot, describeJSONType(value.JSONType()))
+	return nil, mismatch(slot, value, path)
+}
+
+func mismatch(slot Type, value Value, path string) error {
+	return errors.Errorf("%s: expected %s, found %s", path, slot, describeJSONType(value.JSONType()))
+}
+
+// assignNumber accepts a bigint as its nearest float, keeping its digits for a later bigint slot.
+func assignNumber(slot Type, literals []string, value Value, path string) (Value, error) {
+	switch number := value.(type) {
+	case NumberValue:
+		return NumberValue{declared: slot, number: number.number, literal: number.literal}, nil
+	case BigIntValue:
+		converted, _ := new(big.Float).SetInt(number.integer).Float64()
+		if math.IsInf(converted, 0) {
+			return nil, errors.Errorf("%s: value is beyond the range of a number", path)
+		}
+		return NumberValue{declared: slot, number: converted, literal: number.integer.String()}, nil
+	case StringValue:
+		if slices.Contains(literals, number.text) {
+			return StringValue{declared: slot, text: number.text}, nil
+		}
+	case NullValue, BooleanValue, ListValue, ObjectValue:
+	}
+	return nil, mismatch(slot, value, path)
+}
+
+// assignBigInt reads a decoded number from its literal, so integers beyond a float's precision stay exact.
+func assignBigInt(slot Type, value Value, path string) (Value, error) {
+	switch number := value.(type) {
+	case BigIntValue:
+		return BigIntValue{declared: slot, integer: number.integer}, nil
+	case NumberValue:
+		exact := number.exact()
+		if !exact.IsInt() {
+			return nil, errors.Errorf("%s: value is not an integer", path)
+		}
+		return BigIntValue{declared: slot, integer: new(big.Int).Set(exact.Num())}, nil
+	case NullValue, StringValue, BooleanValue, ListValue, ObjectValue:
+	}
+	return nil, mismatch(slot, value, path)
+}
+
+func assignList(slot Type, declared ListType, list []Value, path string) (Value, error) {
+	elements := make([]Value, len(list))
+	for index, element := range list {
+		assigned, err := assign(declared.Element, element, path+"["+strconv.Itoa(index)+"]")
+		if err != nil {
+			return nil, err
+		}
+		elements[index] = assigned
+	}
+	return ListValue{declared: slot, elements: elements}, nil
 }
 
 func assignObject(slot Type, declared *ObjectType, object map[string]Value, path string) (Value, error) {
@@ -282,6 +354,23 @@ func assignObject(slot Type, declared *ObjectType, object map[string]Value, path
 	return ObjectValue{declared: slot, members: members}, nil
 }
 
+// assignMember types an object as the union member it matches, nullable if slot is, so
+// normalisers and difference paths see the member's fields.
+func assignMember(slot Type, union *UnionType, object ObjectValue, path string) (Value, error) {
+	member, found := union.MemberOf(object)
+	if !found {
+		if _, ok := object.members[union.Discriminant].(StringValue); !ok {
+			return nil, errors.Errorf("%s: field %q of %s is missing or not a string", path, union.Discriminant, slot)
+		}
+		return nil, errors.Errorf("%s: field %q does not name a member of %s", path, union.Discriminant, slot)
+	}
+	memberSlot := Type(UnionMemberType{Union: union, Member: member})
+	if _, nullable := slot.(NullableType); nullable {
+		memberSlot = NullableType{Type: memberSlot}
+	}
+	return assignObject(memberSlot, member, object.members, path)
+}
+
 // unknown gives value the type slot, and its members type unknown.
 func unknown(slot Type, value Value) Value {
 	switch value := value.(type) {
@@ -290,7 +379,9 @@ func unknown(slot Type, value Value) Value {
 	case StringValue:
 		return StringValue{declared: slot, text: value.text}
 	case NumberValue:
-		return NumberValue{declared: slot, number: value.number}
+		return NumberValue{declared: slot, number: value.number, literal: value.literal}
+	case BigIntValue:
+		return BigIntValue{declared: slot, integer: value.integer}
 	case BooleanValue:
 		return BooleanValue{declared: slot, boolean: value.boolean}
 	case ListValue:
@@ -325,6 +416,7 @@ func describeJSONType(jsonType model.JSONType) string {
 func (NullValue) isValue()    {}
 func (StringValue) isValue()  {}
 func (NumberValue) isValue()  {}
+func (BigIntValue) isValue()  {}
 func (BooleanValue) isValue() {}
 func (ListValue) isValue()    {}
 func (ObjectValue) isValue()  {}
@@ -375,13 +467,53 @@ func (v NumberValue) Float() float64 { return v.number }
 
 // Equal reports whether other is the same number.
 func (v NumberValue) Equal(other Value) bool {
-	number, ok := other.(NumberValue)
-	return ok && v.number == number.number
+	switch other := other.(type) {
+	case NumberValue:
+		return v.number == other.number
+	case BigIntValue:
+		return v.exact().Cmp(new(big.Rat).SetInt(other.Int())) == 0
+	case NullValue, StringValue, BooleanValue, ListValue, ObjectValue:
+	}
+	return false
+}
+
+// exact returns the number as its literal states it, or as its float when it has none.
+func (v NumberValue) exact() *big.Rat {
+	if exact, ok := new(big.Rat).SetString(v.literal); ok {
+		return exact
+	}
+	return new(big.Rat).SetFloat64(v.number)
 }
 
 // MarshalJSON encodes the number.
 func (v NumberValue) MarshalJSON() ([]byte, error) {
 	return errors.WithStack2(json.Marshal(v.number))
+}
+
+// Type returns the type the value was checked against.
+func (v BigIntValue) Type() Type { return v.declared }
+
+// JSONType returns number.
+func (BigIntValue) JSONType() model.JSONType { return model.JSONNumber }
+
+// Int returns a copy of the integer.
+func (v BigIntValue) Int() *big.Int { return new(big.Int).Set(v.integer) }
+
+// Equal reports whether other is the same number.
+func (v BigIntValue) Equal(other Value) bool {
+	switch other := other.(type) {
+	case BigIntValue:
+		return v.integer.Cmp(other.integer) == 0
+	case NumberValue:
+		return other.Equal(v)
+	case NullValue, StringValue, BooleanValue, ListValue, ObjectValue:
+	}
+	return false
+}
+
+// MarshalJSON encodes the integer as a JSON number.
+func (v BigIntValue) MarshalJSON() ([]byte, error) {
+	return []byte(v.integer.String()), nil
 }
 
 // Type returns the type the value was checked against.
@@ -490,17 +622,15 @@ func (v ObjectValue) Members() map[string]Value { return maps.Clone(v.members) }
 // With returns the object with member at key, checked against the key's declared type.
 func (v ObjectValue) With(key string, member Value) (Value, error) {
 	slot := Type(UnknownType{})
-	switch declared := NonNull(v.declared).(type) {
-	case *ObjectType:
-		field, ok := declared.Field(key)
-		if !ok {
+	if declared, isObject := ObjectTypeOf(v.declared); isObject {
+		field, found := declared.Field(key)
+		if !found {
 			// An undeclared key may be payload data, so the error does not name it.
 			return nil, errors.Errorf("type %q does not declare the field", declared.Name)
 		}
 		slot = field.Type
-	case MapType:
-		slot = declared.Element
-	case StringType, NumberType, BooleanType, EnumType, UnknownType, NullableType, ListType:
+	} else if mapped, isMap := NonNull(v.declared).(MapType); isMap {
+		slot = mapped.Element
 	}
 	assigned, err := As(slot, member)
 	if err != nil {
@@ -516,7 +646,7 @@ func (v ObjectValue) With(key string, member Value) (Value, error) {
 
 // Without returns the object without the member at key, which its type must not require.
 func (v ObjectValue) Without(key string) (Value, error) {
-	if declared, ok := NonNull(v.declared).(*ObjectType); ok {
+	if declared, ok := ObjectTypeOf(v.declared); ok {
 		if field, found := declared.Field(key); found && !field.Optional {
 			return nil, errors.Errorf("type %q requires field %q", declared.Name, key)
 		}

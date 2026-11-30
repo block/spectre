@@ -83,7 +83,7 @@ func compile(ctx context.Context, declarations, scripts map[string]string, bindi
 		return nil, errors.Wrap(err, "check comparison scripts")
 	}
 	insertions := map[string][]insertion{}
-	references := []*ts.Node{}
+	references := []schema.Reference{}
 	for _, name := range slices.Sorted(maps.Keys(scripts)) {
 		if !isScript(name) {
 			continue
@@ -219,9 +219,9 @@ func insertTypeArguments(source string, insertions []insertion) string {
 
 // typeArguments returns the arguments to insert after a spectre call's opening
 // parenthesis, and the type arguments that name schema types.
-func typeArguments(checker *ts.Checker, call spectreCall, spectre spectreFiles) (insertion, []*ts.Node, error) {
+func typeArguments(checker *ts.Checker, call spectreCall, spectre spectreFiles) (insertion, []schema.Reference, error) {
 	values := make([]string, 0, len(call.types))
-	references := []*ts.Node{}
+	references := []schema.Reference{}
 	for index, node := range call.types {
 		resolved := checker.GetTypeFromTypeNode(node)
 		if call.function == string(targetField) && index == 1 {
@@ -232,12 +232,13 @@ func typeArguments(checker *ts.Checker, call spectreCall, spectre spectreFiles) 
 			values = append(values, path)
 			continue
 		}
-		name, err := bodyTypeName(resolved, index == 0 && call.arguments == TypeArgumentsBody, spectre)
+		body := index == 0 && call.arguments == TypeArgumentsBody
+		name, err := bodyTypeName(resolved, body, spectre)
 		if err != nil {
 			return insertion{}, nil, errors.Errorf("%s: spectre.%s type argument %s: %v", ts.Location(node), call.display, checker.TypeToString(resolved), err)
 		}
 		if name != TextTypeName && name != UnknownTypeName {
-			references = append(references, node)
+			references = append(references, schema.Reference{Node: node, AllowsUnion: body})
 		}
 		values = append(values, string(name))
 	}
