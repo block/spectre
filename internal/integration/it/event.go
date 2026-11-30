@@ -25,6 +25,10 @@ type EventServices struct {
 	candidate eventpbconnect.EventServiceClient
 }
 
+func newEventServices(t *testing.T, reference, candidate net.Listener) *EventServices {
+	return &EventServices{t: t, reference: eventClient(reference), candidate: eventClient(candidate)}
+}
+
 func eventClient(listener net.Listener) eventpbconnect.EventServiceClient {
 	return eventpbconnect.NewEventServiceClient(connect.NewClient(connecthttp.NewTransport(http.DefaultClient, baseURL(listener))))
 }

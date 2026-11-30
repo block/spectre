@@ -223,7 +223,7 @@ func (s *setup) serveEvents(t *testing.T, listeners proxies.Listeners) (args []s
 		"--event-reference-listen=" + reference.Addr().String(),
 		"--event-candidate-listen=" + candidate.Addr().String(),
 	}
-	return args, Some(&EventServices{t: t, reference: eventClient(reference), candidate: eventClient(candidate)})
+	return args, Some(newEventServices(t, reference, candidate))
 }
 
 // writeScripts returns the directory of the comparison scripts, writing those
