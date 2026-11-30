@@ -1,6 +1,6 @@
 module github.com/block/spectre
 
-go 1.27.1
+go 1.27.3
 
 // v1 was tagged by mistake from a breaking change while still on v0.
 retract [v1.0.0, v1.8.1]
@@ -23,7 +23,7 @@ require (
 	github.com/lmittmann/tint v1.2.1
 	github.com/microsoft/TypeScript/tsc/shim/typescript v0.0.0
 	github.com/pelletier/go-toml/v2 v2.4.3
-	github.com/pingcap/tidb/pkg/parser v0.0.0-20260504140133-511dba1dbe17
+	github.com/pingcap/tidb/pkg/parser v0.0.0-20261127122140-727915525b98
 	github.com/redis/go-redis/v9 v9.23.0
 	go.jetify.com/typeid v1.3.0
 	golang.org/x/mod v0.43.0
