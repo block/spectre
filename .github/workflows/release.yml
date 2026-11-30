@@ -9,6 +9,15 @@ permissions:
   contents: write
   packages: write
 
+env:
+  # Must match BUILD_CACHE_PATHS in ci.yml exactly: the cache only restores
+  # when the path list is identical.
+  BUILD_CACHE_PATHS: |
+    ~/.cache/bit
+    ~/.cache/go-build
+    ~/.cache/tsk
+    ~/go/pkg/mod
+
 jobs:
   tag:
     name: Tag release
@@ -60,6 +69,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
       - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # ratchet:cashapp/activate-hermit@v1
+      - id: cache-day
+        run: echo "day=$(TZ=Australia/Sydney date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+      # Reads CI's Test job cache, so the images' binaries reuse its compiled
+      # packages and modules. Only CI's Test job saves it.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.BUILD_CACHE_PATHS }}
+          key: build-test-${{ steps.cache-day.outputs.day }}-${{ github.sha }}
+          restore-keys: build-test-${{ steps.cache-day.outputs.day }}-
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # ratchet:docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # ratchet:docker/setup-buildx-action@v4
       - name: Log in to GitHub Container Registry
@@ -85,6 +103,15 @@ jobs:
         with:
           fetch-depth: 0
       - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # ratchet:cashapp/activate-hermit@v1
+      - id: cache-day
+        run: echo "day=$(TZ=Australia/Sydney date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+      # Reads CI's Test job cache, which shares the release builds' Go flags, so
+      # linux/amd64 reuses its compiled packages and every target its modules.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.BUILD_CACHE_PATHS }}
+          key: build-test-${{ steps.cache-day.outputs.day }}-${{ github.sha }}
+          restore-keys: build-test-${{ steps.cache-day.outputs.day }}-
       # Building every target at once runs out of memory and kills the runner.
       # Each go build already uses every CPU, so building two at a time costs little.
       - name: Publish binary release
