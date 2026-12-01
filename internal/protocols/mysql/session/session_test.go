@@ -136,7 +136,7 @@ func TestStatementsRunUnderTheSettingsThatSucceededBeforeThem(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			state := session.New(serverDefaults(), utf8mb4GeneralCI)
+			state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
 			for _, statement := range test.statements {
 				execute(t, state, statement, normaliser.OK{})
 			}
@@ -161,7 +161,7 @@ func TestStatementsRunUnderTheSettingsThatSucceededBeforeThem(t *testing.T) {
 }
 
 func TestUserVariablesAreInTheContext(t *testing.T) {
-	state := session.New(serverDefaults(), utf8mb4GeneralCI)
+	state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
 	execute(t, state, "SET @a = 1", normaliser.OK{})
 	// MySQL evaluates every value of a statement before it assigns any, so @c reads the earlier @a.
 	execute(t, state, "SET @a = 2, @B = CONCAT(@a, 'x', 2.50), @c = @a, @d = CONCAT(@unset, 'x'), @e = -5, @f = NULL, "+
@@ -185,7 +185,7 @@ func TestUserVariablesAreInTheContext(t *testing.T) {
 }
 
 func TestResetReturnsToAFreshSession(t *testing.T) {
-	state := session.New(serverDefaults(), utf8mb4GeneralCI)
+	state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
 	execute(t, state, "SET time_zone = '+01:00', @a = 1, NAMES latin1", normaliser.OK{})
 	execute(t, state, "SET TRANSACTION READ ONLY", normaliser.OK{})
 	execute(t, state, "BEGIN", normaliser.OK{})
@@ -200,7 +200,7 @@ func TestResetReturnsToAFreshSession(t *testing.T) {
 }
 
 func TestUnreadDefaultsLeaveEverySettingUnknown(t *testing.T) {
-	state := session.New(session.UnreadDefaults(), utf8mb4GeneralCI)
+	state := session.New(session.UnreadDefaults(), utf8mb4GeneralCI, None[string]())
 
 	ran := execute(t, state, "SELECT id FROM orders", normaliser.Rows{})
 
@@ -208,14 +208,139 @@ func TestUnreadDefaultsLeaveEverySettingUnknown(t *testing.T) {
 }
 
 func TestOnlyDataStatementsHaveAContext(t *testing.T) {
-	state := session.New(serverDefaults(), utf8mb4GeneralCI)
 	for statement, expected := range map[string]session.Statement{
 		"SET time_zone = '+01:00'": {Kind: session.Setting},
 		"BEGIN":                    {Kind: session.Begin, After: Some(session.Transaction(1))},
 		"SHOW VARIABLES":           {Kind: session.Unsupported, Unsupported: "SHOW VARIABLES is not supported"},
 	} {
+		state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
 		assert.Equal(t, expected, execute(t, state, statement, normaliser.OK{}), statement)
 	}
+}
+
+// A settings read is answered from the session's settings, with the columns that the server gives it.
+func TestSettingsReadsAreAnsweredFromTheSession(t *testing.T) {
+	type ran = session.Statement
+	text := func(name, value string, collation uint16, length uint32) normaliser.Rows {
+		return normaliser.Rows{
+			Columns: []normaliser.Column{{Name: name, Charset: collation, Length: length, Type: mysql.MYSQL_TYPE_VAR_STRING, Decimals: 31}},
+			Rows:    [][]Option[string]{{Some(value)}},
+		}
+	}
+	unknownAs := func(name, reason string) ran {
+		return ran{Kind: session.SettingsRead, Unknown: Some(session.UnknownSetting{Name: name, Reason: reason})}
+	}
+	for name, test := range map[string]struct {
+		database   Option[string]
+		statements []string
+		read       string
+		expected   ran
+	}{
+		"Constants": {
+			read: "SELECT 1, TRUE, 'abc' AS label, NULL /* why */",
+			expected: ran{Kind: session.SettingsRead, Answer: Some(normaliser.Rows{
+				Columns: []normaliser.Column{
+					{Name: "1", Charset: 63, Length: 2, Type: mysql.MYSQL_TYPE_LONGLONG, Flags: mysql.NOT_NULL_FLAG | mysql.BINARY_FLAG},
+					{Name: "TRUE", Charset: 63, Length: 1, Type: mysql.MYSQL_TYPE_LONGLONG, Flags: mysql.NOT_NULL_FLAG | mysql.BINARY_FLAG},
+					{Name: "label", Charset: utf8mb4GeneralCI, Length: 12, Type: mysql.MYSQL_TYPE_VAR_STRING, Flags: mysql.NOT_NULL_FLAG, Decimals: 31},
+					{Name: "NULL", Charset: 63, Type: mysql.MYSQL_TYPE_NULL, Flags: mysql.BINARY_FLAG},
+				},
+				Rows: [][]Option[string]{{Some("1"), Some("1"), Some("abc"), None[string]()}},
+			})},
+		},
+		"ServerValue": {
+			read:     "SELECT @@wait_timeout",
+			expected: ran{Kind: session.SettingsRead, Answer: Some(answerOf("@@wait_timeout", integerVariable("28800", 8, mysql.UNSIGNED_FLAG)))},
+		},
+		"SessionValue": {
+			statements: []string{"SET time_zone = '+01:00', foreign_key_checks = OFF"},
+			read:       "SELECT @@SESSION.time_zone, @@foreign_key_checks AS checks",
+			expected: ran{Kind: session.SettingsRead, Answer: Some(normaliser.Rows{
+				Columns: []normaliser.Column{
+					text("@@SESSION.time_zone", "", utf8mb4GeneralCI, 87380).Columns[0],
+					{Name: "checks", Charset: 63, Length: 1, Type: mysql.MYSQL_TYPE_LONGLONG, Flags: mysql.BINARY_FLAG},
+				},
+				Rows: [][]Option[string]{{Some("+01:00"), Some("0")}},
+			})},
+		},
+		"ResultsInAnotherCharacterSet": {
+			statements: []string{"SET NAMES latin1"},
+			read:       "SELECT @@time_zone",
+			expected:   ran{Kind: session.SettingsRead, Answer: Some(text("@@time_zone", "SYSTEM", 8, 21845))},
+		},
+		"NullResults": {
+			statements: []string{"SET character_set_results = NULL"},
+			read:       "SELECT @@time_zone, 'a'",
+			expected: ran{Kind: session.SettingsRead, Answer: Some(normaliser.Rows{
+				Columns: []normaliser.Column{
+					text("@@time_zone", "", 33, 65535).Columns[0],
+					{Name: "a", Charset: utf8mb4GeneralCI, Length: 4, Type: mysql.MYSQL_TYPE_VAR_STRING, Flags: mysql.NOT_NULL_FLAG, Decimals: 31},
+				},
+				Rows: [][]Option[string]{{Some("SYSTEM"), Some("a")}},
+			})},
+		},
+		"BinaryCollation": {
+			statements: []string{"SET NAMES utf8mb4 COLLATE utf8mb4_bin"},
+			read:       "SELECT 'a'",
+			expected: ran{Kind: session.SettingsRead, Answer: Some(normaliser.Rows{
+				Columns: []normaliser.Column{{
+					Name: "a", Charset: 46, Length: 4, Type: mysql.MYSQL_TYPE_VAR_STRING, Flags: mysql.NOT_NULL_FLAG | mysql.BINARY_FLAG, Decimals: 31,
+				}},
+				Rows: [][]Option[string]{{Some("a")}},
+			})},
+		},
+		"ServerCharacterSetWithoutADatabase": {
+			read:     "SELECT @@character_set_database",
+			expected: ran{Kind: session.SettingsRead, Answer: Some(text("@@character_set_database", "utf8mb4", utf8mb4GeneralCI, 87380))},
+		},
+		"LoginDatabasesCharacterSet": {
+			database: Some("shop"),
+			read:     "SELECT @@collation_database",
+			expected: ran{Kind: session.SettingsRead, Answer: Some(text("@@collation_database", "latin1_swedish_ci", utf8mb4GeneralCI, 87380))},
+		},
+		"UsedDatabasesCharacterSet": {
+			statements: []string{"USE shop"},
+			read:       "SELECT @@character_set_database",
+			expected:   ran{Kind: session.SettingsRead, Answer: Some(text("@@character_set_database", "latin1", utf8mb4GeneralCI, 87380))},
+		},
+		"UnknownDatabase": {
+			statements: []string{"USE warehouse"},
+			read:       "SELECT @@character_set_database",
+			expected:   unknownAs("character_set_database", "the default database's character set is not known"),
+		},
+		"MissingSettingFails": {
+			read: "SELECT @@time_zone, @@no_such_setting",
+			expected: ran{Kind: session.SettingsRead, Fails: Some(normaliser.Error{
+				Code: 1193, State: "HY000", Message: "Unknown system variable 'no_such_setting'",
+			})},
+		},
+		"Global":   {read: "SELECT @@GLOBAL.time_zone", expected: unknownAs("time_zone", "global values are not read")},
+		"Volatile": {read: "SELECT @@timestamp", expected: unknownAs("timestamp", "it changes with every statement")},
+		"IgnoredSettingThatWasSet": {
+			statements: []string{"SET wait_timeout = 10"},
+			read:       "SELECT @@wait_timeout",
+			expected:   unknownAs("wait_timeout", "the value it was set to is not evaluated"),
+		},
+		"UnknownSetting": {
+			statements: []string{"SET time_zone = UPPER('+01:00')"},
+			read:       "SELECT @@time_zone",
+			expected:   unknownAs("time_zone", "UPPER is not evaluated"),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := session.New(serverDefaults(), utf8mb4GeneralCI, test.database)
+			for _, statement := range test.statements {
+				execute(t, state, statement, normaliser.OK{})
+			}
+			assert.Equal(t, test.expected, execute(t, state, test.read, normaliser.OK{}))
+		})
+	}
+}
+
+// answerOf is the answer to a read of one setting, as the server describes it.
+func answerOf(name string, variable session.Variable) normaliser.Rows {
+	variable.Column.Name = name
+	return normaliser.Rows{Columns: []normaliser.Column{variable.Column}, Rows: [][]Option[string]{{variable.Value}}}
 }
 
 // A connection's statements start and end transactions as MySQL does, so each statement is told the
@@ -361,7 +486,7 @@ func TestTransactionsFollowTheConnectionsStatements(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			state := session.New(serverDefaults(), utf8mb4GeneralCI)
+			state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
 			statements := []ran{}
 			for index, statement := range test.statements {
 				result := normaliser.Reply(normaliser.OK{})
@@ -370,7 +495,8 @@ func TestTransactionsFollowTheConnectionsStatements(t *testing.T) {
 				}
 				statements = append(statements, execute(t, state, statement, result))
 			}
-			assert.Equal(t, test.expected, statements, assert.Exclude[Option[session.Context]](), assert.Exclude[Option[session.UnknownSetting]]())
+			assert.Equal(t, test.expected, statements, assert.Exclude[Option[session.Context]](), assert.Exclude[Option[session.UnknownSetting]](),
+				assert.Exclude[Option[normaliser.Rows]]())
 		})
 	}
 }
@@ -427,7 +553,7 @@ func TestStatementsRunWithTheirTransactionsCharacteristics(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			state := session.New(serverDefaults(), utf8mb4GeneralCI)
+			state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
 			for _, statement := range test.statements {
 				execute(t, state, statement, normaliser.OK{})
 			}
@@ -457,7 +583,7 @@ func TestCharacteristicsTheSessionCannotEvaluateAreUnknown(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			state := session.New(serverDefaults(), utf8mb4GeneralCI)
+			state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
 			execute(t, state, test.statement, normaliser.OK{})
 
 			ran := execute(t, state, "SELECT id FROM orders", normaliser.Rows{})
@@ -492,7 +618,7 @@ func TestSessionsTakeTheServersTransactionState(t *testing.T) {
 		"UnknownAutocommitIsLearnt": {statements: []string{"SET autocommit = UPPER('on')"}, status: autocommit, agrees: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			state := session.New(serverDefaults(), utf8mb4GeneralCI)
+			state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
 			for _, statement := range test.statements {
 				execute(t, state, statement, normaliser.OK{})
 			}
@@ -523,7 +649,7 @@ func execute(t *testing.T, state *session.Session, statement string, result norm
 
 // serverDefaults are the defaults of a server with a few of the compared settings, as SHOW VARIABLES lists them.
 func serverDefaults() session.Defaults {
-	return session.NewDefaults(map[string]Option[string]{
+	return session.NewDefaults(session.Read{Session: map[string]Option[string]{
 		"time_zone": Some("SYSTEM"), "foreign_key_checks": Some("ON"), "sql_safe_updates": Some("OFF"),
 		"sql_select_limit": Some("18446744073709551615"), "optimizer_switch": Some("index_merge=on"),
 		"sql_mode": Some("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO," +
@@ -533,10 +659,31 @@ func serverDefaults() session.Defaults {
 		"character_set_client":          Some("latin1"), "collation_connection": Some("latin1_swedish_ci"),
 		"wait_timeout": Some("28800"), "autocommit": Some("ON"), "completion_type": Some("NO_CHAIN"),
 		"transaction_isolation": Some("REPEATABLE-READ"), "transaction_read_only": Some("OFF"),
-	}, map[string]Option[string]{
+	}, Global: map[string]Option[string]{
 		"character_set_client": Some("utf8mb4"), "character_set_connection": Some("utf8mb4"),
 		"character_set_results": Some("utf8mb4"), "collation_connection": Some("utf8mb4_0900_ai_ci"),
-	})
+	}, Variables: map[string]session.Variable{
+		"time_zone": textVariable("SYSTEM"), "foreign_key_checks": integerVariable("1", 1, 0),
+		"sql_select_limit": integerVariable("18446744073709551615", 21, mysql.UNSIGNED_FLAG), "wait_timeout": integerVariable("28800", 8, mysql.UNSIGNED_FLAG),
+		"timestamp":              {Column: normaliser.Column{Charset: 63, Length: 24, Type: mysql.MYSQL_TYPE_DOUBLE, Flags: mysql.BINARY_FLAG, Decimals: 6}, Value: Some("1700000000.000000")},
+		"character_set_database": textVariable("utf8mb4"), "collation_database": textVariable("utf8mb4_0900_ai_ci"),
+		"character_set_server": textVariable("utf8mb4"), "collation_server": textVariable("utf8mb4_0900_ai_ci"),
+	}, Schemas: map[string]session.Schema{"shop": {CharacterSet: "latin1", Collation: "latin1_swedish_ci"}}})
+}
+
+// textVariable is how a read of a text setting describes it to the proxy, whose results are utf8mb4_general_ci.
+func textVariable(value string) session.Variable {
+	return session.Variable{
+		Column: normaliser.Column{Charset: utf8mb4GeneralCI, Length: 87380, Type: mysql.MYSQL_TYPE_VAR_STRING, Decimals: 31}, Value: Some(value),
+	}
+}
+
+// integerVariable is how a read of an integer setting describes it.
+func integerVariable(value string, length uint32, flags uint16) session.Variable {
+	return session.Variable{
+		Column: normaliser.Column{Charset: 63, Length: length, Type: mysql.MYSQL_TYPE_LONGLONG, Flags: flags | mysql.BINARY_FLAG},
+		Value:  Some(value),
+	}
 }
 
 // freshCharacteristics are what a transaction of a fresh session on the serverDefaults server runs with.

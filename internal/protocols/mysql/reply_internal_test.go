@@ -591,10 +591,10 @@ func frame(sequence uint8, payload []byte) []byte {
 
 // testSession is a connection's session on a server that has only the transaction settings, none compared.
 func testSession() *session.Session {
-	return session.New(session.NewDefaults(map[string]Option[string]{
+	return session.New(session.NewDefaults(session.Read{Session: map[string]Option[string]{
 		"autocommit": Some("ON"), "completion_type": Some("NO_CHAIN"), "transaction_isolation": Some("REPEATABLE-READ"),
 		"transaction_read_only": Some("OFF"),
-	}, nil), mysql.DEFAULT_COLLATION_ID)
+	}}), mysql.DEFAULT_COLLATION_ID, None[string]())
 }
 
 // handshakeContext is the context of a statement on a testSession, with user variables.

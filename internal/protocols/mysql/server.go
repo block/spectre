@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"maps"
 	"net"
 	"os"
 	"slices"
@@ -183,13 +184,15 @@ func (s *Server) serveReference(ctx context.Context, conn net.Conn) {
 	release := s.threads.connect(thread, upstream.GetConnectionID())
 	defer release()
 	normalising := s.normaliser.NewSession()
+	database := None[string]()
 	if asked.database != "" {
+		database = Some(asked.database)
 		// The database accepted the login's database, so it is the default.
 		if _, err := normalising.Reference(ctx, normaliser.UseDatabase{Name: asked.database}, normaliser.OK{}); err != nil {
 			logger.FromContext(ctx).WarnContext(ctx, "Reference database is not followed", "error", err)
 		}
 	}
-	state := session.New(facts.defaults, asked.collation)
+	state := session.New(facts.defaults, asked.collation, database)
 	relay(ctx, s.threads, newObserver(ctx, s, normalising, state, asked.capability), conn, from, upstream.Conn.Conn)
 }
 
@@ -298,34 +301,98 @@ func (s *Server) upstreamFacts(ctx context.Context) upstreamFacts {
 	return facts
 }
 
-// readDefaults reads a fresh session's settings from the database.
+// readDefaults reads a fresh session's settings from the database, how reads of every setting describe it,
+// and each database's character set.
 func readDefaults(upstream *client.Conn) (session.Defaults, error) {
 	sessionQuery, globalQuery := session.DefaultsQueries()
-	read := []map[string]Option[string]{}
-	for _, query := range []string{sessionQuery, globalQuery} {
-		result, err := upstream.Execute(query)
-		if err != nil {
-			return session.Defaults{}, errors.Wrap(err, "read session defaults")
-		}
-		rows := map[string]Option[string]{}
-		for row := range result.RowNumber() {
-			name, nameErr := result.GetString(row, 0)
-			value, valueErr := result.GetString(row, 1)
-			null, nullErr := result.IsNull(row, 1)
-			if err := errors.Join(nameErr, valueErr, nullErr); err != nil {
-				result.Close()
-				return session.Defaults{}, errors.Wrap(err, "read session defaults")
-			}
-			// The strings share the result's buffer, which Close returns for reuse, so the defaults copy them.
-			rows[strings.Clone(name)] = Some(strings.Clone(value))
-			if null {
-				rows[strings.Clone(name)] = None[string]()
-			}
-		}
-		result.Close()
-		read = append(read, rows)
+	nameAndValue := func(result *mysql.Result, row int) (string, Option[string], error) {
+		return textPair(result, row, 0, 1)
 	}
-	return session.NewDefaults(read[0], read[1]), nil
+	sessionRows, err := queried(upstream, sessionQuery, nameAndValue)
+	if err != nil {
+		return session.Defaults{}, err
+	}
+	globalRows, err := queried(upstream, globalQuery, nameAndValue)
+	if err != nil {
+		return session.Defaults{}, err
+	}
+	read := session.Read{Session: sessionRows, Global: globalRows}
+	read.Variables, err = readVariables(upstream, slices.Collect(maps.Keys(sessionRows)))
+	if err != nil {
+		return session.Defaults{}, err
+	}
+	read.Schemas, err = queried(upstream, session.SchemasQuery(), func(result *mysql.Result, row int) (string, session.Schema, error) {
+		name, characterSet, nameErr := textPair(result, row, 0, 1)
+		collation, collationErr := result.GetString(row, 2)
+		if err := errors.Join(nameErr, collationErr); err != nil {
+			return "", session.Schema{}, errors.WithStack(err)
+		}
+		return name, session.Schema{CharacterSet: characterSet.Default(""), Collation: strings.Clone(collation)}, nil
+	})
+	if err != nil {
+		return session.Defaults{}, err
+	}
+	return session.NewDefaults(read), nil
+}
+
+// readVariables reads every named setting in one row, as a client reads them, with the columns that describe them.
+func readVariables(upstream *client.Conn, names []string) (map[string]session.Variable, error) {
+	query, read := session.VariablesQuery(names)
+	result, err := upstream.Execute(query)
+	if err != nil {
+		return nil, errors.Wrap(err, "read settings")
+	}
+	defer result.Close()
+	if result.RowNumber() != 1 || len(result.Fields) != len(read) {
+		return nil, errors.New("read settings: the reply is not one row of the settings")
+	}
+	variables := make(map[string]session.Variable, len(read))
+	for index, name := range read {
+		text, err := result.GetString(0, index)
+		null, nullErr := result.IsNull(0, index)
+		if err := errors.Join(err, nullErr); err != nil {
+			return nil, errors.Wrap(err, "read settings")
+		}
+		value := Some(strings.Clone(text))
+		if null {
+			value = None[string]()
+		}
+		variables[name] = session.Variable{Column: columnOf(result.Fields[index]), Value: value}
+	}
+	return variables, nil
+}
+
+// queried runs a statement and keys each of its rows by what read returns.
+func queried[V any](upstream *client.Conn, query string, read func(result *mysql.Result, row int) (string, V, error)) (map[string]V, error) {
+	result, err := upstream.Execute(query)
+	if err != nil {
+		return nil, errors.Wrap(err, "read session defaults")
+	}
+	defer result.Close()
+	rows := map[string]V{}
+	for row := range result.RowNumber() {
+		key, value, err := read(result, row)
+		if err != nil {
+			return nil, errors.Wrap(err, "read session defaults")
+		}
+		rows[key] = value
+	}
+	return rows, nil
+}
+
+// textPair returns the text of two columns of a row, the second of which may be NULL. The strings share the
+// result's buffer, which Close returns for reuse, so they are copied.
+func textPair(result *mysql.Result, row, name, value int) (string, Option[string], error) {
+	key, keyErr := result.GetString(row, name)
+	text, textErr := result.GetString(row, value)
+	null, nullErr := result.IsNull(row, value)
+	if err := errors.Join(keyErr, textErr, nullErr); err != nil {
+		return "", None[string](), errors.WithStack(err)
+	}
+	if null {
+		return strings.Clone(key), None[string](), nil
+	}
+	return strings.Clone(key), Some(strings.Clone(text)), nil
 }
 
 // serveCandidate answers a candidate connection without a database. It accepts any

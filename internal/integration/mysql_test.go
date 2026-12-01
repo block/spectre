@@ -257,7 +257,7 @@ func TestMySQLSessionFollowsTheServer(t *testing.T) {
 			var collation uint8
 			assert.NoError(t, conn.QueryRowContext(t.Context(),
 				"SELECT ID FROM information_schema.COLLATIONS WHERE COLLATION_NAME = @@collation_connection").Scan(&collation))
-			state := session.New(serverDefaults(t, conn), collation)
+			state := session.New(serverDefaults(t, conn), collation, None[string]())
 			for _, statement := range append(statements, "SELECT NOW()") {
 				commands := normaliser.NewParser().Parse(statement)
 				assert.Equal(t, 1, len(commands), statement)
@@ -269,7 +269,7 @@ func TestMySQLSessionFollowsTheServer(t *testing.T) {
 						assert.Equal(t, serverContext(t, conn, context), contextText(context))
 					}
 					if _, err := conn.ExecContext(t.Context(), statement); err != nil {
-						return normaliser.Error{Message: err.Error()}, nil
+						return normaliser.Error{Message: err.Error()}, nil //nolint:nilerr // The server's error is the statement's reply.
 					}
 					return normaliser.OK{}, nil
 				})
@@ -301,13 +301,13 @@ func serverDefaults(t *testing.T, conn *sql.Conn) session.Defaults {
 		rows, err := conn.QueryContext(t.Context(), query)
 		assert.NoError(t, err)
 		settings := map[string]Option[string]{}
-		for _, row := range values(t, rows) {
+		_, listed := described(t, rows)
+		for _, row := range listed {
 			settings[row[0].Default("")] = row[1]
 		}
-		assert.NoError(t, rows.Close())
 		read = append(read, settings)
 	}
-	return session.NewDefaults(read[0], read[1])
+	return session.NewDefaults(session.Read{Session: read[0], Global: read[1]})
 }
 
 // textContext is a context as the server reads it as text, with NULL as None.
@@ -339,8 +339,8 @@ func serverContext(t *testing.T, conn *sql.Conn, context session.Context) textCo
 		for _, name := range names {
 			rows, err := conn.QueryContext(t.Context(), "SELECT "+prefix+name)
 			assert.NoError(t, err)
-			into[name] = values(t, rows)[0][0]
-			assert.NoError(t, rows.Close())
+			_, values := described(t, rows)
+			into[name] = values[0][0]
 		}
 	}
 	return read
@@ -359,13 +359,164 @@ func TestMySQLReferenceSettingsReadsAreNotPaired(t *testing.T) {
 	m.ExpectCalls(it.Calls{merchantOneOrdersRoute: 1})
 }
 
-// The candidate's settings reads are not answered yet, because nothing knows its settings.
-func TestMySQLCandidateSettingsReadsQuarantine(t *testing.T) {
-	m := startOrdersMirror(t)
+// connectorJConnect is the read that Connector/J 9 sends on connect.
+const connectorJConnect = "/* mysql-connector-j-9.7.0 (Revision: 0) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, " +
+	"@@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, " +
+	"@@character_set_results AS character_set_results, @@character_set_server AS character_set_server, " +
+	"@@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, " +
+	"@@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, " +
+	"@@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, " +
+	"@@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, " +
+	"@@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
 
-	_, err := m.MySQL().Candidate.ExecContext(t.Context(), "SELECT @@session.transaction_isolation")
-	assert.Contains(t, err.Error(), "SPECTRE: settings reads are not supported")
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "command", "settings reads are not supported"))
+// The candidate's settings reads are answered from its session as the database would answer them, columns
+// included, so each client stack reads what it would from the database.
+func TestMySQLCandidateSettingsReadsGetTheDatabasesReply(t *testing.T) {
+	m := startOrdersMirror(t)
+	for name, test := range map[string]struct {
+		// collation is the one that the handshake names, if not the client's default.
+		collation  string
+		statements []string
+		read       string
+	}{
+		"ConnectorJConnect": {read: connectorJConnect},
+		"ConnectorJAfterConnect": {
+			statements: []string{"SET character_set_results = NULL", "SET autocommit=1", "SET sql_select_limit=10"},
+			read:       "SELECT @@session.transaction_read_only, @@sql_select_limit, @@autocommit, 'ok'",
+		},
+		"ConnectorJSessionVariables": {
+			statements: []string{"SET max_execution_time=1000, innodb_lock_wait_timeout=5, sql_mode='STRICT_ALL_TABLES', " +
+				"explicit_defaults_for_timestamp=0, transaction_read_only=1"},
+			read: "SELECT @@session.transaction_read_only, @@sql_mode, @@explicit_defaults_for_timestamp",
+		},
+		"HikariCP": {
+			statements: []string{"SET time_zone = '+00:00'", "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"},
+			read:       "SELECT @@session.transaction_isolation",
+		},
+		"HikariCPReadOnly": {read: "SELECT @@session.transaction_read_only"},
+		"SpringReadOnly": {
+			statements: []string{"SET SESSION TRANSACTION READ ONLY"},
+			read:       "SELECT @@session.transaction_read_only",
+		},
+		"HibernateStartup":       {read: "SELECT @@character_set_database, @@sql_mode"},
+		"HibernateOtherDatabase": {statements: []string{"USE information_schema"}, read: "SELECT @@character_set_database, @@collation_database"},
+		"RailsConnect": {
+			statements: []string{"SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, " +
+				"@@SESSION.sql_mode = CONCAT(CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), ',NO_AUTO_VALUE_ON_ZERO'), @@SESSION.wait_timeout = 2147483"},
+			read: "SELECT @@FOREIGN_KEY_CHECKS, @@sql_mode, @@collation_connection",
+		},
+		"RailsForeignKeyChecks": {statements: []string{"SET FOREIGN_KEY_CHECKS = 0"}, read: "SELECT @@FOREIGN_KEY_CHECKS"},
+		"Ping":                  {read: "SELECT 1"},
+		"Constants":             {read: "SELECT 1, TRUE, FALSE, 'abc', \"quoted\" AS label, NULL, 9223372036854775807 /* largest */"},
+		"Names":                 {statements: []string{"SET NAMES latin1"}, read: "SELECT @@time_zone, @@character_set_client, 'a'"},
+		"NamesWithACollation":   {statements: []string{"SET NAMES utf8 COLLATE utf8_bin"}, read: "SELECT @@collation_connection, 'a'"},
+		"ResultsInAnotherCharacterSet": {
+			statements: []string{"SET character_set_results = latin1"},
+			read:       "SELECT @@time_zone, @@character_set_results, 'a'",
+		},
+		"NullResults":         {statements: []string{"SET character_set_results = NULL"}, read: "SELECT @@time_zone, 'a', @@character_set_results"},
+		"HandshakeCollation":  {collation: "latin1_swedish_ci", read: "SELECT @@collation_connection, @@character_set_results, 'a'"},
+		"BinaryCollation":     {collation: "utf8mb4_bin", read: "SELECT @@collation_connection, 'a'"},
+		"DefaultedSetting":    {statements: []string{"SET time_zone = '+05:00'", "SET time_zone = DEFAULT"}, read: "SELECT @@time_zone"},
+		"FromDual":            {statements: []string{"SET sql_select_limit = 5"}, read: "SELECT @@sql_select_limit FROM DUAL"},
+		"BlockEncryptionMode": {statements: []string{"SET block_encryption_mode = 'AES-256-CBC'"}, read: "SELECT @@block_encryption_mode"},
+		"UntouchedSetting":    {read: "SELECT @@max_allowed_packet, @@version_comment, @@innodb_ft_user_stopword_table"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			replies := []settingsReply{}
+			for _, connect := range []func(options ...client.Option) *client.Conn{m.MySQL().ConnectReference, m.MySQL().ConnectCandidate} {
+				conn := connect(func(c *client.Conn) error {
+					if test.collation == "" {
+						return nil
+					}
+					return c.SetCollation(test.collation)
+				})
+				for _, statement := range test.statements {
+					executed(t, conn, statement)
+				}
+				replies = append(replies, settingsReplyOf(t, executed(t, conn, test.read)))
+			}
+			assert.Equal(t, replies[0], replies[1])
+		})
+	}
+	m.ExpectCalls(it.Calls{})
+}
+
+// A candidate's read of a setting that the database lacks gets the database's error.
+func TestMySQLCandidateReadOfAMissingSettingGetsTheDatabasesError(t *testing.T) {
+	m := startOrdersMirror(t)
+	const read = "SELECT @@time_zone, @@no_such_setting"
+	_, referenceErr := m.MySQL().ConnectReference().Execute(read)
+	_, candidateErr := m.MySQL().ConnectCandidate().Execute(read)
+	expected, isError := errors.AsType[*gomysql.MyError](referenceErr)
+	assert.True(t, isError)
+	assert.Equal(t, &gomysql.MyError{Code: 1193, State: "HY000", Message: "Unknown system variable 'no_such_setting'"}, expected)
+	actual, isError := errors.AsType[*gomysql.MyError](candidateErr)
+	assert.True(t, isError)
+	assert.Equal(t, expected, actual)
+	m.ExpectCalls(it.Calls{})
+}
+
+// The candidate's reads of settings that its session cannot give back quarantine, naming the setting.
+// The reference's never do, because they reach the database.
+func TestMySQLCandidateSettingsReadsThatTheSessionCannotAnswerQuarantine(t *testing.T) {
+	for name, test := range map[string]struct {
+		statements []string
+		read       string
+		detail     string
+	}{
+		"Global":           {read: "SELECT @@GLOBAL.time_zone", detail: "time_zone is unknown: global values are not read"},
+		"Volatile":         {read: "SELECT @@session.identity", detail: "identity is unknown: it changes with every statement"},
+		"IgnoredButSet":    {statements: []string{"SET wait_timeout = 10"}, read: "SELECT @@wait_timeout", detail: "wait_timeout is unknown: the value it was set to is not evaluated"},
+		"UnknownValue":     {statements: []string{"SET time_zone = UPPER('+00:00')"}, read: "SELECT @@time_zone", detail: "time_zone is unknown: UPPER is not evaluated"},
+		"UnknownCollation": {statements: []string{"SET collation_connection = UPPER('latin1_bin')"}, read: "SELECT 'a'", detail: "collation_connection is unknown: UPPER is not evaluated"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t)
+			reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+			for _, statement := range test.statements {
+				executed(t, reference, statement)
+				executed(t, candidate, statement)
+			}
+			executed(t, reference, test.read)
+			_, err := candidate.Execute(test.read)
+			assert.Contains(t, err.Error(), "SPECTRE: "+test.detail)
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "SELECT", test.detail))
+		})
+	}
+}
+
+// settingsReply is a reply's columns and values, NULLs included.
+type settingsReply struct {
+	Fields []gomysql.Field
+	Rows   [][]Option[string]
+}
+
+func settingsReplyOf(t *testing.T, result *gomysql.Result) settingsReply {
+	t.Helper()
+	reply := settingsReply{Rows: [][]Option[string]{}}
+	for _, field := range result.Fields {
+		described := *field
+		// Data is the column's packet as received, which the other fields decode.
+		described.Data = nil
+		reply.Fields = append(reply.Fields, described)
+	}
+	for row := range result.RowNumber() {
+		line := []Option[string]{}
+		for column := range result.ColumnNumber() {
+			null, err := result.IsNull(row, column)
+			assert.NoError(t, err)
+			text, err := result.GetString(row, column)
+			assert.NoError(t, err)
+			if null {
+				line = append(line, None[string]())
+				continue
+			}
+			line = append(line, Some(text))
+		}
+		reply.Rows = append(reply.Rows, line)
+	}
+	return reply
 }
 
 func TestMySQLUnsupportedStatementsQuarantine(t *testing.T) {

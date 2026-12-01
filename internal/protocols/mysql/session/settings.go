@@ -61,8 +61,10 @@ type table struct {
 	transactional map[string]setting
 	// aliases are the names the parser gives transaction settings in SET TRANSACTION.
 	aliases map[string]string
-	// ignored settings change nothing a statement returns, or change with every statement.
+	// ignored settings change nothing a statement returns.
 	ignored map[string]bool
+	// volatile settings change with every statement, so they are ignored, and reads of them are not answered.
+	volatile map[string]bool
 	// handshake settings take the handshake collation's values, and DEFAULT gives them the global values.
 	handshake []string
 	// modes are the SQL modes in the order @@sql_mode lists them, and combined those that turn others on.
@@ -86,7 +88,12 @@ func newTable() *table {
 		aliases: map[string]string{
 			"tx_isolation": transactionIsolation, "tx_read_only": transactionReadOnly, "tx_isolation_one_shot": transactionIsolation,
 		},
-		ignored:   ignoredSettings(),
+		ignored: ignoredSettings(),
+		volatile: map[string]bool{
+			"error_count": true, "external_user": true, "gtid_executed": true, "gtid_owned": true, "identity": true,
+			"insert_id": true, "last_insert_id": true, "proxy_user": true, "pseudo_thread_id": true, "rand_seed1": true,
+			"rand_seed2": true, "statement_id": true, "timestamp": true, "warning_count": true,
+		},
 		handshake: []string{characterSetClient, characterSetConnection, characterSetResults, collationConnection},
 		modes: []SQLMode{
 			"REAL_AS_FLOAT", "PIPES_AS_CONCAT", "ANSI_QUOTES", "IGNORE_SPACE", "NOT_USED", "ONLY_FULL_GROUP_BY",
@@ -103,7 +110,7 @@ func newTable() *table {
 			},
 		},
 		collations: map[string]string{
-			"utf8mb3": "utf8mb3_general_ci", "latin1": "latin1_swedish_ci", "ascii": "ascii_general_ci", "binary": "binary",
+			"utf8mb3": "utf8mb3_general_ci", "latin1": "latin1_swedish_ci", "ascii": "ascii_general_ci", binaryCharacterSet: binaryCharacterSet,
 		},
 	}
 }
@@ -115,7 +122,7 @@ func comparedSettings() map[string]setting {
 	return map[string]setting{
 		"auto_increment_increment":         {kind: integer},
 		"auto_increment_offset":            {kind: integer},
-		"block_encryption_mode":            {kind: text},
+		"block_encryption_mode":            {kind: enum, values: blockEncryptionModes()},
 		"character_set_client":             {kind: characterSet},
 		"character_set_connection":         {kind: characterSet},
 		"character_set_results":            {kind: characterSet, nullable: true},
@@ -162,7 +169,7 @@ func comparedSettings() map[string]setting {
 	}
 }
 
-// ignoredSettings are the operational and noisy settings. Transaction settings are followed by the
+// ignoredSettings are the operational settings. Transaction settings are followed by the
 // transaction model, not as settings.
 func ignoredSettings() map[string]bool {
 	return map[string]bool{
@@ -186,10 +193,6 @@ func ignoredSettings() map[string]bool {
 		"session_track_state_change": true, "session_track_system_variables": true, "session_track_transaction_info": true,
 		"set_operations_buffer_size": true, "sql_buffer_result": true, "tmp_table_size": true,
 		"transaction_alloc_block_size": true, "transaction_prealloc_size": true, "wait_timeout": true,
-		// Noise.
-		"error_count": true, "external_user": true, "gtid_executed": true, "gtid_owned": true, "identity": true,
-		"insert_id": true, "last_insert_id": true, "proxy_user": true, "pseudo_thread_id": true, "rand_seed1": true,
-		"rand_seed2": true, "statement_id": true, "timestamp": true, "warning_count": true,
 		// The database's collation follows the default database, which is part of every statement's key.
 		"character_set_database": true, "collation_database": true,
 		// Transaction settings that change neither where transactions start and end nor what they run with.
@@ -242,7 +245,12 @@ func (t *table) listed(name string) (listed bool) {
 
 // followed reports whether the session follows a setting.
 func (t *table) followed(name string) bool {
-	return !t.ignored[name]
+	return !t.ignored[name] && !t.volatile[name]
+}
+
+// isVolatile reports whether a setting changes with every statement.
+func (t *table) isVolatile(name string) bool {
+	return t.volatile[name]
 }
 
 // shown returns the value of a setting that SHOW VARIABLES lists as text. SHOW lists NULL as empty.
@@ -349,6 +357,17 @@ func integerOf(value Value) (SettingValue, error) {
 	return nil, errors.New("the value is not an unsigned integer")
 }
 
+// blockEncryptionModes are the modes that block_encryption_mode accepts, as MySQL writes them.
+func blockEncryptionModes() []string {
+	modes := []string{}
+	for _, size := range []string{"128", "192", "256"} {
+		for _, mode := range []string{"ecb", "cbc", "cfb1", "cfb8", "cfb128", "ofb"} {
+			modes = append(modes, "aes-"+size+"-"+mode)
+		}
+	}
+	return modes
+}
+
 func enumOf(name string, values []string) (SettingValue, error) {
 	for _, candidate := range values {
 		if strings.EqualFold(candidate, name) {
@@ -440,6 +459,16 @@ func (t *table) defaultCollation(characterSet, utf8mb4 string) (string, error) {
 		return collation, nil
 	}
 	return "", errors.New("the character set's default collation is unknown")
+}
+
+// compiledCollation returns the collation that a character set has when the session names none. Unlike the
+// default collation, it ignores default_collation_for_utf8mb4.
+func (t *table) compiledCollation(characterSet string) (string, bool) {
+	if characterSet == "utf8mb4" {
+		return "utf8mb4_0900_ai_ci", true
+	}
+	collation, ok := t.collations[characterSet]
+	return collation, ok
 }
 
 // handshakeCollation returns the character set and collation that a handshake's collation ID names.

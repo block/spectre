@@ -31,6 +31,10 @@ type candidateConn struct {
 	// wire is the connection once its handshake is done. A command's results before its last are written
 	// to it directly, because the wire library writes only one.
 	wire *server.Conn
+	// serving is whether the handshake is done. The handshake selects its database before the session starts,
+	// so database is where the session starts.
+	serving  bool
+	database Option[string]
 }
 
 func newCandidateConn(ctx context.Context, server *Server, normalising normaliser.Session) *candidateConn {
@@ -40,7 +44,7 @@ func newCandidateConn(ctx context.Context, server *Server, normalising normalise
 // serve answers the commands of a connection whose handshake is done, until it closes. The session starts
 // from the handshake's collation.
 func (c *candidateConn) serve(wire *server.Conn, defaults session.Defaults) {
-	c.wire, c.state = wire, session.New(defaults, wire.Charset())
+	c.wire, c.state, c.serving = wire, session.New(defaults, wire.Charset(), c.database), true
 	for c.ctx.Err() == nil && !wire.Closed() {
 		if err := wire.HandleCommand(); err != nil {
 			return
@@ -48,10 +52,23 @@ func (c *candidateConn) serve(wire *server.Conn, defaults session.Defaults) {
 	}
 }
 
-// UseDB selects the default database through the normaliser. It needs no reference
+// UseDB selects the default database through the session and the normaliser. It needs no reference
 // reply, so it is not admitted as candidate work.
 func (c *candidateConn) UseDB(database string) error {
-	_, err := c.session.Candidate(c.ctx, normaliser.UseDatabase{Name: strings.Clone(database)}, unclaimed)
+	use := normaliser.UseDatabase{Name: strings.Clone(database)}
+	if !c.serving {
+		c.database = Some(use.Name)
+		return c.use(use)
+	}
+	_, err := c.state.Execute(use, func(session.Statement) (normaliser.Reply, error) {
+		return normaliser.OK{}, c.use(use)
+	})
+	return err //nolint:wrapcheck // use's errors are the client's replies, which go-mysql reads unwrapped.
+}
+
+// use selects the default database through the normaliser.
+func (c *candidateConn) use(use normaliser.UseDatabase) error {
+	_, err := c.session.Candidate(c.ctx, use, unclaimed)
 	if unsupported, ok := errors.AsType[normaliser.UnsupportedError](err); ok {
 		c.server.unable(c.ctx, unsupported.Route, unsupported.Reason)
 		return refusal(unsupported.Reason)
@@ -152,9 +169,7 @@ func (c *candidateConn) run(command normaliser.Command, statement session.Statem
 	switch statement.Kind {
 	case session.Unsupported:
 		return nil, c.unsupported(statement.Unsupported)
-	case session.SettingsRead:
-		return nil, c.unsupported("settings reads are not supported")
-	case session.Data, session.Setting, session.Begin, session.End, session.Savepoint:
+	case session.Data, session.Setting, session.SettingsRead, session.Begin, session.End, session.Savepoint:
 	}
 	ctx, cancel := context.WithCancelCause(c.ctx)
 	defer cancel(nil)
@@ -182,14 +197,17 @@ func (c *candidateConn) run(command normaliser.Command, statement session.Statem
 			// The database would refuse the statement, as the reference's refused it.
 			return fails, nil
 		}
-		if !statement.Paired(c.transactions.requestID()) {
-			// The reference's unpaired statements are never offered, so the proxy accepts the candidate's.
-			return normaliser.OK{}, nil
-		}
 		if unknown, ok := statement.Unknown.Get(); ok {
 			c.server.unable(ctx, route, unknown.String())
 			refused = Some(refusal(unknown.String()))
 			return nil, errors.New(unknown.String())
+		}
+		if answer, ok := statement.Answer.Get(); ok {
+			return answer, nil
+		}
+		if !statement.Paired(c.transactions.requestID()) {
+			// The reference's unpaired statements are never offered, so the proxy accepts the candidate's.
+			return normaliser.OK{}, nil
 		}
 		route, by := pairedBy(statement, route, c.transactions.key(key))
 		saved, err := c.server.claim(ctx, &claimed, c.transactions.requestID(), route, by)

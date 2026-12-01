@@ -39,7 +39,7 @@ declare module "spectre.mysql" {
   interface Settings {
     auto_increment_increment?: bigint;
     auto_increment_offset?: bigint;
-    block_encryption_mode?: string;
+    block_encryption_mode?: BlockEncryptionMode;
     character_set_client?: string;
     character_set_connection?: string;
     character_set_results?: string | null;
@@ -84,6 +84,26 @@ declare module "spectre.mysql" {
     use_secondary_engine?: "OFF" | "ON" | "FORCED";
     windowing_use_high_precision?: boolean;
   }
+
+  type BlockEncryptionMode =
+    | "aes-128-cbc"
+    | "aes-128-cfb1"
+    | "aes-128-cfb128"
+    | "aes-128-cfb8"
+    | "aes-128-ecb"
+    | "aes-128-ofb"
+    | "aes-192-cbc"
+    | "aes-192-cfb1"
+    | "aes-192-cfb128"
+    | "aes-192-cfb8"
+    | "aes-192-ecb"
+    | "aes-192-ofb"
+    | "aes-256-cbc"
+    | "aes-256-cfb1"
+    | "aes-256-cfb128"
+    | "aes-256-cfb8"
+    | "aes-256-ecb"
+    | "aes-256-ofb";
 
   type StorageEngine =
     | "InnoDB"

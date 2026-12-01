@@ -56,11 +56,15 @@ type Session struct {
 	open Option[*transaction]
 	// started counts the connection's transactions. A reset keeps it, so no number is used twice.
 	started Transaction
+	// database is the default database, which a reset keeps.
+	database Option[string]
+	// unanswered are the settings that the session does not follow but has set, so reads cannot give them back.
+	unanswered map[string]bool
 }
 
-// New returns the session of a connection whose handshake named a collation.
-func New(defaults Defaults, collation uint8) *Session {
-	session := &Session{defaults: defaults, collation: collation}
+// New returns the session of a connection whose handshake named a collation, and a database, if any.
+func New(defaults Defaults, collation uint8, database Option[string]) *Session {
+	session := &Session{defaults: defaults, collation: collation, database: database}
 	session.Reset()
 	return session
 }
@@ -87,6 +91,8 @@ type Statement struct {
 	Ends Option[Outcome]
 	// Savepoint is what a savepoint statement does in its transaction.
 	Savepoint Option[SavepointChange]
+	// Answer is the reply that a SettingsRead gets, as the server gives it, unless it fails or reads an unknown setting.
+	Answer Option[normaliser.Rows]
 	// Fails is the error that MySQL answers the statement with, which the proxy can send without running it.
 	Fails Option[normaliser.Error]
 }
@@ -131,6 +137,7 @@ func (s *Session) Reset() {
 	s.settings = s.defaults.fresh()
 	s.variables = map[string]variableState{}
 	s.next = map[string]settingState{}
+	s.unanswered = map[string]bool{}
 	s.open = None[*transaction]()
 	characterSet, collation, err := handshakeCollation(s.collation)
 	for _, name := range s.defaults.rules().handshakeSettings() {
@@ -205,7 +212,9 @@ func (s *Session) prepare(command normaliser.Command) prepared {
 		if read, ok := sorted.control.Get(); ok {
 			return s.prepareControl(read, statement)
 		}
-	case SettingsRead, Unsupported:
+	case SettingsRead:
+		return s.prepareRead(command, statement)
+	case Unsupported:
 	}
 	return prepared{statement: statement, apply: func() {}}
 }
@@ -231,9 +240,15 @@ func (s *Session) prepareData(command normaliser.Command, statement Statement) p
 // being off started.
 func (s *Session) prepareSetting(command normaliser.Command, statement Statement) prepared {
 	nothing := prepared{statement: statement, apply: func() {}}
+	if use, isUse := command.(normaliser.UseDatabase); isUse {
+		return prepared{statement: statement, apply: func() { s.database = Some(use.Name) }}
+	}
 	query, isQuery := command.(normaliser.Query)
 	if !isQuery {
 		return nothing
+	}
+	if use, isUse := query.Statement.(*ast.UseStmt); isUse {
+		return prepared{statement: statement, apply: func() { s.database = Some(use.DBName) }}
 	}
 	set, isSet := query.Statement.(*ast.SetStmt)
 	if !isSet {
@@ -433,6 +448,169 @@ func (s *Session) context() (Context, Option[UnknownSetting]) {
 	return context, first
 }
 
+// prepareRead answers a settings read from the session, as the server would. A read of a setting that the
+// server lacks fails, and one of a setting that the session cannot give back is unknown.
+func (s *Session) prepareRead(command normaliser.Command, statement Statement) prepared {
+	nothing := prepared{statement: statement, apply: func() {}}
+	query, isQuery := command.(normaliser.Query)
+	if !isQuery {
+		return nothing
+	}
+	selection, isSelect := query.Statement.(*ast.SelectStmt)
+	if !isSelect {
+		return nothing
+	}
+	columns, unknown := s.textColumns()
+	answer := normaliser.Rows{Rows: [][]normaliser.Value{{}}}
+	for _, field := range selection.Fields.Fields {
+		column, value := normaliser.Column{}, None[string]()
+		switch expression := field.Expr.(type) {
+		case *ast.VariableExpr:
+			variable, fails, unknownSetting := s.answerSetting(expression, columns)
+			if fails.Ok() {
+				// The server resolves every setting before it reads any, so a missing one fails the read.
+				statement.Fails = fails
+				nothing.statement = statement
+				return nothing
+			}
+			if !unknown.Ok() {
+				unknown = unknownSetting
+			}
+			column, value = variable.Column, variable.Value
+			column.Name = fieldText(field)
+		case *test_driver.ValueExpr:
+			column, value = constantColumn(expression, fieldText(field), columns)
+		}
+		if field.AsName.O != "" {
+			column.Name = field.AsName.O
+		}
+		answer.Columns, answer.Rows[0] = append(answer.Columns, column), append(answer.Rows[0], value)
+	}
+	if unknown.Ok() {
+		statement.Unknown = unknown
+	} else {
+		statement.Answer = Some(answer)
+	}
+	nothing.statement = statement
+	return nothing
+}
+
+// answerSetting returns the column and value that a read of a setting gives, or the error that the server gives
+// it, or why the session cannot give it back.
+func (s *Session) answerSetting(expression *ast.VariableExpr, columns textColumns,
+) (Variable, Option[normaliser.Error], Option[UnknownSetting]) {
+	name := strings.ToLower(expression.Name)
+	unknownAs := func(reason string) (Variable, Option[normaliser.Error], Option[UnknownSetting]) {
+		return Variable{}, None[normaliser.Error](), Some(UnknownSetting{Name: name, Reason: reason})
+	}
+	if reason, unread := s.defaults.unknownReads().Get(); unread {
+		return unknownAs(reason)
+	}
+	variable, has := s.defaults.variable(name)
+	switch {
+	case !has:
+		return Variable{}, Some(unknownSettingError(name)), None[UnknownSetting]()
+	case expression.IsGlobal:
+		return unknownAs("global values are not read")
+	}
+	value, err := s.settingText(name, variable.Value)
+	if err != nil {
+		return unknownAs(err.Error())
+	}
+	variable.Value = value
+	if variable.Column.Charset != binaryCollation {
+		width, err := collationWidth(variable.Column.Charset)
+		if err != nil {
+			return unknownAs(err.Error())
+		}
+		variable.Column.Charset, variable.Column.Length, err = columns.setting(variable.Column.Length / width)
+		if err != nil {
+			return unknownAs(err.Error())
+		}
+	}
+	return variable, None[normaliser.Error](), None[UnknownSetting]()
+}
+
+// settingText returns the session's value of a setting as a read gives it, given the server's default.
+// Errors never quote the value.
+func (s *Session) settingText(name string, server Option[string]) (Option[string], error) {
+	switch {
+	case name == databaseCharacterSet || name == databaseCollation:
+		return s.databaseText(name)
+	case s.defaults.rules().isVolatile(name):
+		return None[string](), errors.New("it changes with every statement")
+	case s.unanswered[name]:
+		return None[string](), errors.New("the value it was set to is not evaluated")
+	}
+	state, followed := s.settings[name]
+	if !followed {
+		return server, nil
+	}
+	switch state := state.(type) {
+	case knownSetting:
+		return state.Value.Read().Text(), nil
+	case unknown:
+		return None[string](), errors.New(state.Reason)
+	}
+	return server, nil
+}
+
+// databaseText returns the default database's character set or collation, or the server's without one.
+func (s *Session) databaseText(name string) (Option[string], error) {
+	database, selected := s.database.Get()
+	if !selected {
+		server := characterSetServer
+		if name == databaseCollation {
+			server = collationServer
+		}
+		return s.settingText(server, None[string]())
+	}
+	schema, known := s.defaults.schema(database)
+	switch {
+	case !known:
+		return None[string](), errors.New("the default database's character set is not known")
+	case name == databaseCollation:
+		return Some(schema.Collation), nil
+	}
+	return Some(schema.CharacterSet), nil
+}
+
+// textColumns returns how the connection's results describe text. Text is sent in the results' character
+// set, in the connection's collation if it is of that set, and otherwise in the set's own default.
+func (s *Session) textColumns() (textColumns, Option[UnknownSetting]) {
+	unknownAs := func(name, reason string) (textColumns, Option[UnknownSetting]) {
+		return newTextColumns(textCollation{}, None[textCollation]()), Some(UnknownSetting{Name: name, Reason: reason})
+	}
+	connectionName, known := knownText(s.settings[collationConnection])
+	if !known {
+		return unknownAs(collationConnection, reasonOf(s.settings[collationConnection]))
+	}
+	connection, err := collationOf(connectionName)
+	if err != nil {
+		return unknownAs(collationConnection, err.Error())
+	}
+	results, isKnown := s.settings[characterSetResults].(knownSetting)
+	if !isKnown {
+		return unknownAs(characterSetResults, reasonOf(s.settings[characterSetResults]))
+	}
+	if _, null := results.Value.(NullSetting); null {
+		return newTextColumns(connection, None[textCollation]()), None[UnknownSetting]()
+	}
+	resultsName, _ := knownText(results)
+	if connectionSet, err := collationCharacterSet(connectionName); err == nil && connectionSet == resultsName {
+		return newTextColumns(connection, Some(connection)), None[UnknownSetting]()
+	}
+	collation, ok := s.defaults.rules().compiledCollation(resultsName)
+	if !ok {
+		return unknownAs(characterSetResults, "the character set's collation is unknown")
+	}
+	encoded, err := collationOf(collation)
+	if err != nil {
+		return unknownAs(characterSetResults, err.Error())
+	}
+	return newTextColumns(connection, Some(encoded)), None[UnknownSetting]()
+}
+
 // assignment is an evaluated assignment of a SET statement, which assigns nothing until applied.
 type assignment struct {
 	apply func()
@@ -501,6 +679,7 @@ func (s *Session) characterSetOf(expression ast.ExprNode) settingState {
 // assign sets a followed setting, and the setting that MySQL keeps in step with it.
 func (s *Session) assign(name string, value settingState) {
 	if !s.defaults.rules().followed(name) {
+		s.unanswered[name] = true
 		return
 	}
 	if _, present := s.settings[name]; !present && s.defaults.rules().listed(name) {

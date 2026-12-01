@@ -122,8 +122,8 @@ func touchesTables(command normaliser.Command) bool {
 	return true
 }
 
-// readsSettings reports whether a SELECT reads only system variables and constants, from no table,
-// such as a pool's SELECT 1.
+// readsSettings reports whether a SELECT reads only system variables and constants that the session can
+// answer, from no table, such as a pool's SELECT 1.
 func readsSettings(selection *ast.SelectStmt) (reads bool) {
 	if selection.From != nil || selection.Where != nil || selection.GroupBy != nil || selection.Having != nil ||
 		selection.OrderBy != nil || selection.Limit != nil || selection.LockInfo != nil || selection.SelectIntoOpt != nil ||
@@ -137,6 +137,9 @@ func readsSettings(selection *ast.SelectStmt) (reads bool) {
 				return false
 			}
 		case *test_driver.ValueExpr:
+			if !answersConstant(expression, field.Text()) {
+				return false
+			}
 		default:
 			return false
 		}

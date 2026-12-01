@@ -428,11 +428,29 @@ naming the setting. If the proxy cannot read the server's settings, every
 setting is unknown.
 
 A settings read selects only system variables and constants from no table, such
-as `SELECT @@session.transaction_isolation` or a pool's `SELECT 1`. Each client
-stack reads its own settings, so settings reads are not paired and need no
-request ID. A reference settings read is only forwarded. A candidate settings
-read gets an error and quarantines the candidate as `unable`, with the route
-`command`, because the proxy cannot answer it yet.
+as `SELECT @@session.transaction_isolation` or a pool's `SELECT 1`. The
+constants may be integers, `NULL`, or quoted ASCII strings. Each client stack
+reads its own settings, so settings reads are not paired and need no request
+ID. A reference settings read is only forwarded.
+
+The proxy answers a candidate settings read from the candidate's session, with
+the values and column descriptions that the server would give. When it starts,
+it reads every system variable once, as a client reads it, and each database's
+character set. A setting that the session does not follow reads as the server's
+value from that time. `character_set_database` and `collation_database` follow
+the default database. A read of a variable that the server does not have gets
+the server's error, `Unknown system variable`.
+
+These candidate reads quarantine the candidate as `unable`, naming the setting:
+
+- A read of a global value, such as `@@GLOBAL.time_zone`.
+- A read of a setting that changes with every statement, such as `@@timestamp`
+  or `@@identity`.
+- A read of an ignored setting after the candidate set it, such as
+  `@@wait_timeout` after `SET wait_timeout = 10`.
+- A read of an unknown setting, or any read while the connection's character
+  set settings are unknown.
+- Any read when the proxy could not read the server's settings.
 
 A command may hold several statements, separated by `;`. Each statement pairs
 on its own, with the command's request ID, so one service may send together
