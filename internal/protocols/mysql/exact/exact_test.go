@@ -115,6 +115,11 @@ func TestStatementsPairWhenTheyParseAlike(t *testing.T) {
 		{name: "Aliases", reference: "SELECT sku s FROM items i", candidate: "SELECT sku AS s FROM items AS i"},
 		{name: "Semicolon", reference: "COMMIT;", candidate: "commit"},
 		{name: "Escapes", reference: "SELECT 'it''s'", candidate: "SELECT 'it\\'s'"},
+		{
+			name:      "UnknownHintSpacingAndComments",
+			reference: "SELECT /*+ INDEX(items  by_sku) */ id FROM items",
+			candidate: "/* tag */ SELECT /*+\n INDEX(items by_sku) */ /* other */ id FROM items -- tail",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			assert.Equal(t, keyOf(t, test.reference), keyOf(t, test.candidate))
@@ -139,6 +144,9 @@ func TestStatementsThatDifferDoNotPair(t *testing.T) {
 		{name: "Names", reference: "SELECT id FROM items", candidate: "SELECT id FROM Items"},
 		{name: "Hints", reference: "SELECT /*+ MAX_EXECUTION_TIME(10) */ id FROM items", candidate: "SELECT id FROM items"},
 		{name: "Locks", reference: "SELECT id FROM items FOR UPDATE", candidate: "SELECT id FROM items"},
+		{name: "UnknownHints", reference: "SELECT /*+ NO_ICP(items) */ id FROM items", candidate: "SELECT id FROM items"},
+		{name: "OtherUnknownHints", reference: "SELECT /*+ NO_ICP(items) */ id FROM items", candidate: "SELECT /*+ BKA(items) */ id FROM items"},
+		{name: "UnknownHintsStrings", reference: "SELECT /*+ NO_ICP('a  b') */ 1", candidate: "SELECT /*+ NO_ICP('a b') */ 1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			assert.NotEqual(t, keyOf(t, test.reference), keyOf(t, test.candidate))

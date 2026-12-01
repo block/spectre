@@ -94,8 +94,8 @@ func (s *session) Reference(ctx context.Context, command normaliser.Command, rep
 			if !rule.replacement.Combines() && rule.sources[0].matches(matched.digest) {
 				return s.split(ctx, rule, matched.values, reply)
 			}
-			if found, named := patternOf(rule, matched.digest); named {
-				return []normaliser.Unit{{Route: route, Key: found.key(s.database, matched.values), Reply: reply}}, nil
+			if _, named := patternOf(rule, matched.digest); named {
+				return []normaliser.Unit{{Route: route, Key: matched.key(s.database), Reply: reply}}, nil
 			}
 		}
 	}
@@ -141,8 +141,8 @@ func (s *session) Candidate(ctx context.Context, command normaliser.Command, cla
 			if rule.replacement.Combines() && rule.statements[0].matches(matched.digest) {
 				return s.combine(ctx, rule, matched.values, claim)
 			}
-			if found, named := patternOf(rule, matched.digest); named {
-				return errors.WithStack2(claim(ctx, route, found.key(s.database, matched.values)))
+			if _, named := patternOf(rule, matched.digest); named {
+				return errors.WithStack2(claim(ctx, route, matched.key(s.database)))
 			}
 		}
 	}
@@ -201,10 +201,17 @@ func patternOf(rule rule, digest string) (pattern, bool) {
 	return pattern{}, false
 }
 
-// matched is a single statement's pattern digest and its values.
+// matched is a single statement's pattern digest and its values. The digest ignores optimiser hints, so
+// pairedBy adds those that the parser left out of the statement's tree.
 type matched struct {
-	digest string
-	values []normaliser.Value
+	digest   string
+	pairedBy string
+	values   []normaliser.Value
+}
+
+// key pairs the statement with the same statements of its pattern, in the same default database.
+func (m matched) key(database string) normaliser.Key {
+	return normaliser.Key{Database: database, Pattern: m.pairedBy, Values: m.values}
 }
 
 // match reads a command that is a SELECT statement, which may match a pattern.
@@ -216,7 +223,8 @@ func (s *session) match(command normaliser.Command) (matched, bool) {
 	if _, selects := query.Statement.(*ast.SelectStmt); !selects {
 		return matched{}, false
 	}
-	return matched{digest: digest(query.SQL), values: valuesOf(query.Statement)}, true
+	text := digest(query.SQL)
+	return matched{digest: text, pairedBy: query.PairedBy(text), values: valuesOf(query.Statement)}, true
 }
 
 // rowlessError carries a claimed reply that has no rows for the script to combine.

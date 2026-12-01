@@ -80,7 +80,7 @@ func pairing(command normaliser.Command) (text, database string, selects bool) {
 		if err := command.Statement.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &text)); err != nil {
 			return command.SQL, "", false
 		}
-		return text.String(), "", false
+		return command.PairedBy(text.String()), "", false
 	}
 	return "", "", false
 }

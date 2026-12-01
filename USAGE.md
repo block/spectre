@@ -372,8 +372,10 @@ quoting and optional keywords such as `AS` do not matter, so request tags such
 as `-- speleo-trace-id=...` or sqlcommenter comments do not stop statements from
 pairing. Every value matters, and so do optimiser hints (`/*+ ... */`). The text
 in executable comments (`/*! ... */`) is part of the statement whatever version
-it names. A statement the parser does not understand, or with an optimiser hint
-that it does not know, pairs only with the same text. Double-quoted text is read as a string, as it is unless `ANSI_QUOTES` is
+it names. A statement the parser does not understand pairs only with the same
+text. An optimiser hint that the parser does not know, such as `INDEX(t i)` or
+`NO_ICP`, still counts, but only as written: statements pair when their unknown
+hints are the same words, whatever the spacing between them. Double-quoted text is read as a string, as it is unless `ANSI_QUOTES` is
 set.
 
 A connection's default database is the one it connected with, or the last one

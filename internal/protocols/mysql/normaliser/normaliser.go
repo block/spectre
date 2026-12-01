@@ -7,6 +7,7 @@ package normaliser
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -77,9 +78,21 @@ type Command interface {
 type Query struct {
 	SQL       string
 	Statement ast.StmtNode
+	// Hints are the optimiser hint comments of a statement that the parser read with some hint left out of
+	// its tree, which MySQL may follow. They are empty for a statement whose tree holds all its hints.
+	Hints []string
 }
 
 func (Query) command() {}
+
+// PairedBy returns the text a statement pairs by, given what its tree restores to. The hints that the tree
+// lacks are part of it, so statements that differ only in them do not pair.
+func (q Query) PairedBy(restored string) string {
+	if len(q.Hints) == 0 {
+		return restored
+	}
+	return restored + " " + strings.Join(q.Hints, " ")
+}
 
 // UnparsedQuery is a text statement that the parser could not read.
 type UnparsedQuery struct {
@@ -188,7 +201,7 @@ func (p *Parser) ParseInMode(sql string, mode mysql.SQLMode) []Command {
 
 // read returns a Query for each statement that sql holds.
 func (p *Parser) read(sql string, mode mysql.SQLMode) ([]Command, error) {
-	statements, err := p.statements(sql, mode)
+	statements, droppedHint, err := p.statements(sql, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -196,9 +209,61 @@ func (p *Parser) read(sql string, mode mysql.SQLMode) ([]Command, error) {
 	for _, statement := range statements {
 		// A statement's text runs from the end of the one before, so it holds the spacing and separator between them.
 		text := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(statement.Text()), ";"))
-		commands = append(commands, Query{SQL: text, Statement: statement})
+		query := Query{SQL: text, Statement: statement}
+		if droppedHint {
+			// The warning does not say which statement lost a hint, so each one's hints count.
+			query.Hints = hintsOf(text, mode)
+		}
+		commands = append(commands, query)
 	}
 	return commands, nil
+}
+
+// hintsOf returns the optimiser hint comments of a statement's text, each as /*+ ... */ with its whitespace
+// collapsed outside strings and quoted names, so that spacing does not tell hints apart.
+func hintsOf(sql string, mode mysql.SQLMode) []string {
+	hints := []string{}
+	for _, fragment := range Fragments(sql, mode) {
+		if fragment.Kind != HintComment {
+			continue
+		}
+		body := strings.TrimSuffix(strings.TrimPrefix(fragment.Text, "/*+"), "*/")
+		hints = append(hints, "/*+ "+collapseSpace(body, mode)+" */")
+	}
+	return hints
+}
+
+// collapseSpace replaces each run of whitespace outside strings and quoted names with one space,
+// and drops it at either end.
+func collapseSpace(text string, mode mysql.SQLMode) string {
+	var collapsed strings.Builder
+	space := false
+	for at := 0; at < len(text); {
+		char := text[at]
+		switch {
+		case char == ' ' || char == '\t' || char == '\n' || char == '\r' || char == '\f' || char == '\v':
+			space = collapsed.Len() > 0
+			at++
+			continue
+		case char == '\'' || char == '"' || char == '`':
+			length := quotedLength(text[at:], mode)
+			collapsed.WriteString(spaceBefore(space) + text[at:at+length])
+			at += length
+		default:
+			collapsed.WriteString(spaceBefore(space) + text[at:at+1])
+			at++
+		}
+		space = false
+	}
+	return collapsed.String()
+}
+
+// spaceBefore returns the space that a collapsed run of whitespace leaves, if there was one.
+func spaceBefore(space bool) string {
+	if space {
+		return " "
+	}
+	return ""
 }
 
 // parseApart reads each statement before the first that does not parse on its own, as MySQL runs them before
@@ -227,8 +292,8 @@ func (p *Parser) parseApart(sql string, mode mysql.SQLMode) []Command {
 	return commands
 }
 
-// statements parses sql under an SQL mode.
-func (p *Parser) statements(sql string, mode mysql.SQLMode) ([]ast.StmtNode, error) {
+// statements parses sql under an SQL mode, and reports whether the parser left an optimiser hint out of a tree.
+func (p *Parser) statements(sql string, mode mysql.SQLMode) (statements []ast.StmtNode, droppedHint bool, err error) {
 	sqlParser, ok := p.parsers.Get().(*parser.Parser)
 	if !ok {
 		sqlParser = parser.New()
@@ -237,21 +302,17 @@ func (p *Parser) statements(sql string, mode mysql.SQLMode) ([]ast.StmtNode, err
 	sqlParser.SetSQLMode(mode)
 	statements, warnings, err := sqlParser.Parse(sql, "", "")
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, false, errors.WithStack(err)
 	}
-	for _, warning := range warnings {
-		if dropsHint(warning) {
-			// MySQL may follow a hint that the parser leaves out, so the statement's tree is not what runs.
-			return nil, errors.New("the parser leaves out an optimiser hint")
-		}
-	}
-	return statements, nil
+	return statements, slices.ContainsFunc(warnings, dropsHint), nil
 }
 
 // dropsHint reports whether a parser warning means that it left an optimiser hint out of a statement's tree.
+// MySQL may follow a hint that the parser leaves out, so the tree is not all of what runs. A hint with a
+// syntax error is reported as a parse error, which no other warning is.
 func dropsHint(warning error) bool {
 	for _, dropped := range []*terror.Error{
-		parser.ErrWarnOptimizerHintUnsupportedHint, parser.ErrWarnOptimizerHintInvalidToken, parser.ErrWarnOptimizerHintParseError,
+		parser.ErrParse, parser.ErrWarnOptimizerHintUnsupportedHint, parser.ErrWarnOptimizerHintInvalidToken, parser.ErrWarnOptimizerHintParseError,
 		parser.ErrWarnOptimizerHintInvalidInteger, parser.ErrWarnOptimizerHintWrongPos,
 	} {
 		if dropped.Equal(warning) {

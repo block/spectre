@@ -144,6 +144,38 @@ func TestStatementsWithOtherValuesDoNotPair(t *testing.T) {
 	assert.IsError(t, err, errUnmatched)
 }
 
+// A hint that the parser leaves out of a statement of a pattern still tells it apart from the same statement
+// without it, but not from one that writes the hint with other spacing.
+func TestStatementsOfAPatternPairByTheirUnknownHints(t *testing.T) {
+	const sql = "SELECT id, sku FROM items WHERE order_id = 7 ORDER BY id"
+	hinted := strings.Replace(sql, "SELECT", "SELECT /*+ NO_ICP(items) */", 1)
+	respaced := strings.Replace(sql, "SELECT", "SELECT /*+  NO_ICP(items)  */ /* tag */", 1)
+	reply := normaliser.Rows{Columns: itemColumns, Rows: [][]normaliser.Value{{Some("1"), Some("apple")}}}
+	for name, test := range map[string]struct {
+		reference, candidate string
+		paired               bool
+	}{
+		"SameHint":            {reference: hinted, candidate: respaced, paired: true},
+		"NoHint":              {reference: sql, candidate: sql + " -- tag", paired: true},
+		"HintOnlyOnReference": {reference: hinted, candidate: sql},
+		"HintOnlyOnCandidate": {reference: sql, candidate: hinted},
+	} {
+		t.Run(name, func(t *testing.T) {
+			statements := newNormaliser(t, splitScript)
+			engine := newEngine()
+			engine.offer(t, statements.NewSession(), test.reference, reply)
+
+			_, err := statements.NewSession().Candidate(t.Context(), parse(test.candidate), engine.claim)
+
+			if test.paired {
+				assert.NoError(t, err)
+			} else {
+				assert.IsError(t, err, errUnmatched)
+			}
+		})
+	}
+}
+
 // The services run a statement that no script names, alongside a replacement.
 func TestOtherStatementsPairExactly(t *testing.T) {
 	statements := newNormaliser(t, splitScript)

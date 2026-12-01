@@ -102,9 +102,6 @@ func TestStatementsBeforeOneThatDoesNotParseReadApart(t *testing.T) {
 		"SeparatorInHashComment": {sql: "SELECT 1 # ;\n+ 2; SELEKT", expected: []string{"SELECT 1 # ;\n+ 2", "unparsed SELEKT"}},
 		"FailingBetweenOthers":   {sql: "SELECT 1; SELEKT 2; SELECT 3", expected: []string{"SELECT 1", "unparsed SELEKT 2; SELECT 3"}},
 		"First":                  {sql: "SELEKT 1; SELECT 2", expected: []string{"unparsed SELEKT 1; SELECT 2"}},
-		"UnknownHint": {
-			sql: "SELECT 1; SELECT /*+ NO_INDEX(t) */ 2", expected: []string{"SELECT 1", "unparsed SELECT /*+ NO_INDEX(t) */ 2"},
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, test.expected, commandTexts(normaliser.NewParser().Parse(test.sql)))
@@ -168,6 +165,72 @@ func TestFragmentsSplitTextByWhatMySQLReadsItAs(t *testing.T) {
 	}
 }
 
+// A hint that the parser leaves out of a statement's tree stays part of the statement, as MySQL may follow
+// it. Statements whose trees hold every hint have none.
+func TestStatementsKeepHintsThatTheParserLeavesOut(t *testing.T) {
+	type read struct {
+		text  string
+		hints []string
+	}
+	for name, test := range map[string]struct {
+		sql      string
+		mode     mysql.SQLMode
+		expected []read
+	}{
+		"Unknown": {
+			sql:      "SELECT /*+ NO_INDEX(orders) */ id FROM orders",
+			expected: []read{{text: "SELECT /*+ NO_INDEX(orders) */ id FROM orders", hints: []string{"/*+ NO_INDEX(orders) */"}}},
+		},
+		"Malformed": {
+			sql:      "SELECT /*+ MAX_EXECUTION_TIME(1.5) */ id FROM orders",
+			expected: []read{{text: "SELECT /*+ MAX_EXECUTION_TIME(1.5) */ id FROM orders", hints: []string{"/*+ MAX_EXECUTION_TIME(1.5) */"}}},
+		},
+		"Spacing": {
+			sql:      "SELECT /*+\n  INDEX(orders   by_user)\t*/ 1",
+			expected: []read{{text: "SELECT /*+\n  INDEX(orders   by_user)\t*/ 1", hints: []string{"/*+ INDEX(orders by_user) */"}}},
+		},
+		"SpacingInStrings": {
+			sql:      "SELECT /*+ NO_INDEX(t   'a  b') */ 1",
+			expected: []read{{text: "SELECT /*+ NO_INDEX(t   'a  b') */ 1", hints: []string{"/*+ NO_INDEX(t 'a  b') */"}}},
+		},
+		"SeveralHints": {
+			sql:      "SELECT /*+ NO_ICP(t) */ /* x */ /*+ BKA(t) */ 1",
+			expected: []read{{text: "SELECT /*+ NO_ICP(t) */ /* x */ /*+ BKA(t) */ 1", hints: []string{"/*+ NO_ICP(t) */", "/*+ BKA(t) */"}}},
+		},
+		"OnlyTheStatementsWithHints": {
+			sql: "SELECT 1; SELECT /*+ NO_INDEX(t) */ 2; COMMIT",
+			expected: []read{
+				{text: "SELECT 1"}, {text: "SELECT /*+ NO_INDEX(t) */ 2", hints: []string{"/*+ NO_INDEX(t) */"}}, {text: "COMMIT"},
+			},
+		},
+		"HintLookalikeInAString": {sql: "SELECT '/*+ x */', /*+ NO_INDEX(t) */ 1", expected: []read{
+			{text: "SELECT '/*+ x */', /*+ NO_INDEX(t) */ 1", hints: []string{"/*+ NO_INDEX(t) */"}},
+		}},
+		"KnownHint": {
+			sql: "SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1", expected: []read{{text: "SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1"}},
+		},
+		"NoHint": {sql: "SELECT /* x */ 1", expected: []read{{text: "SELECT /* x */ 1"}}},
+		"AfterAStatementThatDoesNotParse": {
+			sql: "SELECT /*+ NO_INDEX(t) */ 1; SELEKT 2", expected: []read{
+				{text: "SELECT /*+ NO_INDEX(t) */ 1", hints: []string{"/*+ NO_INDEX(t) */"}}, {text: "unparsed SELEKT 2"},
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			actual := []read{}
+			for _, command := range normaliser.NewParser().ParseInMode(test.sql, test.mode) {
+				switch command := command.(type) {
+				case normaliser.Query:
+					actual = append(actual, read{text: command.SQL, hints: command.Hints})
+				case normaliser.UnparsedQuery:
+					actual = append(actual, read{text: "unparsed " + command.SQL})
+				}
+			}
+			assert.Equal(t, test.expected, actual)
+		})
+	}
+}
+
 // A statement that sets the SQL mode lets those after it parse once read again.
 func TestStatementsThatParseOnlyUnderTheNewModeReadAgain(t *testing.T) {
 	const sql = `SET sql_mode = 'ANSI_QUOTES'; SELECT "id" FROM "orders"`
@@ -201,8 +264,6 @@ func TestStatementsThatDoNotParseAreUnparsed(t *testing.T) {
 	}{
 		{name: "Syntax", sql: "SELEKT 1", reason: "line 1 column 6 near \"SELEKT 1\" "},
 		{name: "Empty", sql: " ", reason: "no statement"},
-		{name: "UnknownHint", sql: "SELECT /*+ NO_INDEX(orders) */ id FROM orders", reason: "the parser leaves out an optimiser hint"},
-		{name: "MalformedHint", sql: "SELECT /*+ MAX_EXECUTION_TIME(1.5) */ id FROM orders", reason: "the parser leaves out an optimiser hint"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			assert.Equal(t, []normaliser.Command{normaliser.UnparsedQuery{SQL: test.sql, Reason: test.reason}}, normaliser.NewParser().Parse(test.sql))

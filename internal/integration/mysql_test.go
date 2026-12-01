@@ -1577,6 +1577,9 @@ func TestMySQLStatementsPairByWhatTheyMean(t *testing.T) {
 	const (
 		aliased     = "SELECT o.id, o.label FROM orders o WHERE o.merchant_id = 1 ORDER BY o.id"
 		unknownHint = "SELECT /*+ NO_INDEX(orders) */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
+		// respacedUnknownHint is the same statement with other spacing and other comments around the hint.
+		respacedUnknownHint = "/* candidate */ SELECT /*+\n  NO_INDEX(orders)  */ /* tag */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id /* tail */"
+		otherUnknownHint    = "SELECT /*+ NO_ICP(orders) */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
 	)
 	for name, test := range map[string]struct {
 		reference, candidate string
@@ -1590,9 +1593,10 @@ func TestMySQLStatementsPairByWhatTheyMean(t *testing.T) {
 			reference: selectMerchantOneOrders, candidate: "SELECT /*+ MAX_EXECUTION_TIME(1000) */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id",
 			differs: true,
 		},
-		// The parser does not know this hint, so the statement pairs only with the same text.
-		"UnknownHint":     {reference: selectMerchantOneOrders, candidate: unknownHint, differs: true},
-		"SameUnknownHint": {reference: unknownHint, candidate: unknownHint},
+		// The parser does not know this hint, so the hint pairs the statement, however it is spaced.
+		"UnknownHint":      {reference: selectMerchantOneOrders, candidate: unknownHint, differs: true},
+		"SameUnknownHint":  {reference: unknownHint, candidate: respacedUnknownHint},
+		"OtherUnknownHint": {reference: unknownHint, candidate: otherUnknownHint, differs: true},
 		"ExecutableHint": {
 			reference: selectMerchantOneOrders, candidate: "SELECT /*!80000 SQL_NO_CACHE */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id", differs: true,
 		},
