@@ -98,7 +98,10 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 	config.Comparison.ScriptsDir = scripts
 	config.Comparison.Schema.SchemaDir = schemaDir
 	config.MatchWindow = 200 * time.Millisecond
-	ingressCandidates := proxy.NewCandidates(proxy.NewCandidatesConfig())
+	// One ingress slot shows the candidate's run stream holds none, so its results are admitted.
+	ingressConfig := proxy.NewCandidatesConfig()
+	ingressConfig.CandidateMaxInFlight = 1
+	ingressCandidates := proxy.NewCandidates(ingressConfig)
 	egressCandidates := proxy.NewCandidates(proxy.NewCandidatesConfig())
 	provider := event.NewProvider()
 	pairing, err := engine.NewEngine(ctx, config, []javascript.Binding{provider.Scripts()}, ingressCandidates, egressCandidates, None[engine.CallCounter]())

@@ -29,7 +29,7 @@ const keepaliveInterval = 15 * time.Second
 type candidateService struct {
 	mapper *mapper
 	rules  rules
-	// streams admits the candidate's run streams and results.
+	// streams admits the candidate's run streams, outside its in-flight limit, and its results.
 	streams *proxy.Candidates
 	// quarantiner quarantines on ingress a candidate that reports a handled event.
 	quarantiner engine.Quarantiner
@@ -57,7 +57,7 @@ func (c *candidateService) handler() http.Handler {
 // stream sends the candidate each run the reference starts, as Server-Sent Events. A run whose
 // send fails is lost, and expires without comparison.
 func (c *candidateService) stream(writer http.ResponseWriter, request *http.Request) {
-	ctx, finish, admitted := admit(request.Context(), c.streams)
+	ctx, finish, admitted := subscribe(request.Context(), c.streams)
 	if !admitted {
 		writeFailure(writer, http.StatusServiceUnavailable, "candidate work is refused")
 		return

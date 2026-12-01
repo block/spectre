@@ -120,8 +120,22 @@ func writeResultError(writer http.ResponseWriter, err error) {
 // admit starts candidate work that the mirror can stop, returning the work's context and the
 // function that ends it, unless candidate work is refused.
 func admit(ctx context.Context, candidates *proxy.Candidates) (context.Context, func(), bool) {
+	return begin(ctx, candidates, func(cancel context.CancelFunc) Option[*proxy.CandidateRun] {
+		return candidates.Start(ctx, cancel)
+	})
+}
+
+// subscribe starts a candidate's run stream as admit starts work, except that it never counts
+// toward the candidate's in-flight limit.
+func subscribe(ctx context.Context, candidates *proxy.Candidates) (context.Context, func(), bool) {
+	return begin(ctx, candidates, candidates.Subscribe)
+}
+
+func begin(
+	ctx context.Context, candidates *proxy.Candidates, start func(cancel context.CancelFunc) Option[*proxy.CandidateRun],
+) (context.Context, func(), bool) {
 	ctx, cancel := context.WithCancelCause(ctx)
-	run, ok := candidates.Start(ctx, func() { cancel(engine.ErrCandidateStopped) }).Get()
+	run, ok := start(func() { cancel(engine.ErrCandidateStopped) }).Get()
 	if !ok {
 		cancel(nil)
 		return nil, nil, false

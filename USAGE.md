@@ -155,6 +155,7 @@ MySQL, are ready.
 
 `--candidate-max-in-flight` (64 by default) limits the candidate requests that
 run at once, for ingress and for egress each. Beyond it the candidate is quarantined.
+A candidate's open [event](#events) run streams do not count toward it.
 
 Containers running as different users connect to the shared sockets through
 the pod's shared `fsGroup`. A candidate that creates its own listening socket
