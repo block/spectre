@@ -16,6 +16,7 @@ import (
 	. "github.com/alecthomas/types/optional"
 	"github.com/gobwas/glob"
 
+	"github.com/block/spectre/internal/baggage"
 	"github.com/block/spectre/internal/descriptors"
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/httpservice"
@@ -189,7 +190,7 @@ func (e *Egress) serveReference(writer nethttp.ResponseWriter, request *nethttp.
 	}
 	ctx := request.Context()
 	// Taking the ID before the request is copied keeps it out of hashing.
-	requestID, err := takeRequestID(request.Header)
+	requestID, err := baggage.TakeRequestID(request.Header)
 	if err != nil {
 		logger.FromContext(ctx).WarnContext(ctx, "Reference request is not paired", "error", err)
 	}
@@ -300,7 +301,7 @@ func (e *Egress) serveCandidate(writer nethttp.ResponseWriter, request *nethttp.
 	}
 	defer e.candidates.Finish(run)
 	route := e.route(request)
-	requestID, err := takeRequestID(request.Header)
+	requestID, err := baggage.TakeRequestID(request.Header)
 	if err != nil {
 		e.candidates.Quarantine(ctx, model.QuarantineReason{
 			Kind:    model.QuarantinePairing,

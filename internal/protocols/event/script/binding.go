@@ -1,7 +1,7 @@
 // Package script defines the event protocol's part of the spectre script module.
 //
-// Ingress rules say which reference event types start work and what the candidate receives;
-// egress rules say which types work produces, what they pair with and what a send returns.
+// ingress.event declares how the runs of a job the reference handles compare, and egress.event
+// how the jobs a service triggers pair.
 package script
 
 import (

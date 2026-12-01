@@ -3,47 +3,59 @@
 package it
 
 import (
+	"bufio"
+	"encoding/json"
+	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
-	"connectrpc.com/connect/v2"
-	"connectrpc.com/connect/v2/connecthttp"
 	"github.com/alecthomas/assert/v2"
 	"go.jetify.com/typeid"
 
 	"github.com/block/spectre/internal/engine"
-	"github.com/block/spectre/spectrepb/eventpb"
-	"github.com/block/spectre/spectrepb/eventpb/eventpbconnect"
 )
 
 // EventServices is where the test reports events as the reference, and receives runs as the candidate.
 type EventServices struct {
 	t         *testing.T
-	reference eventpbconnect.EventServiceClient
-	candidate eventpbconnect.EventServiceClient
+	reference string
+	candidate string
 }
 
 func newEventServices(t *testing.T, reference, candidate net.Listener) *EventServices {
-	return &EventServices{t: t, reference: eventClient(reference), candidate: eventClient(candidate)}
+	return &EventServices{t: t, reference: baseURL(reference), candidate: baseURL(candidate)}
 }
 
-func eventClient(listener net.Listener) eventpbconnect.EventServiceClient {
-	return eventpbconnect.NewEventServiceClient(connect.NewClient(connecthttp.NewTransport(http.DefaultClient, baseURL(listener))))
+// Run is one run that the candidate receives.
+type Run struct {
+	RunID string `json:"run_id"`
+	Type  string `json:"type"`
 }
 
-// Receive opens the candidate's stream of runs until the test ends, and returns the runs it receives.
-func (e *EventServices) Receive() <-chan *eventpb.ReceiveResponse {
+// Receive opens the candidate's stream of runs until the test ends, and returns the runs it
+// receives. The stream is open once Receive returns.
+func (e *EventServices) Receive() <-chan Run {
 	e.t.Helper()
-	stream, err := e.candidate.Receive(e.t.Context(), &eventpb.ReceiveRequest{})
+	request, err := http.NewRequestWithContext(e.t.Context(), http.MethodGet, e.candidate+"/events", nil)
 	assert.NoError(e.t, err)
-	runs := make(chan *eventpb.ReceiveResponse, 8)
+	response, err := http.DefaultClient.Do(request) //nolint:bodyclose // The stream's reader closes it.
+	assert.NoError(e.t, err)
+	assert.Equal(e.t, http.StatusOK, response.StatusCode)
+	runs := make(chan Run, 8)
 	go func() {
 		defer close(runs)
-		for {
-			run, err := stream.Receive()
-			if err != nil {
+		defer response.Body.Close()
+		scanner := bufio.NewScanner(response.Body)
+		for scanner.Scan() {
+			data, ok := strings.CutPrefix(scanner.Text(), "data: ")
+			if !ok {
+				continue
+			}
+			var run Run
+			if json.Unmarshal([]byte(data), &run) != nil {
 				return
 			}
 			runs <- run
@@ -52,33 +64,39 @@ func (e *EventServices) Receive() <-chan *eventpb.ReceiveResponse {
 	return runs
 }
 
-// Start reports a start event of eventType as the reference until it is shadowed, because the
-// candidate's stream may not be open yet, and returns the run's request ID.
-func (e *EventServices) Start(eventType string) engine.RequestID {
+// Start reports the reference handling an event of eventType with a JSON payload, which must be
+// shadowed, and returns the run's request ID.
+func (e *EventServices) Start(eventType, payload string) engine.RequestID {
 	e.t.Helper()
-	deadline := time.Now().Add(waitTimeout)
-	for time.Now().Before(deadline) {
-		response, err := e.reference.Report(e.t.Context(), &eventpb.ReportRequest{Event: &eventpb.Event{Type: eventType, Payload: []byte("{}")}})
-		assert.NoError(e.t, err)
-		if response.RunId != nil {
-			requestID, err := typeid.Parse[engine.RequestID](response.GetRunId())
-			assert.NoError(e.t, err)
-			return requestID
-		}
-		time.Sleep(10 * time.Millisecond)
+	quoted, err := json.Marshal(eventType)
+	assert.NoError(e.t, err)
+	body := `{"kind":"handle","type":` + string(quoted) + `,"payload":` + payload + `}`
+	request, err := http.NewRequestWithContext(e.t.Context(), http.MethodPost, e.reference+"/events", strings.NewReader(body))
+	assert.NoError(e.t, err)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	assert.NoError(e.t, err)
+	defer response.Body.Close()
+	data, err := io.ReadAll(response.Body)
+	assert.NoError(e.t, err)
+	assert.Equal(e.t, http.StatusOK, response.StatusCode, string(data))
+	var shadowed struct {
+		RunID string `json:"run_id"`
 	}
-	e.t.Fatal("start event was never shadowed")
-	return engine.RequestID{}
+	assert.NoError(e.t, json.Unmarshal(data, &shadowed))
+	requestID, err := typeid.Parse[engine.RequestID](shadowed.RunID)
+	assert.NoError(e.t, err)
+	return requestID
 }
 
 // NextRun returns the next run the candidate receives.
-func NextRun(t *testing.T, runs <-chan *eventpb.ReceiveResponse) *eventpb.ReceiveResponse {
+func NextRun(t *testing.T, runs <-chan Run) Run {
 	t.Helper()
 	select {
 	case run := <-runs:
 		return run
 	case <-time.After(waitTimeout):
 		t.Fatal("candidate received no run")
-		return nil //nolint:optionalnil // unreachable after t.Fatal
+		return Run{}
 	}
 }

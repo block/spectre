@@ -12,63 +12,49 @@ import (
 	"github.com/block/spectre/internal/state"
 )
 
-// rules index what the scripts declared through the event binding by event type.
+// rules index the events that scripts declared through the event binding.
 type rules struct {
-	// starts are the reference types that start work.
-	starts map[string]script.Start
-	// produced are the reference types that work produces, which the scripts declared.
-	produced map[string]script.Produced
-	// compared types each route's payloads, for the produced types the scripts declared.
+	// handled are the ingress.event rules by reference type.
+	handled map[string]script.Handled
+	// triggered are the egress.event rules by reference type.
+	triggered map[string]script.Event
+	// compared types each trigger route's payloads, for the egress.event rules.
 	compared map[model.Route]schema.TypeRef
-	// candidateStarts are the candidate's types that start work. Each side names its own types,
-	// so a reference start's type may also be a candidate type that work produces.
-	candidateStarts map[string]bool
 }
 
 func newRules(declared script.Declarations) rules {
-	r := rules{
-		starts:          map[string]script.Start{},
-		produced:        map[string]script.Produced{},
-		compared:        map[model.Route]schema.TypeRef{},
-		candidateStarts: map[string]bool{},
+	r := rules{handled: map[string]script.Handled{}, triggered: map[string]script.Event{}, compared: map[model.Route]schema.TypeRef{}}
+	for _, handled := range declared.Handled {
+		r.handled[handled.Type] = handled
 	}
-	for _, start := range declared.Starts {
-		r.starts[start.Type] = start
-		r.candidateStarts[start.Candidate] = true
-	}
-	for _, produced := range declared.Produced {
-		r.produced[produced.Type] = produced
-		r.compared[model.Route(produced.Candidate)] = produced.Compared
+	for _, event := range declared.Triggered {
+		r.triggered[event.Type] = event
+		r.compared[model.Route(event.Candidate)] = event.Payload.Compared
 	}
 	return r
 }
 
-// start is the start the scripts declared for a reference type.
-func (r rules) start(eventType string) (start script.Start, ok bool) {
-	start, ok = r.starts[eventType]
-	return start, ok
+// handledEvent is the ingress.event rule for a reference type.
+func (r rules) handledEvent(eventType string) (handled script.Handled, ok bool) {
+	handled, ok = r.handled[eventType]
+	return handled, ok
 }
 
-// producedBy is the produced event the scripts declared for a reference type.
-func (r rules) producedBy(eventType string) (produced script.Produced, ok bool) {
-	produced, ok = r.produced[eventType]
-	return produced, ok
+// triggeredEvent is the egress.event rule for a reference type.
+func (r rules) triggeredEvent(eventType string) (event script.Event, ok bool) {
+	event, ok = r.triggered[eventType]
+	return event, ok
 }
 
-// candidateStartsWork reports whether the candidate's events of eventType start work.
-func (r rules) candidateStartsWork(eventType string) bool {
-	return r.candidateStarts[eventType]
-}
-
-// route is the route the reference's events of eventType pair under: the candidate's type.
+// route is the route the reference's triggers of eventType pair under: the candidate's type.
 func (r rules) route(eventType string) model.Route {
-	if produced, ok := r.produced[eventType]; ok {
-		return model.Route(produced.Candidate)
+	if event, ok := r.triggered[eventType]; ok {
+		return model.Route(event.Candidate)
 	}
 	return model.Route(eventType)
 }
 
-// comparedType is the type a route's payloads are compared as, if the scripts declared one.
+// comparedType is the type a trigger route's payloads are compared as, if the scripts declared one.
 func (r rules) comparedType(route model.Route) Option[schema.TypeRef] {
 	typeName, ok := r.compared[route]
 	if !ok {

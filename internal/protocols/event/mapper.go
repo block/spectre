@@ -2,7 +2,6 @@ package event
 
 import (
 	"context"
-	"encoding/json"
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
@@ -13,7 +12,7 @@ import (
 	"github.com/block/spectre/internal/schema"
 )
 
-// mapper decodes event payloads and runs the scripts' mapping functions.
+// mapper types event payloads and results, and runs the scripts' mapping functions.
 type mapper struct {
 	scripts *comparison.Scripts
 	handle  script.Handle
@@ -24,39 +23,52 @@ func newMapper(scripts *comparison.Scripts, handle script.Handle, loaded *schema
 	return &mapper{scripts: scripts, handle: handle, schema: loaded}
 }
 
-// decode decodes a payload as typeName, or untyped without one. An empty payload is JSON null.
-func (m *mapper) decode(data []byte, typeName Option[schema.TypeRef]) (schema.Value, error) {
-	if len(data) == 0 {
-		data = []byte("null")
-	}
-	name, typed := typeName.Get()
-	if !typed {
-		return errors.WithStack2(schema.Decode(schema.UnknownType{}, data))
+// typed checks a value as typeName, or leaves it untyped without one.
+func (m *mapper) typed(value schema.Value, typeName Option[schema.TypeRef]) (schema.Value, error) {
+	name, ok := typeName.Get()
+	if !ok {
+		return value, nil
 	}
 	declared, err := m.schema.Type(name)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	value, err := schema.Decode(declared, data)
-	return value, errors.Wrapf(err, "decode %s", name)
+	checked, err := schema.As(declared, value)
+	return checked, errors.Wrapf(err, "decode %s", name)
 }
 
 // mapValue runs a mapping function in a fresh evaluator.
-func (m *mapper) mapValue(ctx context.Context, mapping script.Mapping, data []byte) (schema.Value, error) {
+func (m *mapper) mapValue(ctx context.Context, mapping script.Mapping, value schema.Value) (schema.Value, error) {
 	var mapped schema.Value
 	err := m.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
 		var mapErr error
-		mapped, mapErr = m.handle.Instance(evaluator).Map(mapping, data)
+		mapped, mapErr = m.handle.Instance(evaluator).Map(mapping, value)
 		return errors.WithStack(mapErr)
 	})
 	return mapped, errors.WithStack(err)
 }
 
-// mapJSON runs a mapping function and encodes its result as JSON.
-func (m *mapper) mapJSON(ctx context.Context, mapping script.Mapping, data []byte) ([]byte, error) {
-	mapped, err := m.mapValue(ctx, mapping, data)
-	if err != nil {
-		return nil, err
+// reference is a reference value in the candidate's terms, typed as it compares.
+func (m *mapper) reference(ctx context.Context, comparison script.Comparison, value schema.Value) (schema.Value, error) {
+	if mapping, maps := comparison.Map.Get(); maps {
+		return m.mapValue(ctx, mapping, value)
 	}
-	return errors.WithStack2(json.Marshal(mapped))
+	return m.typed(value, Some(comparison.Compared))
+}
+
+// referenceResult is the reference's run result in the candidate's terms. Without a declared
+// comparison, it is JSON of any shape.
+func (m *mapper) referenceResult(ctx context.Context, comparison Option[script.Comparison], value schema.Value) (schema.Value, error) {
+	if declared, ok := comparison.Get(); ok {
+		return m.reference(ctx, declared, value)
+	}
+	return value, nil
+}
+
+// candidateResult is the candidate's run result, typed as it compares.
+func (m *mapper) candidateResult(comparison Option[script.Comparison], value schema.Value) (schema.Value, error) {
+	if declared, ok := comparison.Get(); ok {
+		return m.typed(value, Some(declared.Compared))
+	}
+	return value, nil
 }

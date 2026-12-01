@@ -5,8 +5,6 @@ import (
 	"net"
 	"net/http"
 
-	"connectrpc.com/connect/v2"
-	"connectrpc.com/connect/v2/connecthttp"
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
@@ -18,18 +16,20 @@ import (
 	"github.com/block/spectre/internal/protocols/event/script"
 	"github.com/block/spectre/internal/proxy"
 	"github.com/block/spectre/internal/schema"
-	"github.com/block/spectre/spectrepb/eventpb/eventpbconnect"
 )
 
-// Server serves events on the reference's and the candidate's listeners. Start events never
-// reach the engine: their run IDs are minted here, because egress pairs by any ID.
+// Server serves events on the reference's and the candidate's listeners. Each shadowed run is
+// an ingress request, and each trigger an egress call.
 type Server struct {
-	reference *referenceService
+	reference http.Handler
 	candidate *candidateService
+	runs      *runs
 	healths   []*health.Handler
 }
 
 // New builds the event server from what scripts declared through the handle.
+//
+//nolint:narrowdeps // Package constructors take the whole parsed config.
 func New(config Config, handle script.Handle, runtime protocols.Runtime, ingress, egress protocols.Side) (*Server, error) {
 	if runtime.Scripts == nil || runtime.Schema == nil {
 		return nil, errors.New("events need scripts and a schema")
@@ -45,11 +45,12 @@ func New(config Config, handle script.Handle, runtime protocols.Runtime, ingress
 	}
 	mapper := newMapper(runtime.Scripts, handle, runtime.Schema)
 	declaredRules := newRules(declared)
-	queue := newTriggers(config.TriggerQueue)
+	shadowed := newRuns(mapper, ingress, config.RunTimeout, config.RunQueue)
 	return &Server{
 		reference: newReferenceService(mapper, declaredRules, stateTypes(ingress.Nodes), ingress.Quarantiner,
-			egress.Reference, []*proxy.Candidates{ingress.Candidates, egress.Candidates}, queue),
-		candidate: newCandidateService(mapper, declaredRules, ingress.Candidates, ingress.Quarantiner, egress, queue),
+			egress.Reference, []*proxy.Candidates{ingress.Candidates, egress.Candidates}, shadowed).handler(),
+		candidate: newCandidateService(mapper, declaredRules, ingress.Candidates, ingress.Quarantiner, egress, shadowed),
+		runs:      shadowed,
 		healths:   []*health.Handler{ingress.Health, egress.Health},
 	}, nil
 }
@@ -57,11 +58,14 @@ func New(config Config, handle script.Handle, runtime protocols.Runtime, ingress
 // checkMappings fails startup for a mapping whose types the schema lacks.
 func checkMappings(loaded *schema.Schema, declared script.Declarations) error {
 	mappings := []Option[script.Mapping]{}
-	for _, start := range declared.Starts {
-		mappings = append(mappings, start.Payload)
+	for _, handled := range declared.Handled {
+		mappings = append(mappings, handled.Payload.Map)
+		if result, ok := handled.Result.Get(); ok {
+			mappings = append(mappings, result.Map)
+		}
 	}
-	for _, produced := range declared.Produced {
-		mappings = append(mappings, produced.Payload, produced.Result)
+	for _, event := range declared.Triggered {
+		mappings = append(mappings, event.Payload.Map)
 	}
 	for _, declaredMapping := range mappings {
 		mapping, ok := declaredMapping.Get()
@@ -77,31 +81,40 @@ func checkMappings(loaded *schema.Schema, declared script.Declarations) error {
 	return nil
 }
 
-// Serve serves both listeners until the context is cancelled. Both directions are ready once
-// they serve. The mirror stops candidate work first, which ends the candidate's Receive streams.
+// Serve serves both listeners until the context is cancelled, then ends the runs and triggers
+// still pairing. The mirror stops candidate work first, which ends the candidate's run streams.
 func (s *Server) Serve(ctx context.Context, listeners map[string]net.Listener) error {
 	reference, candidate := listeners[ReferenceListener], listeners[CandidateListener]
 	if reference == nil || candidate == nil {
 		return errors.New("event listeners are not open")
 	}
 	bindings := []httpservice.Binding{
-		httpservice.NewBinding(reference, eventHandler(s.reference)),
-		httpservice.NewBinding(candidate, eventHandler(s.candidate)),
+		httpservice.NewBinding(reference, s.reference),
+		httpservice.NewBinding(candidate, s.candidate.handler()),
 	}
 	lifecycle := httpservice.NewLifecycle(func(context.Context) {
 		for _, handler := range s.healths {
 			handler.SetReady(true)
 		}
 	}, func() {}, func(context.Context) error { return nil })
-	return errors.Wrap(httpservice.Serve(ctx, httpservice.NewServeConfig(), bindings, lifecycle), "serve events")
+	err := httpservice.Serve(ctx, httpservice.NewServeConfig(), bindings, lifecycle)
+	s.runs.stop()
+	s.candidate.waitForTriggers()
+	return errors.Wrap(err, "serve events")
 }
 
-func eventHandler(service eventpbconnect.EventServiceHandler) http.Handler {
-	mux := http.NewServeMux()
-	server := connect.NewServer()
-	eventpbconnect.RegisterEventServiceHandler(server, service)
-	connecthttp.Mount(mux, server)
-	return mux
+// writeResultError answers a run result, with 204 once the run has it.
+func writeResultError(writer http.ResponseWriter, err error) {
+	switch {
+	case err == nil:
+		writer.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, errRunUnknown):
+		writeFailure(writer, http.StatusNotFound, err.Error())
+	case errors.Is(err, errResultRepeated), errors.Is(err, errRunUndelivered):
+		writeFailure(writer, http.StatusConflict, err.Error())
+	default:
+		writeFailure(writer, http.StatusInternalServerError, err.Error())
+	}
 }
 
 // admit starts candidate work that the mirror can stop, returning the work's context and the
@@ -135,8 +148,4 @@ func reason(kind model.QuarantineKind, direction model.Direction, eventType stri
 		Traffic: Some(model.Traffic{Direction: direction, Protocol: script.Protocol, Route: model.Route(eventType)}),
 		Detail:  detail,
 	}
-}
-
-func invalidArgument(message string) error {
-	return connect.NewError(connect.CodeInvalidArgument, message)
 }

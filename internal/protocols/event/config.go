@@ -1,6 +1,8 @@
 package event
 
 import (
+	"time"
+
 	"github.com/alecthomas/errors"
 	"github.com/alecthomas/kong"
 
@@ -12,11 +14,13 @@ import (
 type Config struct {
 	// ReferenceListen receives the reference's events. It must stay local, because any
 	// caller on it is trusted to be the reference.
-	ReferenceListen string `name:"event-reference-listen" placeholder:"ADDRESS" help:"Address the reference reports its events to, on a loopback IP or unix socket: host:port, or unix:<path|@abstract>. Setting it turns the event protocol on."`
-	// CandidateListen receives the candidate's events and serves the runs it must start.
-	CandidateListen string `name:"event-candidate-listen" default:"127.0.0.1:50081" help:"Address the candidate receives runs from and reports its events to, on a loopback IP or unix socket: host:port, or unix:<path|@abstract>."`
-	// TriggerQueue bounds the runs waiting for the candidate to receive them.
-	TriggerQueue int `name:"event-trigger-queue" default:"64" help:"Maximum runs waiting for the candidate to receive them. Beyond it, new runs are not shadowed."`
+	ReferenceListen string `name:"event-reference-listen" placeholder:"ADDRESS" help:"Address the reference reports its events and run results to, on a loopback IP or unix socket: host:port, or unix:<path|@abstract>. Setting it turns the event protocol on."`
+	// CandidateListen receives the candidate's events and serves the runs it must handle.
+	CandidateListen string `name:"event-candidate-listen" default:"127.0.0.1:50081" help:"Address the candidate receives runs from and reports its events and run results to, on a loopback IP or unix socket: host:port, or unix:<path|@abstract>."`
+	// RunQueue bounds the runs waiting for the candidate to receive them.
+	RunQueue int `name:"event-run-queue" default:"64" help:"Maximum runs waiting for the candidate to receive them. Beyond it, new runs are not shadowed."`
+	// RunTimeout bounds how long a run waits for both sides' results.
+	RunTimeout time.Duration `name:"event-run-timeout" default:"5m" help:"Maximum time from the reference handling an event until both sides report the run's result. A candidate that reports none in time is quarantined."`
 }
 
 // NewConfig returns the default event protocol configuration, which serves nothing.
@@ -44,8 +48,11 @@ func (c Config) Validate() error {
 	if !isLocal(c.CandidateListen) {
 		return errors.New("event candidate listener must use a loopback IP address or a unix socket")
 	}
-	if c.TriggerQueue <= 0 {
-		return errors.New("event trigger queue must be positive")
+	if c.RunQueue <= 0 {
+		return errors.New("event run queue must be positive")
+	}
+	if c.RunTimeout <= 0 {
+		return errors.New("event run timeout must be positive")
 	}
 	return nil
 }

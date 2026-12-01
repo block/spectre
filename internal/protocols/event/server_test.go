@@ -1,20 +1,23 @@
 package event_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
-	"connectrpc.com/connect/v2"
-	"connectrpc.com/connect/v2/connecthttp"
 	"github.com/alecthomas/assert/v2"
 	. "github.com/alecthomas/types/optional"
+	"go.jetify.com/typeid"
 
+	"github.com/block/spectre/internal/baggage"
 	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/httpservice/health"
@@ -25,8 +28,6 @@ import (
 	"github.com/block/spectre/internal/proxy"
 	"github.com/block/spectre/internal/schema"
 	"github.com/block/spectre/internal/state"
-	"github.com/block/spectre/spectrepb/eventpb"
-	"github.com/block/spectre/spectrepb/eventpb/eventpbconnect"
 )
 
 const proactSchema = `declare module "proact" {
@@ -40,17 +41,20 @@ const proactSchema = `declare module "proact" {
     legalEntityToken: string;
     merchantExists: boolean;
   }
-  export interface SidekiqPush {
-    jid: string;
+  export interface WorkerResult {
+    ok: boolean;
   }
-  export interface EnqueuedJob {
-    jobId: string;
+  export interface JobResult {
+    verified: boolean;
+  }
+  export interface Tick {
+    at: string;
   }
 }
 `
 
-const proactScript = `import * as spectre from "spectre";
-import type { EnqueuedJob, SidekiqPush, VerifySiretJob, VerifySiretWorker } from "proact";
+const proactScript = `import { egress, ingress } from "spectre";
+import type { JobResult, Tick, VerifySiretJob, VerifySiretWorker, WorkerResult } from "proact";
 
 const toJob = (args: VerifySiretWorker): VerifySiretJob => ({
   merchantToken: args.merchant_token,
@@ -58,34 +62,33 @@ const toJob = (args: VerifySiretWorker): VerifySiretJob => ({
   merchantExists: args.merchant_exists,
 });
 
-spectre.ingress.event("sidekiq/perform/VerifySiretWorker")
-  .triggers("jsc/handle/VerifySiretJob")
-  .payload<VerifySiretWorker, VerifySiretJob>(toJob);
-spectre.ingress.event("cron/refresh-rates").triggers();
-spectre.ingress.event("jobs/run").triggers("jobs/execute");
-
-spectre.egress.event("sidekiq/push/VerifySiretWorker")
-  .pairs("jsc/enqueue/VerifySiretJob")
+ingress.event("VerifySiretWorker")
+  .pairs("VerifySiretJob")
   .payload<VerifySiretWorker, VerifySiretJob>(toJob)
-  .result<SidekiqPush, EnqueuedJob>((pushed) => ({ jobId: pushed.jid }));
-spectre.egress.event("audit/record").optional().match<SidekiqPush>();
-spectre.egress.event("jobs/enqueue").pairs("jobs/run").match<SidekiqPush>();
+  .result<WorkerResult, JobResult>((result) => ({ verified: result.ok }));
+ingress.event("RefreshRates").match<Tick>();
+
+egress.event("VerifySiretWorker").pairs("VerifySiretJob").payload<VerifySiretWorker, VerifySiretJob>(toJob);
+egress.event("RecordAudit").optional().match<Tick>();
 `
 
 const (
 	workerArgs = `{"merchant_token":"MT1","legal_entity_token":"LE1","merchant_exists":true}`
 	jobArgs    = `{"merchantToken":"MT1","legalEntityToken":"LE1","merchantExists":true}`
+	tick       = `{"at":"2026-11-24T00:00:00Z"}`
+	// runTimeout is long enough that no test's run expires unless it waits for that.
+	runTimeout = 5 * time.Second
 )
 
 // mirror is an event server on shared machinery that the test owns, as the mirror does.
 type mirror struct {
-	reference         eventpbconnect.EventServiceClient
-	candidate         eventpbconnect.EventServiceClient
+	reference         string
+	candidate         string
 	ingressCandidates *proxy.Candidates
 	egressCandidates  *proxy.Candidates
 }
 
-func newMirror(t *testing.T, nodes Option[[]state.KindNode]) *mirror {
+func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Duration) *mirror {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	scripts, schemaDir := t.TempDir(), t.TempDir()
@@ -117,6 +120,7 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode]) *mirror {
 	}
 	eventConfig := event.NewConfig()
 	eventConfig.ReferenceListen = "127.0.0.1:0"
+	eventConfig.RunTimeout = runTimeout
 	server, err := provider.New(ctx, eventConfig, runtime)
 	assert.NoError(t, err)
 	referenceListener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -137,61 +141,122 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode]) *mirror {
 		assert.NoError(t, pairing.Shutdown(context.Background()))
 	})
 	return &mirror{
-		reference:         client(referenceListener),
-		candidate:         client(candidateListener),
+		reference:         "http://" + referenceListener.Addr().String(),
+		candidate:         "http://" + candidateListener.Addr().String(),
 		ingressCandidates: ingressCandidates,
 		egressCandidates:  egressCandidates,
 	}
 }
 
-func client(listener net.Listener) eventpbconnect.EventServiceClient {
-	return eventpbconnect.NewEventServiceClient(connect.NewClient(connecthttp.NewTransport(http.DefaultClient, "http://"+listener.Addr().String())))
+// report is the body of POST /events.
+type report struct {
+	Kind       string            `json:"kind"`
+	Type       string            `json:"type"`
+	Payload    json.RawMessage   `json:"payload"`
+	Attributes map[string]string `json:"attributes,omitzero"`
 }
 
-// receive opens the candidate's stream, and returns the runs it receives.
-func (m *mirror) receive(t *testing.T) <-chan *eventpb.ReceiveResponse {
+// run is one run the candidate receives.
+type run struct {
+	RunID      string            `json:"run_id"`
+	Type       string            `json:"type"`
+	Payload    json.RawMessage   `json:"payload"`
+	Attributes map[string]string `json:"attributes,omitzero"`
+}
+
+// post sends body, with the request ID in its baggage when there is one, and returns the
+// response's status and body.
+func post(t *testing.T, url, body string, requestID Option[engine.RequestID]) (status int, response string) {
 	t.Helper()
-	stream, err := m.candidate.Receive(t.Context(), &eventpb.ReceiveRequest{})
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, strings.NewReader(body))
 	assert.NoError(t, err)
-	runs := make(chan *eventpb.ReceiveResponse, 8)
+	request.Header.Set("Content-Type", "application/json")
+	if id, ok := requestID.Get(); ok {
+		baggage.SetRequestID(request.Header, id)
+	}
+	resp, err := http.DefaultClient.Do(request)
+	assert.NoError(t, err)
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	assert.NoError(t, err)
+	return resp.StatusCode, string(data)
+}
+
+// report posts an event to a listener's base URL.
+func (m *mirror) report(t *testing.T, base string, event report, requestID Option[engine.RequestID]) (status int, response string) {
+	t.Helper()
+	body, err := json.Marshal(event)
+	assert.NoError(t, err)
+	return post(t, base+"/events", string(body), requestID)
+}
+
+// handle reports the reference handling an event that the candidate's open stream receives,
+// and returns its run ID.
+func (m *mirror) handle(t *testing.T, eventType, payload string) engine.RequestID {
+	t.Helper()
+	status, body := m.report(t, m.reference, report{Kind: "handle", Type: eventType, Payload: json.RawMessage(payload)}, None[engine.RequestID]())
+	assert.Equal(t, http.StatusOK, status, body)
+	var shadowed struct {
+		RunID string `json:"run_id"`
+	}
+	assert.NoError(t, json.Unmarshal([]byte(body), &shadowed))
+	id, err := typeid.Parse[engine.RequestID](shadowed.RunID)
+	assert.NoError(t, err)
+	return id
+}
+
+// trigger reports a trigger in the run or request with id.
+func (m *mirror) trigger(t *testing.T, base, eventType, payload string, id Option[engine.RequestID]) (status int) {
+	t.Helper()
+	status, _ = m.report(t, base, report{Kind: "trigger", Type: eventType, Payload: json.RawMessage(payload)}, id)
+	return status
+}
+
+// result posts a side's run result.
+func result(t *testing.T, base string, id engine.RequestID, body string) (status int) {
+	t.Helper()
+	status, _ = post(t, base+"/events/"+id.String()+"/result", body, None[engine.RequestID]())
+	return status
+}
+
+// receive opens the candidate's run stream, and returns the runs it receives. The stream is
+// open once this returns.
+func (m *mirror) receive(t *testing.T) <-chan run {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, m.candidate+"/events", nil)
+	assert.NoError(t, err)
+	response, err := http.DefaultClient.Do(request)
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusOK, response.StatusCode)
+	assert.Equal(t, "text/event-stream", response.Header.Get("Content-Type"))
+	runs := make(chan run, 8)
 	go func() {
 		defer close(runs)
-		for {
-			run, err := stream.Receive()
-			if err != nil {
+		defer response.Body.Close()
+		scanner := bufio.NewScanner(response.Body)
+		for scanner.Scan() {
+			data, ok := strings.CutPrefix(scanner.Text(), "data: ")
+			if !ok {
+				continue
+			}
+			var received run
+			if json.Unmarshal([]byte(data), &received) != nil {
 				return
 			}
-			runs <- run
+			runs <- received
 		}
 	}()
 	return runs
 }
 
-// start reports a start event until it is shadowed, because the candidate's stream may not
-// be open yet, and returns its run ID.
-func (m *mirror) start(t *testing.T, eventType string, payload string) string {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		response, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{Event: &eventpb.Event{Type: eventType, Payload: []byte(payload)}})
-		assert.NoError(t, err)
-		if response.RunId != nil {
-			return response.GetRunId()
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("start event was never shadowed")
-	return ""
-}
-
-func next(t *testing.T, runs <-chan *eventpb.ReceiveResponse) *eventpb.ReceiveResponse {
+func next(t *testing.T, runs <-chan run) run {
 	t.Helper()
 	select {
-	case run := <-runs:
-		return run
+	case received := <-runs:
+		return received
 	case <-time.After(5 * time.Second):
 		t.Fatal("candidate received no run")
-		return nil //nolint:optionalnil // unreachable after t.Fatal
+		return run{}
 	}
 }
 
@@ -226,240 +291,295 @@ func assertJSON(t *testing.T, expected string, actual []byte) {
 	assert.Equal(t, expectedValue, actualValue)
 }
 
-func TestStartTriggersCandidateWithMappedPayload(t *testing.T) {
-	m := newMirror(t, None[[]state.KindNode]())
-	runs := m.receive(t)
-	runID := m.start(t, "sidekiq/perform/VerifySiretWorker", workerArgs)
-	run := next(t, runs)
-	assert.Equal(t, runID, run.GetRunId())
-	assert.Equal(t, "jsc/handle/VerifySiretJob", run.GetEvent().GetType())
-	assertJSON(t, jobArgs, run.GetEvent().GetPayload())
-}
-
-func TestStartWithoutPayloadMappingPassesPayloadUnchanged(t *testing.T) {
-	m := newMirror(t, None[[]state.KindNode]())
-	runs := m.receive(t)
-	runID := m.start(t, "cron/refresh-rates", `{"at":"2026-11-24T00:00:00Z"}`)
-	run := next(t, runs)
-	assert.Equal(t, runID, run.GetRunId())
-	assert.Equal(t, "cron/refresh-rates", run.GetEvent().GetType())
-	assert.Equal(t, `{"at":"2026-11-24T00:00:00Z"}`, string(run.GetEvent().GetPayload()))
-}
-
-func TestStartIsNotShadowedWithoutCandidateStream(t *testing.T) {
-	m := newMirror(t, None[[]state.KindNode]())
-	response, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{Event: &eventpb.Event{Type: "cron/refresh-rates"}})
-	assert.NoError(t, err)
-	assert.Zero(t, response.RunId)
-}
-
-func TestProducedEventPairsAndReturnsMappedResult(t *testing.T) {
-	m := newMirror(t, None[[]state.KindNode]())
-	runs := m.receive(t)
-	runID := m.start(t, "sidekiq/perform/VerifySiretWorker", workerArgs)
-	next(t, runs)
-	_, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{
-		Event:  &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: []byte(workerArgs)},
-		RunId:  &runID,
-		Result: &eventpb.Result{Result: &eventpb.Result_Message{Message: []byte(`{"jid":"J1"}`)}},
-	})
-	assert.NoError(t, err)
-	response, err := m.candidate.Report(t.Context(), &eventpb.ReportRequest{
-		Event: &eventpb.Event{Type: "jsc/enqueue/VerifySiretJob", Payload: []byte(jobArgs)},
-		RunId: &runID,
-	})
-	assert.NoError(t, err)
-	assertJSON(t, `{"jobId":"J1"}`, response.GetResult().GetMessage())
-	m.assertNotQuarantined(t)
-}
-
-func TestProducedEventPassesReferenceFailureUnchanged(t *testing.T) {
-	m := newMirror(t, None[[]state.KindNode]())
-	runs := m.receive(t)
-	runID := m.start(t, "sidekiq/perform/VerifySiretWorker", workerArgs)
-	next(t, runs)
-	_, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{
-		Event:  &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: []byte(workerArgs)},
-		RunId:  &runID,
-		Result: &eventpb.Result{Result: &eventpb.Result_Failure{Failure: "Redis is down"}},
-	})
-	assert.NoError(t, err)
-	response, err := m.candidate.Report(t.Context(), &eventpb.ReportRequest{
-		Event: &eventpb.Event{Type: "jsc/enqueue/VerifySiretJob", Payload: []byte(jobArgs)},
-		RunId: &runID,
-	})
-	assert.NoError(t, err)
-	assert.Equal(t, "Redis is down", response.GetResult().GetFailure())
-	m.assertNotQuarantined(t)
-}
-
-func TestQuarantine(t *testing.T) {
+func TestHandleSendsCandidateRun(t *testing.T) {
 	tests := []struct {
-		name string
-		// run reports the events of one shadowed run, after the candidate received it.
-		run      func(t *testing.T, m *mirror, runID string)
-		expected model.QuarantineReason
+		name     string
+		event    report
+		expected run
 	}{
 		{
-			name: "CandidatePayloadDiffers",
-			run: func(t *testing.T, m *mirror, runID string) {
-				t.Helper()
-				_, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{
-					Event: &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: []byte(workerArgs)},
-					RunId: &runID,
-				})
-				assert.NoError(t, err)
-				_, err = m.candidate.Report(t.Context(), &eventpb.ReportRequest{
-					Event: &eventpb.Event{Type: "jsc/enqueue/VerifySiretJob", Payload: []byte(`{"merchantToken":"MT1","legalEntityToken":"LE1","merchantExists":false}`)},
-					RunId: &runID,
-				})
-				assert.Error(t, err)
-			},
-			expected: model.QuarantineReason{
-				Kind:        model.QuarantineDivergent,
-				Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: script.Protocol, Route: "jsc/enqueue/VerifySiretJob"}),
-				Differences: []model.Difference{{Change: model.ChangeChanged, Count: 1}},
-			},
+			name:     "MapsPayload",
+			event:    report{Kind: "handle", Type: "VerifySiretWorker", Payload: json.RawMessage(workerArgs), Attributes: map[string]string{"queue": "default"}},
+			expected: run{Type: "VerifySiretJob", Payload: json.RawMessage(jobArgs), Attributes: map[string]string{"queue": "default"}},
 		},
 		{
-			name: "CandidateLeavesOutReferenceEvent",
-			run: func(t *testing.T, m *mirror, runID string) {
-				t.Helper()
-				_, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{
-					Event: &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: []byte(workerArgs)},
-					RunId: &runID,
-				})
-				assert.NoError(t, err)
-			},
-			expected: model.QuarantineReason{
-				Kind:    model.QuarantineUnmatched,
-				Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: script.Protocol, Route: "jsc/enqueue/VerifySiretJob"}),
-			},
-		},
-		{
-			name: "CandidateReportsStartEvent",
-			run: func(t *testing.T, m *mirror, runID string) {
-				t.Helper()
-				_, err := m.candidate.Report(t.Context(), &eventpb.ReportRequest{
-					Event: &eventpb.Event{Type: "jsc/handle/VerifySiretJob", Payload: []byte(jobArgs)},
-					RunId: &runID,
-				})
-				assert.Error(t, err)
-			},
-			expected: model.QuarantineReason{
-				Kind:    model.QuarantineUnmatched,
-				Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: script.Protocol, Route: "jsc/handle/VerifySiretJob"}),
-			},
-		},
-		{
-			name: "CandidateEventOutsideRun",
-			run: func(t *testing.T, m *mirror, _ string) {
-				t.Helper()
-				_, err := m.candidate.Report(t.Context(), &eventpb.ReportRequest{
-					Event: &eventpb.Event{Type: "jsc/enqueue/VerifySiretJob", Payload: []byte(jobArgs)},
-				})
-				assert.Error(t, err)
-			},
-			expected: model.QuarantineReason{
-				Kind:    model.QuarantinePairing,
-				Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: script.Protocol, Route: "jsc/enqueue/VerifySiretJob"}),
-			},
+			name:     "PassesUnmappedPayloadUnchanged",
+			event:    report{Kind: "handle", Type: "RefreshRates", Payload: json.RawMessage(tick)},
+			expected: run{Type: "RefreshRates", Payload: json.RawMessage(tick)},
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			m := newMirror(t, None[[]state.KindNode]())
+			m := newMirror(t, None[[]state.KindNode](), runTimeout)
 			runs := m.receive(t)
-			runID := m.start(t, "sidekiq/perform/VerifySiretWorker", workerArgs)
-			next(t, runs)
-			test.run(t, m, runID)
-			assert.Equal(t, test.expected, m.quarantine(t).Reason, assert.Exclude[string]())
+			status, body := m.report(t, m.reference, test.event, None[engine.RequestID]())
+			assert.Equal(t, http.StatusOK, status, body)
+			received := next(t, runs)
+			assert.Equal(t, `{"run_id":"`+received.RunID+`"}`, strings.TrimSpace(body))
+			// Encoding may reorder the payload's keys, so it compares by value.
+			assertJSON(t, string(test.expected.Payload), received.Payload)
+			received.RunID, received.Payload = "", test.expected.Payload
+			assert.Equal(t, test.expected, received)
 		})
 	}
 }
 
-func TestOptionalReferenceEventMayBeLeftOut(t *testing.T) {
-	m := newMirror(t, None[[]state.KindNode]())
-	runs := m.receive(t)
-	runID := m.start(t, "cron/refresh-rates", "")
-	next(t, runs)
-	_, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{
-		Event: &eventpb.Event{Type: "audit/record", Payload: []byte(`{"jid":"J1"}`)},
-		RunId: &runID,
-	})
-	assert.NoError(t, err)
-	time.Sleep(400 * time.Millisecond)
-	m.assertNotQuarantined(t)
+func TestHandleIsNotShadowed(t *testing.T) {
+	tests := []struct {
+		name string
+		// stream opens the candidate's run stream first.
+		stream bool
+		event  report
+	}{
+		{name: "WithoutCandidateStream", event: report{Kind: "handle", Type: "RefreshRates", Payload: json.RawMessage(tick)}},
+		{name: "UndeclaredType", stream: true, event: report{Kind: "handle", Type: "SendEmail", Payload: json.RawMessage(`{}`)}},
+		{name: "TypeDeclaredOnlyForTriggers", stream: true, event: report{Kind: "handle", Type: "RecordAudit", Payload: json.RawMessage(tick)}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			m := newMirror(t, None[[]state.KindNode](), runTimeout)
+			if test.stream {
+				m.receive(t)
+			}
+			status, body := m.report(t, m.reference, test.event, None[engine.RequestID]())
+			assert.Equal(t, http.StatusNoContent, status, body)
+			m.assertNotQuarantined(t)
+		})
+	}
 }
 
-func TestCandidateEventNamedLikeReferenceStartPairs(t *testing.T) {
-	m := newMirror(t, None[[]state.KindNode]())
-	runs := m.receive(t)
-	runID := m.start(t, "cron/refresh-rates", "")
-	next(t, runs)
-	_, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{
-		Event: &eventpb.Event{Type: "jobs/enqueue", Payload: []byte(`{"jid":"J1"}`)},
-		RunId: &runID,
-	})
-	assert.NoError(t, err)
-	response, err := m.candidate.Report(t.Context(), &eventpb.ReportRequest{
-		Event: &eventpb.Event{Type: "jobs/run", Payload: []byte(`{"jid":"J1"}`)},
-		RunId: &runID,
-	})
-	assert.NoError(t, err)
-	assert.Zero(t, response.GetResult())
-	m.assertNotQuarantined(t)
+func TestRunResultsCompare(t *testing.T) {
+	tests := []struct {
+		name string
+		// candidateFirst posts the candidate's result before the reference's.
+		candidateFirst bool
+		candidate      string
+		expected       Option[model.QuarantineReason]
+	}{
+		{name: "Equivalent", candidate: `{"verified":true}`},
+		{name: "EquivalentCandidateFirst", candidateFirst: true, candidate: `{"verified":true}`},
+		{
+			name:      "Divergent",
+			candidate: `{"verified":false}`,
+			expected: Some(model.QuarantineReason{
+				Kind:        model.QuarantineDivergent,
+				Traffic:     Some(model.Traffic{Direction: model.Ingress, Protocol: script.Protocol, Route: "VerifySiretWorker"}),
+				Differences: []model.Difference{{Change: model.ChangeChanged, Count: 1}},
+			}),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			m := newMirror(t, None[[]state.KindNode](), runTimeout)
+			runs := m.receive(t)
+			id := m.handle(t, "VerifySiretWorker", workerArgs)
+			next(t, runs)
+			if test.candidateFirst {
+				assert.Equal(t, http.StatusNoContent, result(t, m.candidate, id, test.candidate))
+			}
+			assert.Equal(t, http.StatusNoContent, result(t, m.reference, id, `{"ok":true}`))
+			if !test.candidateFirst {
+				assert.Equal(t, http.StatusNoContent, result(t, m.candidate, id, test.candidate))
+			}
+			if expected, ok := test.expected.Get(); ok {
+				assert.Equal(t, expected, m.quarantine(t).Reason, assert.Exclude[string]())
+				return
+			}
+			time.Sleep(400 * time.Millisecond)
+			m.assertNotQuarantined(t)
+		})
+	}
 }
 
-func TestReferenceEventOutsideRunIsNotPaired(t *testing.T) {
-	m := newMirror(t, None[[]state.KindNode]())
-	_, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{
-		Event: &eventpb.Event{Type: "sidekiq/push/VerifySiretWorker", Payload: []byte(workerArgs)},
+func TestRunResultIsRejected(t *testing.T) {
+	m := newMirror(t, None[[]state.KindNode](), runTimeout)
+	runs := m.receive(t)
+	id := m.handle(t, "RefreshRates", tick)
+	next(t, runs)
+	assert.Equal(t, http.StatusNoContent, result(t, m.reference, id, `{}`))
+	assert.Equal(t, http.StatusConflict, result(t, m.reference, id, `{}`))
+	assert.Equal(t, http.StatusNotFound, result(t, m.candidate, typeid.Must(typeid.New[engine.RequestID]()), `{}`))
+	status, _ := post(t, m.candidate+"/events/not-a-run/result", `{}`, None[engine.RequestID]())
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Equal(t, http.StatusBadRequest, result(t, m.candidate, id, `{`))
+}
+
+func TestRunExpires(t *testing.T) {
+	t.Run("WithoutCandidateResultQuarantines", func(t *testing.T) {
+		m := newMirror(t, None[[]state.KindNode](), 200*time.Millisecond)
+		runs := m.receive(t)
+		id := m.handle(t, "RefreshRates", tick)
+		next(t, runs)
+		assert.Equal(t, http.StatusNoContent, result(t, m.reference, id, `{}`))
+		assert.Equal(t, model.QuarantineReason{
+			Kind:    model.QuarantineUnable,
+			Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: script.Protocol, Route: "RefreshRates"}),
+			Detail:  "the candidate reported no result within the run timeout",
+		}, m.quarantine(t).Reason)
 	})
-	assert.NoError(t, err)
-	time.Sleep(400 * time.Millisecond)
-	m.assertNotQuarantined(t)
+	t.Run("WithoutReferenceResultIsDropped", func(t *testing.T) {
+		m := newMirror(t, None[[]state.KindNode](), 200*time.Millisecond)
+		runs := m.receive(t)
+		id := m.handle(t, "RefreshRates", tick)
+		next(t, runs)
+		assert.Equal(t, http.StatusNoContent, result(t, m.candidate, id, `{}`))
+		time.Sleep(400 * time.Millisecond)
+		assert.Equal(t, http.StatusNotFound, result(t, m.reference, id, `{}`))
+		m.assertNotQuarantined(t)
+	})
+}
+
+func TestTriggers(t *testing.T) {
+	tests := []struct {
+		name string
+		// trigger reports the triggers of one shadowed run.
+		trigger  func(t *testing.T, m *mirror, id Option[engine.RequestID])
+		expected Option[model.QuarantineReason]
+	}{
+		{
+			name: "PairWithMappedPayload",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "VerifySiretWorker", workerArgs, id))
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.candidate, "VerifySiretJob", jobArgs, id))
+			},
+		},
+		{
+			name: "OptionalReferenceTriggerMayBeLeftOut",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "RecordAudit", tick, id))
+			},
+		},
+		{
+			name: "ReferenceTriggerOutsideRequestIsNotPaired",
+			trigger: func(t *testing.T, m *mirror, _ Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "VerifySiretWorker", workerArgs, None[engine.RequestID]()))
+			},
+		},
+		{
+			name: "CandidatePayloadDiffers",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "VerifySiretWorker", workerArgs, id))
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.candidate, "VerifySiretJob",
+					`{"merchantToken":"MT1","legalEntityToken":"LE1","merchantExists":false}`, id))
+			},
+			expected: Some(model.QuarantineReason{
+				Kind:        model.QuarantineDivergent,
+				Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: script.Protocol, Route: "VerifySiretJob"}),
+				Differences: []model.Difference{{Change: model.ChangeChanged, Count: 1}},
+			}),
+		},
+		{
+			name: "CandidateLeavesOutReferenceTrigger",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "VerifySiretWorker", workerArgs, id))
+			},
+			expected: Some(model.QuarantineReason{
+				Kind:    model.QuarantineUnmatched,
+				Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: script.Protocol, Route: "VerifySiretJob"}),
+			}),
+		},
+		{
+			name: "CandidateTriggerOutsideRequest",
+			trigger: func(t *testing.T, m *mirror, _ Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusConflict, m.trigger(t, m.candidate, "VerifySiretJob", jobArgs, None[engine.RequestID]()))
+			},
+			expected: Some(model.QuarantineReason{
+				Kind:    model.QuarantinePairing,
+				Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: script.Protocol, Route: "VerifySiretJob"}),
+			}),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			m := newMirror(t, None[[]state.KindNode](), runTimeout)
+			runs := m.receive(t)
+			id := m.handle(t, "RefreshRates", tick)
+			next(t, runs)
+			test.trigger(t, m, Some(id))
+			if expected, ok := test.expected.Get(); ok {
+				assert.Equal(t, expected, m.quarantine(t).Reason, assert.Exclude[string]())
+				return
+			}
+			time.Sleep(400 * time.Millisecond)
+			m.assertNotQuarantined(t)
+		})
+	}
+}
+
+func TestCandidateHandleQuarantines(t *testing.T) {
+	m := newMirror(t, None[[]state.KindNode](), runTimeout)
+	status, _ := m.report(t, m.candidate, report{Kind: "handle", Type: "VerifySiretJob", Payload: json.RawMessage(jobArgs)}, None[engine.RequestID]())
+	assert.Equal(t, http.StatusConflict, status)
+	assert.Equal(t, model.QuarantineReason{
+		Kind:    model.QuarantineUnmatched,
+		Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: script.Protocol, Route: "VerifySiretJob"}),
+	}, m.quarantine(t).Reason, assert.Exclude[string]())
+}
+
+func TestReportIsRejected(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "UnknownKind", body: `{"kind":"start","type":"RefreshRates","payload":{}}`},
+		{name: "MissingType", body: `{"kind":"handle","payload":{}}`},
+		{name: "MissingPayload", body: `{"kind":"handle","type":"RefreshRates"}`},
+		{name: "UnknownField", body: `{"kind":"handle","type":"RefreshRates","payload":{},"run_id":"x"}`},
+		{name: "TwoValues", body: `{"kind":"handle","type":"RefreshRates","payload":{}} {}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			m := newMirror(t, None[[]state.KindNode](), runTimeout)
+			status, _ := post(t, m.reference+"/events", test.body, None[engine.RequestID]())
+			assert.Equal(t, http.StatusBadRequest, status)
+		})
+	}
 }
 
 func TestMigrationState(t *testing.T) {
 	nodes := Some([]state.KindNode{
-		{ID: "verify-siret", Migrated: true, Settings: state.Settings{"types": {"sidekiq/perform/VerifySiretWorker": {}}}},
-		{ID: "refresh-rates", Migrated: false, Settings: state.Settings{"types": {"cron/refresh-rates": {}}}},
+		{ID: "verify-siret", Migrated: true, Settings: state.Settings{"types": {"VerifySiretWorker": {}}}},
+		{ID: "refresh-rates", Migrated: false, Settings: state.Settings{"types": {"RefreshRates": {}}}},
 	})
+	refresh := report{Kind: "handle", Type: "RefreshRates", Payload: json.RawMessage(tick)}
 	t.Run("MigratedTypeIsShadowed", func(t *testing.T) {
-		m := newMirror(t, nodes)
+		m := newMirror(t, nodes, runTimeout)
 		runs := m.receive(t)
-		m.start(t, "sidekiq/perform/VerifySiretWorker", workerArgs)
+		m.handle(t, "VerifySiretWorker", workerArgs)
 		next(t, runs)
 	})
 	t.Run("PendingTypeIsNotShadowed", func(t *testing.T) {
-		m := newMirror(t, nodes)
+		m := newMirror(t, nodes, runTimeout)
 		m.receive(t)
-		m.start(t, "sidekiq/perform/VerifySiretWorker", workerArgs) // The stream is open.
-		response, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{Event: &eventpb.Event{Type: "cron/refresh-rates"}})
-		assert.NoError(t, err)
-		assert.Zero(t, response.RunId)
+		status, _ := m.report(t, m.reference, refresh, None[engine.RequestID]())
+		assert.Equal(t, http.StatusNoContent, status)
 		m.assertNotQuarantined(t)
 	})
 	t.Run("UnlistedTypeQuarantines", func(t *testing.T) {
-		m := newMirror(t, Some([]state.KindNode{}))
+		m := newMirror(t, Some([]state.KindNode{}), runTimeout)
 		m.receive(t)
-		response, err := m.reference.Report(t.Context(), &eventpb.ReportRequest{Event: &eventpb.Event{Type: "cron/refresh-rates"}})
-		assert.NoError(t, err)
-		assert.Zero(t, response.RunId)
+		status, _ := m.report(t, m.reference, refresh, None[engine.RequestID]())
+		assert.Equal(t, http.StatusNoContent, status)
 		assert.Equal(t, model.QuarantineReason{
 			Kind:    model.QuarantineUnlisted,
-			Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: script.Protocol, Route: "cron/refresh-rates"}),
-			Detail:  "event type cron/refresh-rates is in no node of the migration state",
+			Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: script.Protocol, Route: "RefreshRates"}),
+			Detail:  "event type RefreshRates is in no node of the migration state",
 		}, m.quarantine(t).Reason)
 	})
 }
 
 func TestReferenceCannotReceive(t *testing.T) {
-	m := newMirror(t, None[[]state.KindNode]())
-	stream, err := m.reference.Receive(t.Context(), &eventpb.ReceiveRequest{})
-	if err == nil {
-		_, err = stream.Receive()
-	}
-	assert.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+	m := newMirror(t, None[[]state.KindNode](), runTimeout)
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, m.reference+"/events", nil)
+	assert.NoError(t, err)
+	response, err := http.DefaultClient.Do(request)
+	assert.NoError(t, err)
+	defer response.Body.Close()
+	assert.Equal(t, http.StatusNotFound, response.StatusCode)
 }
