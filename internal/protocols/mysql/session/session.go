@@ -7,6 +7,7 @@ package session
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/opcode"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
 
+	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 )
 
@@ -42,13 +44,18 @@ func (unknown) settingState()        {}
 func (unknown) variableState()       {}
 
 // Session is one connection's session, on either side of the proxy. It is the only thing that changes the
-// connection's settings and user variables, and it is not safe for concurrent use.
+// connection's settings, user variables and transactions, and it is not safe for concurrent use.
 type Session struct {
 	defaults Defaults
 	// collation is the handshake's, which a reset returns to.
 	collation uint8
 	settings  map[string]settingState
 	variables map[string]variableState
+	// next holds the characteristics that SET TRANSACTION gives only the next transaction.
+	next map[string]settingState
+	open Option[*transaction]
+	// started counts the connection's transactions. A reset keeps it, so no number is used twice.
+	started Transaction
 }
 
 // New returns the session of a connection whose handshake named a collation.
@@ -56,6 +63,14 @@ func New(defaults Defaults, collation uint8) *Session {
 	session := &Session{defaults: defaults, collation: collation}
 	session.Reset()
 	return session
+}
+
+// Span is where a statement falls among its connection's transactions.
+type Span struct { //nolint:singleusestruct // The proxy follows transactions from a statement's span alone.
+	// Transaction is the transaction that the statement runs in, if any.
+	Transaction Option[Transaction]
+	// After is the transaction open once the statement has run, if it succeeds.
+	After Option[Transaction]
 }
 
 // Statement is what the session knows of a statement before it runs.
@@ -67,6 +82,27 @@ type Statement struct {
 	Context Option[Context]
 	// Unknown is a setting or user variable of the context that the session cannot evaluate.
 	Unknown Option[UnknownSetting]
+	Span
+	// Ends is how the statement ends the transaction it runs in, if it does.
+	Ends Option[Outcome]
+	// Savepoint is what a savepoint statement does in its transaction.
+	Savepoint Option[SavepointChange]
+	// Fails is the error that MySQL answers the statement with, which the proxy can send without running it.
+	Fails Option[normaliser.Error]
+}
+
+// Paired reports whether a statement is paired, given the request it belongs to. Drivers end transactions
+// themselves, so an end of a transaction in which no statement named a request is not paired.
+func (s Statement) Paired(requestID Option[engine.RequestID]) bool {
+	switch {
+	case s.Kind == Unsupported || s.Fails.Ok():
+		return false
+	case s.Kind == Data:
+		return true
+	case s.Ends.Ok():
+		return requestID.Ok()
+	}
+	return s.Savepoint.Ok()
 }
 
 // Context is the session that a statement runs under. Its JSON is a spectre.mysql.Context.
@@ -75,6 +111,8 @@ type Context struct {
 	Settings map[string]SettingValue `json:"settings"`
 	// Variables are the user variables that the connection set, by lower-case name without "@".
 	Variables map[string]Value `json:"variables"`
+	// Characteristics are what the statement's transaction runs with. An autocommitted statement is a transaction.
+	Characteristics Characteristics `json:"characteristics"`
 }
 
 // UnknownSetting is a setting, or a user variable named with "@", that the session cannot evaluate.
@@ -87,10 +125,13 @@ func (u UnknownSetting) String() string {
 	return fmt.Sprintf("%s is unknown: %s", u.Name, u.Reason)
 }
 
-// Reset returns the session to a fresh connection's, as the reset connection command does.
+// Reset returns the session to a fresh connection's, as the reset connection command does. It rolls back
+// any open transaction.
 func (s *Session) Reset() {
 	s.settings = s.defaults.fresh()
 	s.variables = map[string]variableState{}
+	s.next = map[string]settingState{}
+	s.open = None[*transaction]()
 	characterSet, collation, err := handshakeCollation(s.collation)
 	for _, name := range s.defaults.rules().handshakeSettings() {
 		switch {
@@ -104,25 +145,242 @@ func (s *Session) Reset() {
 	}
 }
 
-// Execute runs a statement with run, which is told what the session knows of it and returns its result.
-// The statement changes the session only if it succeeds. Errors from run are returned unchanged.
+// Execute runs a statement with run, returning run's result and errors unchanged. The statement changes the session
+// only if it succeeds, but one that starts a transaction because autocommit is off starts it even if it fails.
 func (s *Session) Execute(command normaliser.Command, run func(statement Statement) (normaliser.Reply, error)) (normaliser.Reply, error) {
-	kind, unsupported := classify(command)
-	statement := Statement{Kind: kind, Unsupported: unsupported}
-	if kind == Data {
-		context, unknown := s.context()
-		statement.Context, statement.Unknown = Some(context), unknown
-	}
-	reply, err := run(statement)
+	prepared := s.prepare(command)
+	reply, err := run(prepared.statement)
 	if _, failed := reply.(normaliser.Error); err != nil || failed {
 		return reply, err //nolint:wrapcheck // The caller's errors, such as replies to the client, pass through.
 	}
-	if query, isQuery := command.(normaliser.Query); isQuery && kind == Setting {
-		if set, isSet := query.Statement.(*ast.SetStmt); isSet {
-			s.set(set)
+	prepared.apply()
+	return reply, nil
+}
+
+// Agrees compares the session's transaction state with the status flags of the server's reply to a reference
+// command, and takes the server's state where they differ. A state that the session does not know is learnt.
+func (s *Session) Agrees(status uint16) (agrees bool) {
+	flags := flagsOf(status)
+	agrees = true
+	if on, known := knownFlag(s.setting(autocommit)); !known || on != flags.autocommit {
+		agrees = !known
+		s.settings[autocommit] = knownSetting{Value: Flag(flags.autocommit)}
+	}
+	open, isOpen := s.open.Get()
+	switch {
+	case isOpen && !flags.inTransaction:
+		agrees = false
+		s.open = None[*transaction]()
+	case !isOpen && flags.inTransaction:
+		agrees = false
+		s.begin(begin{ReadOnly: Some(flags.readOnly)})
+	case isOpen:
+		if readOnly, known := knownFlag(open.Characteristics[transactionReadOnly]); !known || readOnly != flags.readOnly {
+			agrees = agrees && !known
+			open.Characteristics[transactionReadOnly] = knownSetting{Value: Flag(flags.readOnly)}
 		}
 	}
-	return reply, nil
+	return agrees
+}
+
+// prepared is a statement as it runs, and what it changes once it succeeds.
+type prepared struct {
+	statement Statement
+	apply     func()
+}
+
+// prepare returns what the session knows of a statement, and what the statement changes.
+func (s *Session) prepare(command normaliser.Command) prepared {
+	sorted := classify(command)
+	statement := Statement{Kind: sorted.kind, Unsupported: sorted.unsupported}
+	if open, isOpen := s.open.Get(); isOpen {
+		statement.Transaction, statement.After = Some(open.Number), Some(open.Number)
+	}
+	switch sorted.kind {
+	case Data:
+		return s.prepareData(command, statement)
+	case Setting:
+		return s.prepareSetting(command, statement)
+	case Begin, End, Savepoint:
+		if read, ok := sorted.control.Get(); ok {
+			return s.prepareControl(read, statement)
+		}
+	case SettingsRead, Unsupported:
+	}
+	return prepared{statement: statement, apply: func() {}}
+}
+
+// prepareData starts a transaction for a statement on a table when autocommit is off.
+func (s *Session) prepareData(command normaliser.Command, statement Statement) prepared {
+	touches := touchesTables(command)
+	if _, isOpen := s.open.Get(); !isOpen && touches && s.autocommitOff() {
+		opened := s.begin(begin{})
+		statement.Transaction, statement.After = Some(opened.Number), Some(opened.Number)
+	}
+	context, unknown := s.context()
+	statement.Context, statement.Unknown = Some(context), unknown
+	return prepared{statement: statement, apply: func() {
+		if _, isOpen := s.open.Get(); !isOpen && touches {
+			// An autocommitted statement is a transaction, so it uses up the next transaction's characteristics.
+			clear(s.next)
+		}
+	}}
+}
+
+// prepareSetting evaluates a SET statement. Turning autocommit on commits an open transaction that autocommit
+// being off started.
+func (s *Session) prepareSetting(command normaliser.Command, statement Statement) prepared {
+	nothing := prepared{statement: statement, apply: func() {}}
+	query, isQuery := command.(normaliser.Query)
+	if !isQuery {
+		return nothing
+	}
+	set, isSet := query.Statement.(*ast.SetStmt)
+	if !isSet {
+		return nothing
+	}
+	assignments := s.assignments(query.SQL, set)
+	_, isOpen := s.open.Get()
+	turnsOn := false
+	for _, assignment := range assignments {
+		if assignment.oneShot && isOpen {
+			statement.Fails = Some(normaliser.Error{
+				Code: errorCharacteristicsInUse, State: "25001",
+				Message: "Transaction characteristics can't be changed while a transaction is in progress",
+			})
+			nothing.statement = statement
+			return nothing
+		}
+		if value, sets := assignment.autocommit.Get(); sets {
+			turnsOn, _ = knownFlag(value)
+		}
+	}
+	if isOpen && turnsOn && s.autocommitOff() {
+		statement.Ends, statement.After = Some(Commit), None[Transaction]()
+	}
+	return prepared{statement: statement, apply: func() {
+		for _, assignment := range assignments {
+			assignment.apply()
+		}
+		if statement.Ends.Ok() {
+			s.open = None[*transaction]()
+		}
+	}}
+}
+
+// prepareControl follows a statement that starts or ends a transaction, or changes a savepoint.
+func (s *Session) prepareControl(read control, statement Statement) prepared {
+	nothing := prepared{statement: statement, apply: func() {}}
+	_, isOpen := s.open.Get()
+	switch read := read.(type) {
+	case begin:
+		if isOpen {
+			statement.Ends = Some(Commit)
+		}
+		statement.After = Some(s.started + 1)
+		return prepared{statement: statement, apply: func() { s.begin(read) }}
+	case end:
+		if reason, chains := s.chains(); chains {
+			statement.Kind, statement.Unsupported = Unsupported, reason
+			nothing.statement = statement
+			return nothing
+		}
+		if !isOpen {
+			return nothing
+		}
+		statement.Ends, statement.After = Some(read.Outcome), None[Transaction]()
+		return prepared{statement: statement, apply: func() { s.open = None[*transaction]() }}
+	case savepointControl:
+		return s.prepareSavepoint(read, statement)
+	}
+	return nothing
+}
+
+// prepareSavepoint finds the savepoint that a savepoint statement names.
+func (s *Session) prepareSavepoint(read savepointControl, statement Statement) prepared {
+	nothing := func(statement Statement) prepared { return prepared{statement: statement, apply: func() {}} }
+	open, isOpen := s.open.Get()
+	switch {
+	case !isOpen && s.autocommitOff():
+		// The server keeps the savepoint for the transaction that the next statement starts.
+		statement.Kind, statement.Unsupported = Unsupported, "savepoints before a transaction's first statement are not supported"
+		return nothing(statement)
+	case !isOpen && read.Action == SetSavepoint:
+		// Outside a transaction, the server accepts a savepoint and forgets it.
+		return nothing(statement)
+	case read.Action == SetSavepoint:
+		kept := slices.DeleteFunc(slices.Clone(open.Savepoints), func(name string) bool { return name == read.Name })
+		statement.Savepoint = Some(SavepointChange{Action: SetSavepoint, Depth: len(kept) + 1})
+		return prepared{statement: statement, apply: func() { open.Savepoints = append(kept, read.Name) }}
+	}
+	depth, found := 0, false
+	if isOpen {
+		depth, found = open.savepoint(read.Name)
+	}
+	if !found {
+		statement.Fails = Some(normaliser.Error{
+			Code: errorNoSavepoint, State: "42000", Message: fmt.Sprintf("SAVEPOINT %s does not exist", read.Name),
+		})
+		return nothing(statement)
+	}
+	statement.Savepoint = Some(SavepointChange{Action: read.Action, Depth: depth})
+	kept := depth
+	if read.Action == ReleaseSavepoint {
+		kept = depth - 1
+	}
+	return prepared{statement: statement, apply: func() { open.Savepoints = open.Savepoints[:kept] }}
+}
+
+// begin opens a transaction with the next transaction's characteristics, and uses them up.
+func (s *Session) begin(started begin) *transaction {
+	s.started++
+	characteristics := map[string]settingState{}
+	for _, name := range []string{transactionIsolation, transactionReadOnly} {
+		characteristics[name] = s.characteristic(name)
+	}
+	if readOnly, ok := started.ReadOnly.Get(); ok {
+		characteristics[transactionReadOnly] = knownSetting{Value: Flag(readOnly)}
+	}
+	opened := &transaction{Number: s.started, Characteristics: characteristics, ConsistentSnapshot: started.ConsistentSnapshot}
+	s.open = Some(opened)
+	clear(s.next)
+	return opened
+}
+
+// characteristic returns the value of a characteristic that the next transaction runs with.
+func (s *Session) characteristic(name string) settingState {
+	if value, ok := s.next[name]; ok {
+		return value
+	}
+	return s.setting(name)
+}
+
+// setting returns what the session knows of a setting that it keeps the value of.
+func (s *Session) setting(name string) settingState {
+	if value, ok := s.settings[name]; ok {
+		return value
+	}
+	return unknown{Reason: "the server has no such setting"}
+}
+
+// autocommitOff reports whether autocommit is known to be off.
+func (s *Session) autocommitOff() bool {
+	on, known := knownFlag(s.setting(autocommit))
+	return known && !on
+}
+
+// chains reports why COMMIT and ROLLBACK cannot be followed, if completion_type makes them chain or release.
+func (s *Session) chains() (reason string, chains bool) {
+	switch state := s.setting(completionType).(type) {
+	case knownSetting:
+		if state.Value == Text("NO_CHAIN") {
+			return "", false
+		}
+		return "completion_type other than NO_CHAIN is not supported", true
+	case unknown:
+		return UnknownSetting{Name: completionType, Reason: state.Reason}.String(), true
+	}
+	return "", false
 }
 
 // context returns the session as a statement sees it, and the first unknown setting or variable by name.
@@ -135,6 +393,9 @@ func (s *Session) context() (Context, Option[UnknownSetting]) {
 		}
 	}
 	for name, state := range s.settings {
+		if s.defaults.rules().isTransactional(name) {
+			continue
+		}
 		switch state := state.(type) {
 		case knownSetting:
 			context.Settings[name] = state.Value
@@ -150,37 +411,83 @@ func (s *Session) context() (Context, Option[UnknownSetting]) {
 			note("@"+name, state.Reason)
 		}
 	}
+	if state, isUnknown := s.setting(autocommit).(unknown); isUnknown {
+		note(autocommit, state.Reason)
+	}
+	characteristic := s.characteristic
+	if open, isOpen := s.open.Get(); isOpen {
+		characteristic = func(name string) settingState { return open.Characteristics[name] }
+		context.Characteristics.ConsistentSnapshot = open.ConsistentSnapshot
+	}
+	isolation, readOnly := characteristic(transactionIsolation), characteristic(transactionReadOnly)
+	if text, known := knownText(isolation); known {
+		context.Characteristics.Isolation = Isolation(text)
+	} else {
+		note(transactionIsolation, reasonOf(isolation))
+	}
+	if flag, known := knownFlag(readOnly); known {
+		context.Characteristics.ReadOnly = flag
+	} else {
+		note(transactionReadOnly, reasonOf(readOnly))
+	}
 	return context, first
 }
 
-// set applies a SET statement's assignments in order. MySQL evaluates every value before it assigns any,
-// so no value sees another assignment of the same statement.
-func (s *Session) set(statement *ast.SetStmt) {
-	assignments := make([]func(), 0, len(statement.Variables))
-	for _, assignment := range statement.Variables {
-		assignments = append(assignments, s.assignment(assignment))
-	}
-	for _, assign := range assignments {
-		assign()
-	}
+// assignment is an evaluated assignment of a SET statement, which assigns nothing until applied.
+type assignment struct {
+	apply func()
+	// autocommit is the value it gives autocommit, if it sets it.
+	autocommit Option[settingState]
+	// oneShot is whether it sets a characteristic of the next transaction only.
+	oneShot bool
 }
 
-// assignment evaluates an assignment's value, and returns what assigns it.
-func (s *Session) assignment(assignment *ast.VariableAssignment) (assign func()) {
-	name := strings.ToLower(assignment.Name)
-	switch {
-	case assignment.Name == ast.SetNames:
-		characterSet := s.characterSetOf(assignment.Value)
-		return func() { s.setNames(assignment, characterSet) }
-	case assignment.Name == ast.SetCharset:
-		characterSet := s.characterSetOf(assignment.Value)
-		return func() { s.setCharacterSet(characterSet) }
-	case assignment.IsSystem:
-		value := s.assigned(name, assignment.Value)
-		return func() { s.assign(name, value) }
+// assignments evaluates a SET statement's assignments. MySQL evaluates every value before it assigns any,
+// so no value sees another assignment of the same statement.
+func (s *Session) assignments(sql string, statement *ast.SetStmt) []assignment {
+	oneShot, scoped := oneShots(sql, len(statement.Variables))
+	assignments := make([]assignment, 0, len(statement.Variables))
+	for index, variable := range statement.Variables {
+		assignments = append(assignments, s.assignment(variable, scoped && oneShot[index], scoped))
 	}
-	value := s.evaluated(assignment.Value)
-	return func() { s.variables[name] = value }
+	return assignments
+}
+
+// assignment evaluates one assignment. Whether a transaction characteristic is the session's or the next
+// transaction's depends on how it is written, so one whose scope is not known becomes unknown in both.
+func (s *Session) assignment(variable *ast.VariableAssignment, oneShot, scoped bool) assignment {
+	switch {
+	case variable.Name == ast.SetNames:
+		characterSet := s.characterSetOf(variable.Value)
+		return assignment{apply: func() { s.setNames(variable, characterSet) }}
+	case variable.Name == ast.SetCharset:
+		characterSet := s.characterSetOf(variable.Value)
+		return assignment{apply: func() { s.setCharacterSet(characterSet) }}
+	case !variable.IsSystem:
+		name := strings.ToLower(variable.Name)
+		value := s.evaluated(variable.Value)
+		return assignment{apply: func() { s.variables[name] = value }}
+	}
+	name := s.defaults.rules().canonical(strings.ToLower(variable.Name))
+	value := s.assigned(name, variable.Value)
+	switch {
+	case name != transactionIsolation && name != transactionReadOnly:
+		evaluated := assignment{apply: func() { s.assign(name, value) }}
+		if name == autocommit {
+			evaluated.autocommit = Some(value)
+		}
+		return evaluated
+	case !scoped:
+		unscoped := unknown{Reason: "the scope of the assignment is not evaluated"}
+		return assignment{apply: func() { s.settings[name], s.next[name] = unscoped, unscoped }}
+	case oneShot:
+		return assignment{oneShot: true, apply: func() { s.next[name] = value }}
+	}
+	// A session characteristic replaces one that the next transaction would have run with.
+	return assignment{apply: func() {
+		s.assign(name, value)
+		delete(s.next, name)
+	}}
 }
 
 // characterSetOf returns the character set that SET NAMES or SET CHARACTER SET names.
@@ -288,6 +595,24 @@ func knownText(state settingState) (name string, ok bool) {
 	}
 	text, isText := known.Value.(Text)
 	return string(text), isText
+}
+
+// knownFlag returns the value that a known boolean setting holds.
+func knownFlag(state settingState) (value, ok bool) {
+	known, isKnown := state.(knownSetting)
+	if !isKnown {
+		return false, false
+	}
+	flag, isFlag := known.Value.(Flag)
+	return bool(flag), isFlag
+}
+
+// reasonOf returns why a setting is not known.
+func reasonOf(state settingState) string {
+	if state, isUnknown := state.(unknown); isUnknown {
+		return state.Reason
+	}
+	return "the value is not evaluated"
 }
 
 // evaluated returns the value of an expression, or unknown when the session cannot evaluate it.

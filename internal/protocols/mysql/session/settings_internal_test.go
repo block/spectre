@@ -45,6 +45,7 @@ func TestContextJSONIsTheDeclaredContext(t *testing.T) {
 			"a": SignedValue(-5), "b": UnsignedValue(18446744073709551615), "c": DecimalValue("2.50"), "d": DoubleValue(1e21),
 			"e": StringValue("x"), "f": NullValue{},
 		},
+		Characteristics: Characteristics{Isolation: ReadCommitted, ReadOnly: true},
 	}
 	for name, zone := range map[string]SettingValue{"System": SystemTimeZone{}, "Named": NamedTimeZone("Australia/Sydney")} {
 		t.Run(name, func(t *testing.T) {
@@ -62,7 +63,8 @@ func TestContextJSONIsTheDeclaredContext(t *testing.T) {
 		`"lc_time_names":"en_US","sql_mode":[],"sql_select_limit":18446744073709551615,`+
 		`"time_zone":{"kind":"offset","minutes":-570}},"variables":{"a":{"type":"integer","value":-5},`+
 		`"b":{"type":"integer","value":18446744073709551615},"c":{"type":"decimal","value":"2.50"},`+
-		`"d":{"type":"double","value":1e+21},"e":{"type":"string","value":"x"},"f":null}}`, string(data))
+		`"d":{"type":"double","value":1e+21},"e":{"type":"string","value":"x"},"f":null},`+
+		`"characteristics":{"isolation":"READ-COMMITTED","readOnly":true,"consistentSnapshot":false}}`, string(data))
 }
 
 func payloadSchema(t *testing.T) *schema.Schema {

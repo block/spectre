@@ -18,7 +18,7 @@ type Defaults struct {
 // the global values of the settings a handshake sets. A setting the server lacks has no row.
 func DefaultsQueries() (session, global string) {
 	table := newTable()
-	return showVariables("SESSION", table.comparedNames()), showVariables("GLOBAL", table.handshakeSettings())
+	return showVariables("SESSION", table.followedNames()), showVariables("GLOBAL", table.handshakeSettings())
 }
 
 func showVariables(scope string, names []string) string {
@@ -45,11 +45,11 @@ func NewDefaults(session, global map[string]Option[string]) Defaults {
 	return defaults
 }
 
-// UnreadDefaults returns defaults that leave every compared setting unknown, because the server's
+// UnreadDefaults returns defaults that leave every followed setting unknown, because the server's
 // could not be read.
 func UnreadDefaults() Defaults {
 	defaults := Defaults{table: newTable(), values: map[string]settingState{}}
-	for _, name := range defaults.table.comparedNames() {
+	for _, name := range defaults.table.followedNames() {
 		defaults.values[name] = unknown{Reason: "the server's settings could not be read"}
 	}
 	return defaults

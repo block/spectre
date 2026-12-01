@@ -2,10 +2,12 @@ package session_test
 
 import (
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/alecthomas/assert/v2"
 	. "github.com/alecthomas/types/optional"
+	"github.com/go-mysql-org/go-mysql/mysql"
 
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 	"github.com/block/spectre/internal/protocols/mysql/session"
@@ -80,7 +82,7 @@ func TestStatementsRunUnderTheSettingsThatSucceededBeforeThem(t *testing.T) {
 			settings:   map[string]session.SettingValue{"collation_connection": session.Text("utf8mb4_0900_ai_ci"), "character_set_results": session.NullSetting{}},
 		},
 		"Ignored": {
-			statements: []string{"SET wait_timeout = 10, autocommit = 0, timestamp = 1, max_execution_time = 5, optimizer_switch = UPPER('x')"},
+			statements: []string{"SET wait_timeout = 10, interactive_timeout = 10, timestamp = 1, max_execution_time = 5, optimizer_switch = UPPER('x')"},
 		},
 		"NotInTheTable": {
 			statements: []string{"SET plugin_mode = 'Fast'"},
@@ -151,7 +153,7 @@ func TestStatementsRunUnderTheSettingsThatSucceededBeforeThem(t *testing.T) {
 			}
 			assert.Equal(t, session.Statement{
 				Kind:    session.Data,
-				Context: Some(session.Context{Settings: settings, Variables: map[string]session.Value{}}),
+				Context: Some(session.Context{Settings: settings, Variables: map[string]session.Value{}, Characteristics: freshCharacteristics}),
 				Unknown: test.unknown,
 			}, ran)
 		})
@@ -177,6 +179,7 @@ func TestUserVariablesAreInTheContext(t *testing.T) {
 				"i": session.UnsignedValue(18446744073709551615), "j": session.SignedValue(-9223372036854775808),
 				"k": session.SignedValue(0), "l": session.StringValue("SYSTEM"),
 			},
+			Characteristics: freshCharacteristics,
 		}),
 	}, ran)
 }
@@ -184,13 +187,15 @@ func TestUserVariablesAreInTheContext(t *testing.T) {
 func TestResetReturnsToAFreshSession(t *testing.T) {
 	state := session.New(serverDefaults(), utf8mb4GeneralCI)
 	execute(t, state, "SET time_zone = '+01:00', @a = 1, NAMES latin1", normaliser.OK{})
+	execute(t, state, "SET TRANSACTION READ ONLY", normaliser.OK{})
+	execute(t, state, "BEGIN", normaliser.OK{})
 
 	state.Reset()
 
 	ran := execute(t, state, "SELECT id FROM orders", normaliser.Rows{})
 	assert.Equal(t, session.Statement{
 		Kind:    session.Data,
-		Context: Some(session.Context{Settings: handshake(), Variables: map[string]session.Value{}}),
+		Context: Some(session.Context{Settings: handshake(), Variables: map[string]session.Value{}, Characteristics: freshCharacteristics}),
 	}, ran)
 }
 
@@ -206,10 +211,298 @@ func TestOnlyDataStatementsHaveAContext(t *testing.T) {
 	state := session.New(serverDefaults(), utf8mb4GeneralCI)
 	for statement, expected := range map[string]session.Statement{
 		"SET time_zone = '+01:00'": {Kind: session.Setting},
-		"BEGIN":                    {Kind: session.Begin},
+		"BEGIN":                    {Kind: session.Begin, After: Some(session.Transaction(1))},
 		"SHOW VARIABLES":           {Kind: session.Unsupported, Unsupported: "SHOW VARIABLES is not supported"},
 	} {
 		assert.Equal(t, expected, execute(t, state, statement, normaliser.OK{}), statement)
+	}
+}
+
+// A connection's statements start and end transactions as MySQL does, so each statement is told the
+// transaction it runs in, and how it ends it.
+func TestTransactionsFollowTheConnectionsStatements(t *testing.T) {
+	type ran = session.Statement
+	first, second := Some(session.Transaction(1)), Some(session.Transaction(2))
+	commit := Some(session.Commit)
+	savepoint := func(action session.SavepointAction, depth int) Option[session.SavepointChange] {
+		return Some(session.SavepointChange{Action: action, Depth: depth})
+	}
+	noSavepoint := Some(normaliser.Error{Code: 1305, State: "42000", Message: "SAVEPOINT b does not exist"})
+	for name, test := range map[string]struct {
+		statements []string
+		// failed are the indexes of statements that the server rejects.
+		failed   []int
+		expected []ran
+	}{
+		"Autocommit": {
+			statements: []string{"SELECT id FROM orders", "UPDATE orders SET label = 'A' WHERE id = 7"},
+			expected:   []ran{{Kind: session.Data}, {Kind: session.Data}},
+		},
+		"BeginAndCommit": {
+			statements: []string{"START TRANSACTION", "SELECT id FROM orders", "COMMIT", "SELECT id FROM orders", "BEGIN", "ROLLBACK"},
+			expected: []ran{
+				{Kind: session.Begin, After: first}, {Kind: session.Data, Transaction: first, After: first},
+				{Kind: session.End, Transaction: first, Ends: commit}, {Kind: session.Data},
+				{Kind: session.Begin, After: second}, {Kind: session.End, Transaction: second, Ends: Some(session.Rollback)},
+			},
+		},
+		"BeginCommitsTheOpenTransaction": {
+			statements: []string{"BEGIN WORK", "BEGIN", "SELECT id FROM orders"},
+			expected: []ran{
+				{Kind: session.Begin, After: first}, {Kind: session.Begin, Transaction: first, After: second, Ends: commit},
+				{Kind: session.Data, Transaction: second, After: second},
+			},
+		},
+		"EndOutsideATransaction": {
+			statements: []string{"COMMIT", "ROLLBACK"},
+			expected:   []ran{{Kind: session.End}, {Kind: session.End}},
+		},
+		// Connector/J turns autocommit off, and every statement on a table after a commit starts the next transaction.
+		"AutocommitOff": {
+			statements: []string{
+				"SET autocommit=0", "SELECT 1", "SELECT NOW()", "SELECT id FROM orders", "COMMIT", "SELECT id FROM orders",
+				"SET autocommit=1", "SELECT id FROM orders",
+			},
+			expected: []ran{
+				{Kind: session.Setting}, {Kind: session.SettingsRead}, {Kind: session.Data},
+				{Kind: session.Data, Transaction: first, After: first}, {Kind: session.End, Transaction: first, Ends: commit},
+				{Kind: session.Data, Transaction: second, After: second}, {Kind: session.Setting, Transaction: second, Ends: commit},
+				{Kind: session.Data},
+			},
+		},
+		"AutocommitSpelledOtherwise": {
+			statements: []string{"SET SESSION autocommit = OFF", "SELECT id FROM orders", "SET @@autocommit = ON", "SELECT id FROM orders"},
+			expected: []ran{
+				{Kind: session.Setting}, {Kind: session.Data, Transaction: first, After: first},
+				{Kind: session.Setting, Transaction: first, Ends: commit}, {Kind: session.Data},
+			},
+		},
+		"AutocommitOnInsideBegin": {
+			statements: []string{"BEGIN", "SET autocommit = 1", "SELECT id FROM orders"},
+			expected: []ran{
+				{Kind: session.Begin, After: first}, {Kind: session.Setting, Transaction: first, After: first},
+				{Kind: session.Data, Transaction: first, After: first},
+			},
+		},
+		"GlobalAndUserVariablesAreNotTheSessions": {
+			statements: []string{"SET GLOBAL autocommit = 0", "SET @autocommit = 0", "SELECT id FROM orders"},
+			expected:   []ran{{Kind: session.Data}, {Kind: session.Setting}, {Kind: session.Data}},
+		},
+		"FailedStatementStartsATransaction": {
+			statements: []string{"SET autocommit = 0", "INSERT INTO orders VALUES (1)", "SELECT id FROM orders"},
+			failed:     []int{1},
+			expected: []ran{
+				{Kind: session.Setting}, {Kind: session.Data, Transaction: first, After: first},
+				{Kind: session.Data, Transaction: first, After: first},
+			},
+		},
+		"DDLStartsNone": {
+			statements: []string{"SET autocommit = 0", "CREATE TABLE items (id INT)", "SELECT id FROM orders"},
+			expected: []ran{
+				{Kind: session.Setting}, {Kind: session.Data}, {Kind: session.Data, Transaction: first, After: first},
+			},
+		},
+		"Savepoints": {
+			statements: []string{
+				"BEGIN", "SAVEPOINT a", "SAVEPOINT b", "SAVEPOINT a", "ROLLBACK TO SAVEPOINT b", "RELEASE SAVEPOINT b",
+				"RELEASE SAVEPOINT b", "COMMIT",
+			},
+			expected: []ran{
+				{Kind: session.Begin, After: first},
+				{Kind: session.Savepoint, Transaction: first, After: first, Savepoint: savepoint(session.SetSavepoint, 1)},
+				{Kind: session.Savepoint, Transaction: first, After: first, Savepoint: savepoint(session.SetSavepoint, 2)},
+				// A savepoint of the same name replaces the earlier one.
+				{Kind: session.Savepoint, Transaction: first, After: first, Savepoint: savepoint(session.SetSavepoint, 2)},
+				{Kind: session.Savepoint, Transaction: first, After: first, Savepoint: savepoint(session.RollbackToSavepoint, 1)},
+				{Kind: session.Savepoint, Transaction: first, After: first, Savepoint: savepoint(session.ReleaseSavepoint, 1)},
+				{Kind: session.Savepoint, Transaction: first, After: first, Fails: noSavepoint},
+				{Kind: session.End, Transaction: first, Ends: commit},
+			},
+		},
+		"SavepointsEndWithTheirTransaction": {
+			statements: []string{"BEGIN", "SAVEPOINT b", "COMMIT", "BEGIN", "ROLLBACK TO b"},
+			failed:     []int{4},
+			expected: []ran{
+				{Kind: session.Begin, After: first},
+				{Kind: session.Savepoint, Transaction: first, After: first, Savepoint: savepoint(session.SetSavepoint, 1)},
+				{Kind: session.End, Transaction: first, Ends: commit}, {Kind: session.Begin, After: second},
+				{Kind: session.Savepoint, Transaction: second, After: second, Fails: noSavepoint},
+			},
+		},
+		"SavepointOutsideATransaction": {
+			statements: []string{"SAVEPOINT b", "ROLLBACK TO SAVEPOINT b"},
+			failed:     []int{1},
+			expected:   []ran{{Kind: session.Savepoint}, {Kind: session.Savepoint, Fails: noSavepoint}},
+		},
+		"SavepointBeforeATransactionsFirstStatement": {
+			statements: []string{"SET autocommit = 0", "SAVEPOINT b"},
+			expected: []ran{
+				{Kind: session.Setting},
+				{Kind: session.Unsupported, Unsupported: "savepoints before a transaction's first statement are not supported"},
+			},
+		},
+		"ChainedCompletion": {
+			statements: []string{"SET completion_type = 'CHAIN'", "BEGIN", "COMMIT"},
+			expected: []ran{
+				{Kind: session.Setting}, {Kind: session.Begin, After: first},
+				{Kind: session.Unsupported, Unsupported: "completion_type other than NO_CHAIN is not supported", Transaction: first, After: first},
+			},
+		},
+		"NextTransactionsCharacteristicsInsideOne": {
+			statements: []string{"BEGIN", "SET TRANSACTION READ ONLY", "SET SESSION TRANSACTION READ ONLY"},
+			failed:     []int{1},
+			expected: []ran{
+				{Kind: session.Begin, After: first},
+				{Kind: session.Setting, Transaction: first, After: first, Fails: Some(normaliser.Error{
+					Code: 1568, State: "25001", Message: "Transaction characteristics can't be changed while a transaction is in progress",
+				})},
+				{Kind: session.Setting, Transaction: first, After: first},
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := session.New(serverDefaults(), utf8mb4GeneralCI)
+			statements := []ran{}
+			for index, statement := range test.statements {
+				result := normaliser.Reply(normaliser.OK{})
+				if slices.Contains(test.failed, index) {
+					result = normaliser.Error{Code: 1064, State: "42000", Message: "rejected"}
+				}
+				statements = append(statements, execute(t, state, statement, result))
+			}
+			assert.Equal(t, test.expected, statements, assert.Exclude[Option[session.Context]](), assert.Exclude[Option[session.UnknownSetting]]())
+		})
+	}
+}
+
+// A statement's transaction runs with the characteristics that START TRANSACTION gives it, else those that
+// SET TRANSACTION gives the next transaction, else the session's.
+func TestStatementsRunWithTheirTransactionsCharacteristics(t *testing.T) {
+	readOnly := session.Characteristics{Isolation: session.RepeatableRead, ReadOnly: true}
+	for name, test := range map[string]struct {
+		statements []string
+		expected   session.Characteristics
+	}{
+		"Fresh":           {expected: freshCharacteristics},
+		"Session":         {statements: []string{"SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"}, expected: session.Characteristics{Isolation: session.ReadCommitted}},
+		"SessionVariable": {statements: []string{"SET transaction_isolation = 'SERIALIZABLE'", "SELECT id FROM orders"}, expected: session.Characteristics{Isolation: session.Serializable}},
+		"NextTransaction": {
+			statements: []string{"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY"},
+			expected:   session.Characteristics{Isolation: session.Serializable, ReadOnly: true},
+		},
+		"UsedUpByAnAutocommittedStatement": {statements: []string{"SET TRANSACTION READ ONLY", "SELECT id FROM orders"}, expected: freshCharacteristics},
+		"KeptByAStatementOnNoTable":        {statements: []string{"SET TRANSACTION READ ONLY", "SELECT NOW()"}, expected: readOnly},
+		"NextTransactionVariable": {
+			statements: []string{"SET @@transaction_isolation = 'SERIALIZABLE', @@transaction_read_only = 1"},
+			expected:   session.Characteristics{Isolation: session.Serializable, ReadOnly: true},
+		},
+		"SessionReplacesNextTransactions": {
+			statements: []string{"SET TRANSACTION READ ONLY", "SET SESSION TRANSACTION READ WRITE"},
+			expected:   freshCharacteristics,
+		},
+		"StartTransaction": {
+			statements: []string{"START TRANSACTION READ ONLY, WITH CONSISTENT SNAPSHOT"},
+			expected:   session.Characteristics{Isolation: session.RepeatableRead, ReadOnly: true, ConsistentSnapshot: true},
+		},
+		"StartTransactionOverridesTheSession": {
+			statements: []string{"SET SESSION TRANSACTION READ ONLY", "START TRANSACTION READ WRITE"},
+			expected:   freshCharacteristics,
+		},
+		"BeginUsesTheNextTransactions": {
+			statements: []string{"SET TRANSACTION ISOLATION LEVEL READ COMMITTED", "BEGIN"},
+			expected:   session.Characteristics{Isolation: session.ReadCommitted},
+		},
+		"UsedUpByATransaction": {
+			statements: []string{"SET TRANSACTION ISOLATION LEVEL READ COMMITTED", "BEGIN", "COMMIT"},
+			expected:   freshCharacteristics,
+		},
+		"TransactionKeepsItsOwn": {
+			statements: []string{"BEGIN", "SET SESSION TRANSACTION READ ONLY"},
+			expected:   freshCharacteristics,
+		},
+		// Spring marks a transaction read-only, then turns autocommit off.
+		"AutocommitOff": {
+			statements: []string{"SET SESSION TRANSACTION READ ONLY", "SET autocommit = 0"},
+			expected:   readOnly,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := session.New(serverDefaults(), utf8mb4GeneralCI)
+			for _, statement := range test.statements {
+				execute(t, state, statement, normaliser.OK{})
+			}
+
+			ran := execute(t, state, "SELECT id FROM orders", normaliser.Rows{})
+
+			context, ok := ran.Context.Get()
+			assert.True(t, ok)
+			assert.Equal(t, test.expected, context.Characteristics)
+			assert.Equal(t, None[session.UnknownSetting](), ran.Unknown)
+		})
+	}
+}
+
+func TestCharacteristicsTheSessionCannotEvaluateAreUnknown(t *testing.T) {
+	for name, test := range map[string]struct {
+		statement string
+		expected  session.UnknownSetting
+	}{
+		"Value": {
+			statement: "SET @@SESSION.transaction_isolation = UPPER('serializable')",
+			expected:  session.UnknownSetting{Name: "transaction_isolation", Reason: "UPPER is not evaluated"},
+		},
+		"Autocommit": {
+			statement: "SET autocommit = UPPER('on')",
+			expected:  session.UnknownSetting{Name: "autocommit", Reason: "UPPER is not evaluated"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := session.New(serverDefaults(), utf8mb4GeneralCI)
+			execute(t, state, test.statement, normaliser.OK{})
+
+			ran := execute(t, state, "SELECT id FROM orders", normaliser.Rows{})
+
+			assert.Equal(t, Some(test.expected), ran.Unknown)
+		})
+	}
+}
+
+// The server's status flags report its transaction state, which the session takes when they disagree.
+func TestSessionsTakeTheServersTransactionState(t *testing.T) {
+	const (
+		inTransaction = mysql.SERVER_STATUS_IN_TRANS
+		autocommit    = mysql.SERVER_STATUS_AUTOCOMMIT
+		readOnly      = mysql.SERVER_STATUS_IN_TRANS_READONLY
+	)
+	first := Some(session.Transaction(1))
+	for name, test := range map[string]struct {
+		statements []string
+		status     uint16
+		agrees     bool
+		// after is what the next statement on a table runs in.
+		after Option[session.Transaction]
+	}{
+		"Fresh":                     {status: autocommit, agrees: true},
+		"Begin":                     {statements: []string{"BEGIN"}, status: autocommit | inTransaction, agrees: true, after: first},
+		"ReadOnly":                  {statements: []string{"START TRANSACTION READ ONLY"}, status: autocommit | inTransaction | readOnly, agrees: true, after: first},
+		"ReadOnlyUnseen":            {statements: []string{"BEGIN"}, status: autocommit | inTransaction | readOnly, after: first},
+		"StartedUnseen":             {statements: []string{"LOCK TABLES orders WRITE"}, status: autocommit | inTransaction, after: first},
+		"CommittedUnseen":           {statements: []string{"BEGIN", "CREATE TABLE items (id INT)"}, status: autocommit},
+		"AutocommitOffUnseen":       {statements: []string{"CALL set_up()"}, status: 0, after: first},
+		"UnknownAutocommitIsLearnt": {statements: []string{"SET autocommit = UPPER('on')"}, status: autocommit, agrees: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := session.New(serverDefaults(), utf8mb4GeneralCI)
+			for _, statement := range test.statements {
+				execute(t, state, statement, normaliser.OK{})
+			}
+
+			assert.Equal(t, test.agrees, state.Agrees(test.status))
+
+			ran := execute(t, state, "SELECT id FROM orders", normaliser.Rows{})
+			assert.Equal(t, test.after, ran.Transaction)
+			assert.Equal(t, None[session.UnknownSetting](), ran.Unknown)
+		})
 	}
 }
 
@@ -238,12 +531,16 @@ func serverDefaults() session.Defaults {
 		"character_set_server": Some("utf8mb4"), "collation_server": Some("utf8mb4_0900_ai_ci"),
 		"default_collation_for_utf8mb4": Some("utf8mb4_0900_ai_ci"),
 		"character_set_client":          Some("latin1"), "collation_connection": Some("latin1_swedish_ci"),
-		"wait_timeout": Some("28800"),
+		"wait_timeout": Some("28800"), "autocommit": Some("ON"), "completion_type": Some("NO_CHAIN"),
+		"transaction_isolation": Some("REPEATABLE-READ"), "transaction_read_only": Some("OFF"),
 	}, map[string]Option[string]{
 		"character_set_client": Some("utf8mb4"), "character_set_connection": Some("utf8mb4"),
 		"character_set_results": Some("utf8mb4"), "collation_connection": Some("utf8mb4_0900_ai_ci"),
 	})
 }
+
+// freshCharacteristics are what a transaction of a fresh session on the serverDefaults server runs with.
+var freshCharacteristics = session.Characteristics{Isolation: session.RepeatableRead} //nolint:gochecknoglobals // A constant of a struct type.
 
 // handshake is the context of a fresh session on the serverDefaults server, after a utf8mb4_general_ci handshake.
 func handshake() map[string]session.SettingValue {

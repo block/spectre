@@ -7,6 +7,10 @@ declare module "spectre.mysql" {
     key: Key;
     /** The session that a data statement ran under. */
     context?: Context;
+    /** How a statement ended its transaction. Ends pair by outcome, and their key holds only the database. */
+    outcome?: "commit" | "rollback";
+    /** The depth, from 1, of the savepoint a savepoint statement names. Its key holds only the database. */
+    savepoint?: number;
     /** Pairs the first statement of a transaction only with the first of another. */
     opens?: boolean;
     /** Pairs a statement only with statements of the same transaction. */
@@ -18,7 +22,18 @@ declare module "spectre.mysql" {
     settings: Settings;
     /** User variables that the connection set with SET, by lower-case name without "@". */
     variables: Record<string, Value | null>;
+    /** What the statement's transaction ran with. An autocommitted statement is its own transaction. */
+    characteristics: Characteristics;
   }
+
+  /** What a transaction runs with: from START TRANSACTION, else SET TRANSACTION, else the session's. */
+  interface Characteristics {
+    isolation: Isolation;
+    readOnly: boolean;
+    consistentSnapshot: boolean;
+  }
+
+  type Isolation = "READ-UNCOMMITTED" | "READ-COMMITTED" | "REPEATABLE-READ" | "SERIALIZABLE";
 
   /** The compared settings, as @@ reads them. A setting the server lacks is absent. */
   interface Settings {

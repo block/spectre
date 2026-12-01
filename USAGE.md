@@ -395,11 +395,18 @@ candidate that runs a statement under another `time_zone` or `sql_mode`, for
 example, does not match the reference's. Only settings that change what a
 statement does or returns are compared. Settings that change how the connection
 is run, how the server plans a statement, when it times out, or what `SHOW` and
-`EXPLAIN` print are not, such as `wait_timeout`, `autocommit`,
-`optimizer_switch`, `max_execution_time` or `explain_format`. A `SET` of a
-setting that is neither compared nor ignored makes that setting unknown.
-Transaction settings are not compared yet, so a candidate that starts
-transactions with other options, such as `READ ONLY`, is not detected.
+`EXPLAIN` print are not, such as `wait_timeout`, `optimizer_switch`,
+`max_execution_time` or `explain_format`. A `SET` of a setting that is neither
+compared nor ignored makes that setting unknown.
+
+The context also holds the characteristics of the transaction a statement runs
+in, or of the next transaction outside one: its isolation level, whether it is
+read only, and whether it started `WITH CONSISTENT SNAPSHOT`. They come from
+`START TRANSACTION`, `SET TRANSACTION`, and the `transaction_isolation` and
+`transaction_read_only` settings, with or without a scope, so a candidate that
+starts its transactions with other options than the reference does not match.
+A `SET TRANSACTION`, or one of those settings set without a scope, holds only
+for the next transaction.
 
 Each setting holds the type of its values: a boolean, an integer, one of its
 names, a list of SQL modes, or a time zone, which is the system's, an
@@ -438,9 +445,14 @@ The candidate can send only text statements, select a database, and turn
 multiple statements on or off. A prepared statement, a column listing, or any
 other command gets an error and quarantines the candidate as `unable`, with the
 route `command`. So do the statements the proxy cannot follow: `PREPARE`,
-`EXECUTE` and `DEALLOCATE`, `SHOW VARIABLES`, and `COMMIT` or `ROLLBACK` with
-`AND CHAIN` or `RELEASE`. The reference's reach the server, and quarantine the
-candidate the same way, because no candidate statement can match them.
+`EXECUTE` and `DEALLOCATE`, `SHOW VARIABLES`, `COMMIT` or `ROLLBACK` with
+`AND CHAIN` or `RELEASE`, any `COMMIT` or `ROLLBACK` while `completion_type` is
+not `NO_CHAIN`, and a savepoint statement with autocommit turned off before the
+transaction's first statement. The reference's reach the server, and quarantine
+the candidate the same way, because no candidate statement can match them.
+The proxy refuses a candidate's `SET TRANSACTION` inside a transaction, and a
+savepoint statement that names no savepoint of the transaction, with the
+server's errors 1568 and 1305.
 Reference pings and other commands are only forwarded. So are stored procedure
 calls, whose results do not match their statements, and `LOAD DATA LOCAL
 INFILE`, which offer the candidate nothing to match. A statement that fails part
@@ -463,7 +475,11 @@ statements name, so a `COMMIT` or `ROLLBACK` that a driver sends itself still
 pairs. A `COMMIT` or `ROLLBACK` that ends a transaction in which no statement
 named a request is not paired and needs no ID, so a driver can end an empty
 transaction itself. Neither is a `COMMIT`, a `ROLLBACK` or a savepoint statement
-outside any transaction. Work in a transaction of no request on either side
+outside any transaction. A transaction's ending pairs by whether it commits or
+rolls back, whatever statement ends it, so a `SET autocommit = 1` or a `BEGIN`
+that commits the open transaction pairs with a `COMMIT`. A savepoint statement
+pairs by what it does and by the savepoint's depth in the transaction, so client
+stacks may name their savepoints differently. Work in a transaction of no request on either side
 still goes unmatched. Whether statements run in a transaction is still compared,
 because the first paired statement of a transaction pairs only with the first of
 another. A statement that names another request than the rest of its
@@ -504,15 +520,22 @@ field<Context, "settings">(({ time_zone, ...settings }) => settings);
 
 A transaction's statements pair with one reference transaction's statements. A
 transaction runs from `BEGIN` or `START TRANSACTION` to `COMMIT` or `ROLLBACK`,
-or, with autocommit turned off, from any statement to the next commit or
-rollback. The first statement of a candidate transaction pairs only with the
+or, with autocommit turned off, from the first statement that reads or writes a
+table to the next commit or rollback. The first statement of a candidate transaction pairs only with the
 first statement of a reference transaction, never with one outside a
 transaction, and so chooses that transaction. Every later statement of the
 candidate transaction pairs only with the chosen transaction's statements. Two requests that run the same statement in their own
 transactions, such as a read of rows that only one of them has written, each get
 their own transaction's reply. A candidate transaction must therefore start with
-the same statement as the reference transaction it mirrors. Statements that
-commit implicitly, such as DDL, do not end a transaction for pairing.
+the same statement as the reference transaction it mirrors.
+
+The proxy checks its view of each reference connection against the server's.
+After each reference command, it compares whether a transaction is open,
+whether autocommit is on, and whether the transaction is read only with what
+the server reports. When they differ, the proxy takes the server's view, and
+quarantines the candidate as `unable` with `session model disagrees with the
+server`. Statements that commit implicitly, such as DDL inside a transaction,
+do this.
 
 When the candidate reads the same data with different statements, for example
 one JOIN where the reference ran a statement per row, a script can declare that

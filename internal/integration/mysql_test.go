@@ -378,7 +378,7 @@ func TestMySQLUnsupportedStatementsQuarantine(t *testing.T) {
 		"CandidatePrepare":       {statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: "prepared statements are not supported"},
 		"ReferencePrepare":       {reference: true, statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: "prepared statements are not supported"},
 		"ReferenceCommitAndChain": {
-			reference: true, statement: "COMMIT AND CHAIN", detail: "COMMIT AND CHAIN and COMMIT RELEASE are not supported",
+			reference: true, statement: "COMMIT AND CHAIN", detail: "AND CHAIN and RELEASE are not supported",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -449,8 +449,9 @@ func TestMySQLStatementsAfterAFailedStatementDoNotRun(t *testing.T) {
 	})
 }
 
-// Rails sets a transaction's isolation and starts it in one command when the connection allows several
-// statements, and in two otherwise, where Spring turns autocommit off. Neither start is paired.
+// Rails and Spring start READ COMMITTED transactions differently, and neither start is paired.
+//
+// Rails starts one in one command or two, and Spring sets the session's isolation and turns autocommit off.
 func TestMySQLTransactionsPairHoweverTheyStart(t *testing.T) {
 	for name, test := range map[string]struct {
 		railsIsReference bool
@@ -508,11 +509,13 @@ func railsOrders(t *testing.T, conn *client.Conn, combined bool) [][]Option[stri
 	return rowsOf(t, orders)
 }
 
-// springOrders reads merchant one's orders in a transaction, as Spring starts one.
+// springOrders reads merchant one's orders in a READ COMMITTED transaction, as Spring starts one.
 func springOrders(t *testing.T, conn *client.Conn) [][]Option[string] {
 	t.Helper()
 	var orders *gomysql.Result
-	for _, statement := range []string{"SET autocommit=0", it.InTestRequest(selectMerchantOneOrders), "COMMIT", "SET autocommit=1"} {
+	for _, statement := range []string{
+		"SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED", "SET autocommit=0", it.InTestRequest(selectMerchantOneOrders), "COMMIT", "SET autocommit=1",
+	} {
 		result, err := conn.Execute(statement)
 		assert.NoError(t, err)
 		if statement == it.InTestRequest(selectMerchantOneOrders) {
@@ -735,6 +738,83 @@ func TestMySQLReferenceConnectionResetEndsItsTransaction(t *testing.T) {
 	executed(t, transaction, it.InTestRequest(selectOrders))
 	executed(t, m.MySQL().ConnectCandidate(), it.InTestRequest(selectOrders))
 	m.ExpectCalls(it.Calls{})
+}
+
+// Turning autocommit back on commits the open transaction, so it pairs with a COMMIT.
+func TestMySQLImplicitCommitsPairWithCommits(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+	for _, statement := range []string{"SET autocommit = 0", it.InTestRequest(selectMerchantOneOrders), "SET autocommit = 1"} {
+		executed(t, reference, statement)
+	}
+	for _, statement := range []string{"SET autocommit = 0", it.InTestRequest(selectMerchantOneOrders), "COMMIT"} {
+		executed(t, candidate, statement)
+	}
+	m.ExpectCalls(it.Calls{})
+}
+
+// Client stacks name savepoints their own way, so savepoints pair by their depth in the transaction.
+func TestMySQLSavepointsPairByDepth(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	inTransaction := func(conn *client.Conn, savepoint string) {
+		for _, statement := range []string{
+			"BEGIN", it.InTestRequest(selectMerchantOneOrders), "SAVEPOINT " + savepoint, it.InTestRequest(selectMerchantOneOrders),
+			"ROLLBACK TO SAVEPOINT " + savepoint, "RELEASE SAVEPOINT " + savepoint, "COMMIT",
+		} {
+			executed(t, conn, statement)
+		}
+	}
+	inTransaction(m.MySQL().ConnectReference(), "active_record_1")
+	inTransaction(m.MySQL().ConnectCandidate(), "sp_1")
+	m.ExpectCalls(it.Calls{})
+}
+
+func TestMySQLCandidateTransactionWithOtherCharacteristicsDiverges(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+	executed(t, reference, "START TRANSACTION READ ONLY")
+	executed(t, reference, it.InTestRequest(selectMerchantOneOrders))
+	executed(t, candidate, "BEGIN")
+
+	_, err := candidate.Execute(it.InTestRequest(selectMerchantOneOrders))
+	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(model.QuarantineReason{
+		Kind:        model.QuarantineDivergent,
+		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+		Differences: []model.Difference{{Path: "$.context.characteristics.readOnly", Change: model.ChangeChanged, Count: 1}},
+	})
+}
+
+// DDL commits the open transaction, which the session does not follow, so the server's report of no
+// transaction quarantines the candidate.
+func TestMySQLSessionThatDisagreesWithTheServerQuarantines(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	reference := m.MySQL().ConnectReference()
+	executed(t, reference, "BEGIN")
+	executed(t, reference, it.InTestRequest(selectMerchantOneOrders))
+	executed(t, reference, it.InTestRequest("CREATE TABLE scratch (id INT)"))
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "CREATE", "session model disagrees with the server"))
+}
+
+// The proxy refuses transaction statements that the database would refuse, with the database's error.
+func TestMySQLCandidateGetsTheDatabasesTransactionErrors(t *testing.T) {
+	for name, statement := range map[string]string{
+		"MissingSavepoint":     "ROLLBACK TO SAVEPOINT missing",
+		"CharacteristicsInUse": "SET TRANSACTION READ ONLY",
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+			executed(t, reference, "BEGIN")
+			executed(t, candidate, "BEGIN")
+
+			_, referenceErr := reference.Execute(statement)
+			_, candidateErr := candidate.Execute(statement)
+			assert.Error(t, referenceErr)
+			assert.EqualError(t, candidateErr, referenceErr.Error())
+			m.ExpectCalls(it.Calls{})
+		})
+	}
 }
 
 func TestMySQLCandidateReplaysTheReferenceDatabaseError(t *testing.T) {

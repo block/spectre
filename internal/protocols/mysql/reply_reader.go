@@ -37,6 +37,8 @@ type replyReader struct {
 	held int
 	// unofferable is set by replies a normaliser cannot hold, such as a local file upload.
 	unofferable bool
+	// status is the server's status once a reply ends with an OK or EOF packet, rather than an error.
+	status Option[uint16]
 }
 
 func newReplyReader(capability uint32) *replyReader {
@@ -46,6 +48,11 @@ func newReplyReader(capability uint32) *replyReader {
 // size is the estimated memory of the rows read so far.
 func (r *replyReader) size() int {
 	return r.held
+}
+
+// finalStatus returns the server's status at the end of a reply that ends with an OK or EOF packet.
+func (r *replyReader) finalStatus() Option[uint16] {
+	return r.status
 }
 
 // offerable reports whether the reply read so far can be offered to the candidate.
@@ -156,6 +163,7 @@ func (r *replyReader) row(payload []byte) (Option[[]normaliser.Reply], error) {
 func (r *replyReader) end(result normaliser.Reply, status uint16) Option[[]normaliser.Reply] {
 	r.results = append(r.results, result)
 	if status&mysql.SERVER_MORE_RESULTS_EXISTS == 0 {
+		r.status = Some(status)
 		return Some(r.results)
 	}
 	r.part, r.rows = firstPacket, normaliser.Rows{}

@@ -8,8 +8,10 @@ import (
 	"go.jetify.com/typeid"
 
 	"github.com/block/spectre/internal/engine"
+	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
+	"github.com/block/spectre/internal/protocols/mysql/session"
 	"github.com/block/spectre/internal/schema"
 )
 
@@ -25,6 +27,9 @@ func TestPairingsAreMySQLPairings(t *testing.T) {
 			Key:   normaliser.Key{Database: "app", Pattern: "SELECT ?, ?", Values: []normaliser.Value{Some("1"), None[string]()}},
 			Opens: true, Transaction: Some(newTransactionID()),
 		},
+		"Context":   {Key: normaliser.Key{Database: "app", Statement: "SELECT 1"}, Context: Some(handshakeContext(map[string]session.Value{}))},
+		"Outcome":   {Key: normaliser.Key{Database: "app"}, Outcome: Some(session.Rollback), Transaction: Some(newTransactionID())},
+		"Savepoint": {Key: normaliser.Key{Database: "app"}, Savepoint: Some(2), Transaction: Some(newTransactionID())},
 	} {
 		t.Run(name, func(t *testing.T) {
 			declared, err := loaded.Type(scripted.Pairing)
@@ -36,61 +41,64 @@ func TestPairingsAreMySQLPairings(t *testing.T) {
 	}
 }
 
-// position is where a statement ran: in which of the connection's transactions, if any.
-type position struct {
-	transaction uint64
-	inside      bool
-}
-
-// A connection's statements start and end transactions as MySQL does, so each statement
-// is told apart from those of the connection's other transactions.
-func TestTransactionsFollowTheConnectionsStatements(t *testing.T) {
+// Statements that end a transaction or change a savepoint pair by what they do, whatever their text.
+func TestTransactionStatementsPairByTheirEffect(t *testing.T) {
+	transaction := Some(session.Transaction(1))
+	key := normaliser.Key{Database: "app", Statement: "COMMIT WORK"}
 	for name, test := range map[string]struct {
-		statements []string
-		expected   []position
+		statement session.Statement
+		route     model.Route
+		by        pairing
 	}{
-		"Autocommit": {
-			statements: []string{"SELECT 1", "UPDATE orders SET label = 'A' WHERE id = 7"},
-			expected:   []position{{0, false}, {0, false}},
+		"Data": {
+			statement: session.Statement{Kind: session.Data, Transaction: transaction},
+			route:     "COMMIT", by: pairing{Key: key},
 		},
-		"BeginAndCommit": {
-			statements: []string{"START TRANSACTION", "SELECT 1", "COMMIT", "SELECT 1", "BEGIN", "SELECT 1", "ROLLBACK"},
-			expected:   []position{{1, false}, {1, true}, {1, true}, {1, false}, {2, false}, {2, true}, {2, true}},
+		"Commit": {
+			statement: session.Statement{Kind: session.Begin, Transaction: transaction, Ends: Some(session.Commit)},
+			route:     commitRoute, by: pairing{Key: normaliser.Key{Database: "app"}, Outcome: Some(session.Commit)},
 		},
-		"BeginCommitsTheOpenTransaction": {
-			statements: []string{"BEGIN", "SELECT 1", "BEGIN", "SELECT 1"},
-			expected:   []position{{1, false}, {1, true}, {2, false}, {2, true}},
+		"Rollback": {
+			statement: session.Statement{Kind: session.End, Transaction: transaction, Ends: Some(session.Rollback)},
+			route:     rollbackRoute, by: pairing{Key: normaliser.Key{Database: "app"}, Outcome: Some(session.Rollback)},
 		},
-		"RollbackToSavepointStaysInside": {
-			statements: []string{"BEGIN", "SAVEPOINT before", "ROLLBACK TO SAVEPOINT before", "SELECT 1", "COMMIT"},
-			expected:   []position{{1, false}, {1, true}, {1, true}, {1, true}, {1, true}},
+		"Savepoint": {
+			statement: session.Statement{Kind: session.Savepoint, Savepoint: Some(session.SavepointChange{Action: session.SetSavepoint, Depth: 2})},
+			route:     savepointRoute, by: pairing{Key: normaliser.Key{Database: "app"}, Savepoint: Some(2)},
 		},
-		// Connector/J turns autocommit off, and every statement after a commit starts the next transaction.
-		"AutocommitOff": {
-			statements: []string{"SET autocommit=0", "SELECT 1", "COMMIT", "SELECT 1", "SET autocommit=1", "SELECT 1"},
-			expected:   []position{{0, false}, {1, true}, {1, true}, {2, true}, {2, true}, {2, false}},
+		"ReleaseSavepoint": {
+			statement: session.Statement{Kind: session.Savepoint, Savepoint: Some(session.SavepointChange{Action: session.ReleaseSavepoint, Depth: 1})},
+			route:     releaseSavepointRoute, by: pairing{Key: normaliser.Key{Database: "app"}, Savepoint: Some(1)},
 		},
-		"AutocommitSpelledOtherwise": {
-			statements: []string{"SET SESSION autocommit = OFF", "SELECT 1", "SET @@autocommit = ON", "SELECT 1"},
-			expected:   []position{{0, false}, {1, true}, {1, true}, {1, false}},
-		},
-		"GlobalAndUserVariablesAreNotTheSessions": {
-			statements: []string{"SET GLOBAL autocommit = 0", "SET @autocommit = 0", "SELECT 1"},
-			expected:   []position{{0, false}, {0, false}, {0, false}},
+		"RollbackToSavepoint": {
+			statement: session.Statement{Kind: session.Savepoint, Savepoint: Some(session.SavepointChange{Action: session.RollbackToSavepoint, Depth: 1})},
+			route:     rollbackToSavepointRoute, by: pairing{Key: normaliser.Key{Database: "app"}, Savepoint: Some(1)},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			parser := normaliser.NewParser()
-			transactions := newTransactions()
-			positions := []position{}
-			for _, statement := range test.statements {
-				transaction, inside, _, err := transactions.next(parser.Parse(statement)[0], None[engine.RequestID]())
-				assert.NoError(t, err)
-				positions = append(positions, position{transaction, inside})
-			}
-			assert.Equal(t, test.expected, positions)
+			route, by := pairedBy(test.statement, "COMMIT", pairing{Key: key})
+			assert.Equal(t, test.route, route)
+			assert.Equal(t, test.by, by)
 		})
 	}
+}
+
+// requestsOf runs statements, which name requests, through a fresh session, and returns the request
+// that each belongs to and whether it failed.
+func requestsOf(t *testing.T, statements []string, named []Option[engine.RequestID]) ([]Option[engine.RequestID], []bool) {
+	t.Helper()
+	parser := normaliser.NewParser()
+	state, tracked := testSession(), &requests{}
+	requests, failed := []Option[engine.RequestID]{}, []bool{}
+	for index, statement := range statements {
+		_, err := state.Execute(parser.Parse(statement)[0], func(statement session.Statement) (normaliser.Reply, error) {
+			requestID, err := tracked.next(statement.Span, named[index])
+			requests, failed = append(requests, requestID), append(failed, err != nil)
+			return normaliser.OK{}, nil
+		})
+		assert.NoError(t, err)
+	}
+	return requests, failed
 }
 
 // A transaction belongs to one request, so its statements that name none, such as a COMMIT
@@ -103,22 +111,22 @@ func TestTransactionsLendTheirRequestToStatementsThatNameNone(t *testing.T) {
 		expected   []Option[engine.RequestID]
 	}{
 		"Autocommit": {
-			statements: []string{"SELECT 1", "SELECT 1"},
+			statements: []string{"SELECT id FROM orders", "SELECT id FROM orders"},
 			named:      []Option[engine.RequestID]{Some(first), None[engine.RequestID]()},
 			expected:   []Option[engine.RequestID]{Some(first), None[engine.RequestID]()},
 		},
 		"CommitTakesTheTransactions": {
-			statements: []string{"BEGIN", "SELECT 1", "COMMIT", "SELECT 1"},
+			statements: []string{"BEGIN", "SELECT id FROM orders", "COMMIT", "SELECT id FROM orders"},
 			named:      []Option[engine.RequestID]{None[engine.RequestID](), Some(first), None[engine.RequestID](), None[engine.RequestID]()},
 			expected:   []Option[engine.RequestID]{None[engine.RequestID](), Some(first), Some(first), None[engine.RequestID]()},
 		},
 		"BeginNamesTheTransactions": {
-			statements: []string{"BEGIN", "SELECT 1", "ROLLBACK"},
+			statements: []string{"BEGIN", "SELECT id FROM orders", "ROLLBACK"},
 			named:      []Option[engine.RequestID]{Some(first), None[engine.RequestID](), None[engine.RequestID]()},
 			expected:   []Option[engine.RequestID]{Some(first), Some(first), Some(first)},
 		},
 		"NextTransactionStartsWithNone": {
-			statements: []string{"BEGIN", "SELECT 1", "COMMIT", "BEGIN", "SELECT 1", "COMMIT"},
+			statements: []string{"BEGIN", "SELECT id FROM orders", "COMMIT", "BEGIN", "SELECT id FROM orders", "COMMIT"},
 			named: []Option[engine.RequestID]{
 				None[engine.RequestID](), Some(first), None[engine.RequestID](),
 				None[engine.RequestID](), None[engine.RequestID](), None[engine.RequestID](),
@@ -129,33 +137,27 @@ func TestTransactionsLendTheirRequestToStatementsThatNameNone(t *testing.T) {
 			},
 		},
 		"StatementsOutsideKeepTheirOwn": {
-			statements: []string{"SELECT 1", "SELECT 2"},
+			statements: []string{"SELECT id FROM orders", "SELECT sku FROM orders"},
 			named:      []Option[engine.RequestID]{Some(first), Some(second)},
 			expected:   []Option[engine.RequestID]{Some(first), Some(second)},
 		},
 		"NextTransactionMayNameAnother": {
-			statements: []string{"BEGIN", "SELECT 1", "COMMIT", "BEGIN", "SELECT 1"},
+			statements: []string{"BEGIN", "SELECT id FROM orders", "COMMIT", "BEGIN", "SELECT id FROM orders"},
 			named: []Option[engine.RequestID]{
 				Some(first), None[engine.RequestID](), None[engine.RequestID](), Some(second), None[engine.RequestID](),
 			},
 			expected: []Option[engine.RequestID]{Some(first), Some(first), Some(first), Some(second), Some(second)},
 		},
 		"AutocommitOff": {
-			statements: []string{"SET autocommit=0", "SELECT 1", "COMMIT", "SELECT 1"},
+			statements: []string{"SET autocommit=0", "SELECT id FROM orders", "COMMIT", "SELECT id FROM orders"},
 			named:      []Option[engine.RequestID]{None[engine.RequestID](), Some(first), None[engine.RequestID](), None[engine.RequestID]()},
 			expected:   []Option[engine.RequestID]{None[engine.RequestID](), Some(first), Some(first), None[engine.RequestID]()},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			parser := normaliser.NewParser()
-			transactions := newTransactions()
-			requests := []Option[engine.RequestID]{}
-			for index, statement := range test.statements {
-				_, _, requestID, err := transactions.next(parser.Parse(statement)[0], test.named[index])
-				assert.NoError(t, err)
-				requests = append(requests, requestID)
-			}
+			requests, failed := requestsOf(t, test.statements, test.named)
 			assert.Equal(t, test.expected, requests)
+			assert.Equal(t, make([]bool, len(test.statements)), failed)
 		})
 	}
 }
@@ -171,38 +173,32 @@ func TestTransactionsThatNameAnotherRequestFail(t *testing.T) {
 		failed     []bool
 	}{
 		"Statement": {
-			statements: []string{"BEGIN", "SELECT 1", "SELECT 2", "COMMIT"},
+			statements: []string{"BEGIN", "SELECT id FROM orders", "SELECT sku FROM orders", "COMMIT"},
 			named:      []Option[engine.RequestID]{Some(first), Some(second), None[engine.RequestID](), None[engine.RequestID]()},
 			expected:   []Option[engine.RequestID]{Some(first), None[engine.RequestID](), Some(first), Some(first)},
 			failed:     []bool{false, true, false, false},
 		},
 		"Commit": {
-			statements: []string{"BEGIN", "SELECT 1", "COMMIT"},
+			statements: []string{"BEGIN", "SELECT id FROM orders", "COMMIT"},
 			named:      []Option[engine.RequestID]{None[engine.RequestID](), Some(first), Some(second)},
 			expected:   []Option[engine.RequestID]{None[engine.RequestID](), Some(first), None[engine.RequestID]()},
 			failed:     []bool{false, false, true},
 		},
 		"AutocommitOff": {
-			statements: []string{"SET autocommit=0", "SELECT 1", "SELECT 2"},
+			statements: []string{"SET autocommit=0", "SELECT id FROM orders", "SELECT sku FROM orders"},
 			named:      []Option[engine.RequestID]{None[engine.RequestID](), Some(first), Some(second)},
 			expected:   []Option[engine.RequestID]{None[engine.RequestID](), Some(first), None[engine.RequestID]()},
 			failed:     []bool{false, false, true},
 		},
 		"SameRequest": {
-			statements: []string{"BEGIN", "SELECT 1", "COMMIT"},
+			statements: []string{"BEGIN", "SELECT id FROM orders", "COMMIT"},
 			named:      []Option[engine.RequestID]{Some(first), Some(first), Some(first)},
 			expected:   []Option[engine.RequestID]{Some(first), Some(first), Some(first)},
 			failed:     []bool{false, false, false},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			parser := normaliser.NewParser()
-			transactions := newTransactions()
-			requests, failed := []Option[engine.RequestID]{}, []bool{}
-			for index, statement := range test.statements {
-				_, _, requestID, err := transactions.next(parser.Parse(statement)[0], test.named[index])
-				requests, failed = append(requests, requestID), append(failed, err != nil)
-			}
+			requests, failed := requestsOf(t, test.statements, test.named)
 			assert.Equal(t, test.expected, requests)
 			assert.Equal(t, test.failed, failed)
 		})

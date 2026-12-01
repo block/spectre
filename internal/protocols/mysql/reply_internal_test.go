@@ -164,9 +164,11 @@ func TestRepliesBeyondTheBudgetQuarantineAndReturnIt(t *testing.T) {
 func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testing.T) {
 	inProcedure := normaliser.Rows{Columns: items.Columns}
 	for name, test := range map[string]struct {
-		command  byte
-		text     string
-		results  []normaliser.Reply
+		command byte
+		text    string
+		results []normaliser.Reply
+		// opens is whether the command leaves a transaction open.
+		opens    bool
 		expected Option[model.QuarantineReason]
 	}{
 		"NoRequest": {
@@ -198,10 +200,15 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 			expected: Some(egressReason(model.QuarantinePairing, "SET", "reference statement carries no SPECTRE request ID")),
 		},
 		"SettingsRead": {command: mysql.COM_QUERY, text: "SELECT @@session.transaction_isolation AS isolation, 1", expected: None[model.QuarantineReason]()},
-		"Begin":        {command: mysql.COM_QUERY, text: "BEGIN", results: []normaliser.Reply{normaliser.OK{}}, expected: None[model.QuarantineReason]()},
+		"Begin":        {command: mysql.COM_QUERY, text: "BEGIN", results: []normaliser.Reply{normaliser.OK{}}, opens: true, expected: None[model.QuarantineReason]()},
 		"IsolatedBegin": {
 			command: mysql.COM_QUERY, text: "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;\nBEGIN",
-			results: []normaliser.Reply{normaliser.OK{}, normaliser.OK{}}, expected: None[model.QuarantineReason](),
+			results: []normaliser.Reply{normaliser.OK{}, normaliser.OK{}}, opens: true, expected: None[model.QuarantineReason](),
+		},
+		// The server reports no transaction after BEGIN, so the session model is wrong.
+		"ServerDisagrees": {
+			command: mysql.COM_QUERY, text: "BEGIN", results: []normaliser.Reply{normaliser.OK{}},
+			expected: Some(egressReason(model.QuarantineUnable, "START", "session model disagrees with the server")),
 		},
 		"CommitOfNoTransaction": {command: mysql.COM_QUERY, text: "COMMIT", results: []normaliser.Reply{normaliser.OK{}}, expected: None[model.QuarantineReason]()},
 		"Use":                   {command: mysql.COM_QUERY, text: "USE shop", results: []normaliser.Reply{normaliser.OK{}}, expected: None[model.QuarantineReason]()},
@@ -214,8 +221,8 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 		"Rollback": {command: mysql.COM_QUERY, text: "ROLLBACK", results: []normaliser.Reply{normaliser.OK{}}, expected: None[model.QuarantineReason]()},
 		// Drivers start transactions themselves, so they carry no request ID.
 		"StartTransaction": {
-			command: mysql.COM_QUERY, text: "START TRANSACTION READ ONLY", results: []normaliser.Reply{normaliser.OK{}},
-			expected: None[model.QuarantineReason](),
+			command: mysql.COM_QUERY, text: "START TRANSACTION READ ONLY", results: []normaliser.Reply{normaliser.OK{Status: mysql.SERVER_STATUS_IN_TRANS_READONLY}},
+			opens: true, expected: None[model.QuarantineReason](),
 		},
 		"SetAndOther": {
 			command: mysql.COM_QUERY, text: "SET @mark = 1; SELECT id, sku FROM items",
@@ -236,8 +243,12 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 				results = []normaliser.Reply{items}
 			}
 
+			status := outsideTransaction
+			if test.opens {
+				status = inTransaction
+			}
 			observer.sent(append([]byte{test.command}, test.text...), true)
-			receive(observer, resultsOf(results))
+			receive(observer, resultsOf(results, status))
 			reason := None[model.QuarantineReason]()
 			if quarantine, ok := server.candidates.QuarantineStatus().Get(); ok {
 				reason = Some(quarantine.Reason)
@@ -255,25 +266,30 @@ func TestReferenceTransactionsPairByTheirRequest(t *testing.T) {
 	named := " /* " + requestID.String() + " */"
 	other := " /* " + typeid.Must(typeid.New[engine.RequestID]()).String() + " */"
 	for name, test := range map[string]struct {
-		statements         []string
+		statements []string
+		// statuses are the server's transaction state after each statement.
+		statuses           []uint16
 		expectedRequests   []Option[engine.RequestID]
 		expectedQuarantine Option[model.QuarantineReason]
 	}{
-		"EmptyCommit":   {statements: []string{"BEGIN", "COMMIT"}},
-		"EmptyRollback": {statements: []string{"START TRANSACTION", "ROLLBACK"}},
+		"EmptyCommit":   {statements: []string{"BEGIN", "COMMIT"}, statuses: []uint16{inTransaction, outsideTransaction}},
+		"EmptyRollback": {statements: []string{"START TRANSACTION", "ROLLBACK"}, statuses: []uint16{inTransaction, outsideTransaction}},
 		"EmptyAutocommitOff": {
-			statements: []string{"SET autocommit = 0", "SET @mark = 1", "COMMIT"},
+			statements: []string{"SET autocommit = 0", "SET @mark = 1", "COMMIT"}, statuses: []uint16{0, 0, 0},
 		},
 		"Commit": {
 			statements:       []string{"BEGIN", "SELECT id, sku FROM items" + named, "COMMIT"},
+			statuses:         []uint16{inTransaction, inTransaction, outsideTransaction},
 			expectedRequests: []Option[engine.RequestID]{Some(requestID), Some(requestID)},
 		},
-		"RollbackToSavepoint": {
-			statements:         []string{"BEGIN", "ROLLBACK TO SAVEPOINT mark"},
-			expectedQuarantine: Some(egressReason(model.QuarantinePairing, "ROLLBACK", "reference statement carries no SPECTRE request ID")),
+		"Savepoint": {
+			statements:         []string{"BEGIN", "SAVEPOINT mark"},
+			statuses:           []uint16{inTransaction, inTransaction},
+			expectedQuarantine: Some(egressReason(model.QuarantinePairing, "SAVEPOINT", "reference statement carries no SPECTRE request ID")),
 		},
 		"SetOfAnotherRequest": {
 			statements:         []string{"BEGIN", "SELECT id, sku FROM items" + named, "SET @mark = 1" + other},
+			statuses:           []uint16{inTransaction, inTransaction, inTransaction},
 			expectedRequests:   []Option[engine.RequestID]{Some(requestID)},
 			expectedQuarantine: Some(egressReason(model.QuarantinePairing, "SET", "transaction carries conflicting SPECTRE request IDs")),
 		},
@@ -284,11 +300,11 @@ func TestReferenceTransactionsPairByTheirRequest(t *testing.T) {
 			server.reference = reference
 			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 
-			for _, statement := range test.statements {
+			for index, statement := range test.statements {
 				observer.sent(append([]byte{mysql.COM_QUERY}, statement...), true)
-				reply := frame(1, ok(0, 0, mysql.SERVER_STATUS_IN_TRANS, 0))
+				reply := frame(1, ok(0, 0, test.statuses[index], 0))
 				if strings.HasPrefix(statement, "SELECT") {
-					reply = packetsOf(items, mysql.SERVER_STATUS_IN_TRANS, true)
+					reply = packetsOf(items, test.statuses[index], true)
 				}
 				receive(observer, reply)
 			}
@@ -308,17 +324,21 @@ func TestReferenceTransactionsPairByTheirRequest(t *testing.T) {
 func TestConnectionResetsEndTheTransactionsRequest(t *testing.T) {
 	requestID := typeid.Must(typeid.New[engine.RequestID]())
 	for name, test := range map[string]struct {
-		reply              []byte
+		reply []byte
+		// status is the server's transaction state after the reset.
+		status             uint16
 		expectedRequests   []Option[engine.RequestID]
 		expectedQuarantine Option[model.QuarantineReason]
 	}{
 		"Accepted": {
-			reply:              frame(1, ok(0, 0, mysql.SERVER_STATUS_AUTOCOMMIT, 0)),
+			reply:              frame(1, ok(0, 0, outsideTransaction, 0)),
+			status:             outsideTransaction,
 			expectedRequests:   []Option[engine.RequestID]{Some(requestID)},
 			expectedQuarantine: Some(egressReason(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID")),
 		},
 		"Refused": {
 			reply:              frame(1, errorPayload(mysql.NewError(mysql.ER_UNKNOWN_ERROR, "refused"))),
+			status:             inTransaction,
 			expectedRequests:   []Option[engine.RequestID]{Some(requestID), Some(requestID)},
 			expectedQuarantine: None[model.QuarantineReason](),
 		},
@@ -331,13 +351,13 @@ func TestConnectionResetsEndTheTransactionsRequest(t *testing.T) {
 			named := " /* " + requestID.String() + " */"
 
 			observer.sent(append([]byte{mysql.COM_QUERY}, "BEGIN"+named...), true)
-			receive(observer, frame(1, ok(0, 0, mysql.SERVER_STATUS_IN_TRANS, 0)))
+			receive(observer, frame(1, ok(0, 0, inTransaction, 0)))
 			observer.sent(append([]byte{mysql.COM_QUERY}, "SELECT id, sku FROM items"+named...), true)
-			receive(observer, packetsOf(items, mysql.SERVER_STATUS_IN_TRANS, true))
+			receive(observer, packetsOf(items, inTransaction, true))
 			observer.sent([]byte{mysql.COM_RESET_CONNECTION}, true)
 			receive(observer, test.reply)
 			observer.sent(append([]byte{mysql.COM_QUERY}, "SELECT id, sku FROM items"...), true)
-			receive(observer, packetsOf(items, 0, true))
+			receive(observer, packetsOf(items, test.status, true))
 
 			assert.Equal(t, test.expectedRequests, reference.requests)
 			reason := None[model.QuarantineReason]()
@@ -380,7 +400,7 @@ func TestStatementsOfACommandOfferTheirOwnResults(t *testing.T) {
 	}
 
 	offered := []scopedUnit{}
-	observer.units(sent, Some([]normaliser.Reply{items, normaliser.OK{}, failure}), func(_ context.Context, units []scopedUnit) {
+	observer.units(sent, Some([]normaliser.Reply{items, normaliser.OK{}, failure}), None[uint16](), func(_ context.Context, units []scopedUnit) {
 		offered = units
 	})()
 
@@ -401,15 +421,21 @@ func TestStatementsOfACommandOfferTheirOwnResults(t *testing.T) {
 	assert.False(t, server.candidates.QuarantineStatus().Ok())
 }
 
-// resultsOf encodes the results of a command's statements, each but the last saying more follow.
-func resultsOf(results []normaliser.Reply) []byte {
+// The server's transaction state with autocommit on, outside and inside a transaction.
+const (
+	outsideTransaction = mysql.SERVER_STATUS_AUTOCOMMIT
+	inTransaction      = mysql.SERVER_STATUS_AUTOCOMMIT | mysql.SERVER_STATUS_IN_TRANS
+)
+
+// resultsOf encodes the results of a command's statements under status, each but the last saying more follow.
+func resultsOf(results []normaliser.Reply, status uint16) []byte {
 	stream := []byte{}
 	for index, result := range results {
-		status := uint16(0)
+		flags := status
 		if index < len(results)-1 {
-			status = mysql.SERVER_MORE_RESULTS_EXISTS
+			flags |= mysql.SERVER_MORE_RESULTS_EXISTS
 		}
-		stream = append(stream, packetsOf(result, status, true)...)
+		stream = append(stream, packetsOf(result, flags, true)...)
 	}
 	return stream
 }
@@ -563,9 +589,12 @@ func frame(sequence uint8, payload []byte) []byte {
 	return append(header, payload...)
 }
 
-// testSession is a connection's session on a server that has none of the compared settings.
+// testSession is a connection's session on a server that has only the transaction settings, none compared.
 func testSession() *session.Session {
-	return session.New(session.NewDefaults(nil, nil), mysql.DEFAULT_COLLATION_ID)
+	return session.New(session.NewDefaults(map[string]Option[string]{
+		"autocommit": Some("ON"), "completion_type": Some("NO_CHAIN"), "transaction_isolation": Some("REPEATABLE-READ"),
+		"transaction_read_only": Some("OFF"),
+	}, nil), mysql.DEFAULT_COLLATION_ID)
 }
 
 // handshakeContext is the context of a statement on a testSession, with user variables.
@@ -575,6 +604,7 @@ func handshakeContext(variables map[string]session.Value) session.Context {
 			"character_set_client": session.Text("utf8mb4"), "character_set_connection": session.Text("utf8mb4"),
 			"character_set_results": session.Text("utf8mb4"), "collation_connection": session.Text("utf8mb4_0900_ai_ci"),
 		},
-		Variables: variables,
+		Variables:       variables,
+		Characteristics: session.Characteristics{Isolation: session.RepeatableRead},
 	}
 }

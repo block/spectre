@@ -102,7 +102,7 @@ func (o *observer) received(data []byte) (offer Option[func()]) {
 		}
 		if !o.hold(reader.size() + o.framer.pending()) {
 			o.stop()
-			return Some(o.units(o.pending, None[[]normaliser.Reply](), func(ctx context.Context, units []scopedUnit) {
+			return Some(o.units(o.pending, None[[]normaliser.Reply](), None[uint16](), func(ctx context.Context, units []scopedUnit) {
 				o.server.exceed(ctx, units)
 			}))
 		}
@@ -117,7 +117,7 @@ func (o *observer) received(data []byte) (offer Option[func()]) {
 		held := o.held
 		o.held = 0
 		o.stop()
-		return Some(o.units(o.pending, Some(finished), func(ctx context.Context, units []scopedUnit) {
+		return Some(o.units(o.pending, Some(finished), reader.finalStatus(), func(ctx context.Context, units []scopedUnit) {
 			o.server.release(held)
 			o.server.offer(ctx, units)
 		}))
@@ -150,9 +150,9 @@ func (o *observer) stop() {
 	o.reading, o.framer, o.held = None[*replyReader](), newFramer(), 0
 }
 
-// units returns what turns a finished command into units for use, queued once the reference has the
-// reply so normalising never delays it. Without results, as beyond the budget, statements offer empty rows.
-func (o *observer) units(sent sentCommand, results Option[[]normaliser.Reply],
+// units returns what turns a finished command into units for use, queued so normalising never delays the reply.
+// Without results, statements offer empty rows. The reply's final status checks the session's transaction state.
+func (o *observer) units(sent sentCommand, results Option[[]normaliser.Reply], status Option[uint16],
 	use func(ctx context.Context, units []scopedUnit),
 ) (deliver func()) {
 	return func() {
@@ -166,15 +166,30 @@ func (o *observer) units(sent sentCommand, results Option[[]normaliser.Reply],
 		if !ranInOrder(commands, replies) {
 			// The results are not one for each statement that ran, such as those of a procedure.
 			o.followCommands(commands, named, malformed)
+			o.check(status, unsupportedRoute)
 			use(o.ctx, nil)
 			return
 		}
-		units := []scopedUnit{}
+		units, route := []scopedUnit{}, unsupportedRoute
 		for index, reply := range replies {
-			units = append(units, o.statementUnits(commands[index], reply, named, malformed)...)
+			var offered []scopedUnit
+			offered, route = o.statementUnits(commands[index], reply, named, malformed)
+			units = append(units, offered...)
 		}
+		o.check(status, route)
 		use(o.ctx, units)
 	}
+}
+
+// check compares the session's transaction state with the server's, which the status flags of a reply
+// report. Statements that the session does not follow, such as DDL, change it unseen.
+func (o *observer) check(status Option[uint16], route model.Route) {
+	flags, ok := status.Get()
+	if !ok || o.state.Agrees(flags) {
+		return
+	}
+	logger.FromContext(o.ctx).WarnContext(o.ctx, "MySQL session model disagrees with the server", "event", logger.EventCorrelation, "route", route)
+	o.server.unable(o.ctx, route, "session model disagrees with the server")
 }
 
 // ranInOrder reports whether replies are the results of the statements that ran: each statement's
@@ -190,34 +205,31 @@ func ranInOrder(commands []normaliser.Command, replies []normaliser.Reply) bool 
 	return failed
 }
 
-// reset forgets the connection's transaction and returns its session to a fresh one's, once the
-// database has reset the connection.
+// reset returns the connection's session to a fresh one's, once the database has reset the connection.
 func (o *observer) reset() {
-	o.transactions.reset()
 	o.state.Reset()
 }
 
 // statementUnits runs one statement through the connection's session with its result, and returns the
-// units it offers, if it is paired.
+// units it offers, if it is paired, and its route.
 func (o *observer) statementUnits(command normaliser.Command, reply normaliser.Reply, named Option[engine.RequestID],
 	malformed Option[error],
-) []scopedUnit {
-	var units []scopedUnit
+) (units []scopedUnit, route model.Route) {
 	//nolint:errcheck // run never fails, so neither does Execute.
 	_, _ = o.state.Execute(command, func(statement session.Statement) (normaliser.Reply, error) {
-		units = o.offered(command, statement, reply, named, malformed)
+		units, route = o.offered(command, statement, reply, named, malformed)
 		return reply, nil
 	})
-	return units
+	return units, route
 }
 
-// offered returns the units that one statement and its result offer, if it is paired.
+// offered returns the units that one statement and its result offer, if it is paired, and its route.
 func (o *observer) offered(command normaliser.Command, statement session.Statement, reply normaliser.Reply,
 	named Option[engine.RequestID], malformed Option[error],
-) []scopedUnit {
+) ([]scopedUnit, model.Route) {
 	route, pairs := unsupportedRoute, false
-	requestID, units, conflict := o.transactions.scope(command, named, func(inside bool, requestID Option[engine.RequestID]) []normaliser.Unit {
-		pairs = statement.Kind.Paired(inside, requestID)
+	requestID, units, conflict := o.transactions.scope(statement.Span, named, func(requestID Option[engine.RequestID]) []normaliser.Unit {
+		pairs = statement.Paired(requestID)
 		units, err := o.session.Reference(o.ctx, command, reply)
 		if err != nil {
 			logger.FromContext(o.ctx).WarnContext(o.ctx, "Reference command is not offered", "event", logger.EventCorrelation, "reason", err)
@@ -236,22 +248,22 @@ func (o *observer) offered(command normaliser.Command, statement session.Stateme
 	unknown, isUnknown := statement.Unknown.Get()
 	switch {
 	case o.invalid(malformed, conflict, route):
-		return nil
+		return nil, route
 	case statement.Kind == session.Unsupported:
 		o.server.unable(o.ctx, unsupportedRoute, statement.Unsupported)
-		return nil
+		return nil, route
 	case !pairs:
-		return nil
+		return nil, route
 	case isUnknown:
 		o.server.unable(o.ctx, route, unknown.String())
-		return nil
+		return nil, route
 	case !o.pairs(requestID, route):
-		return nil
+		return nil, route
 	}
 	for index := range units {
-		units[index].pairing.Context = statement.Context
+		units[index].Route, units[index].pairing = pairedBy(statement, units[index].Route, units[index].pairing)
 	}
-	return units
+	return units, route
 }
 
 // follow returns what follows a command whose reply is not offered through the connection's transactions.
@@ -268,12 +280,12 @@ func (o *observer) followCommands(commands []normaliser.Command, named Option[en
 	for _, command := range commands {
 		//nolint:errcheck // run never fails, so neither does Execute.
 		_, _ = o.state.Execute(command, func(statement session.Statement) (normaliser.Reply, error) {
-			requestID, inside, conflict := o.transactions.follow(command, named)
+			requestID, conflict := o.transactions.follow(statement.Span, named)
 			switch {
 			case o.invalid(malformed, conflict, unsupportedRoute):
 			case statement.Kind == session.Unsupported:
 				o.server.unable(o.ctx, unsupportedRoute, statement.Unsupported)
-			case statement.Kind.Paired(inside, requestID):
+			case statement.Paired(requestID):
 				o.pairs(requestID, unsupportedRoute)
 			}
 			return normaliser.OK{}, nil

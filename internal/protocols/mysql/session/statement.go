@@ -5,7 +5,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
 
-	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 )
 
@@ -16,75 +15,111 @@ type Kind int
 const (
 	// Data reads or changes the database, and is always paired.
 	Data Kind = iota
-	// Setting changes the session's settings, variables or default database, and is never paired.
+	// Setting changes the session's settings, variables or default database. It is paired only as the
+	// commit of a transaction that turning autocommit on ends.
 	Setting
 	// SettingsRead only reads settings, which each client stack reads its own way, so it is never paired.
 	SettingsRead
-	// Begin starts a transaction, which client stacks start in different ways, so it is never paired.
+	// Begin starts a transaction, which client stacks start in different ways. It is paired only as the
+	// commit of a transaction that it ends.
 	Begin
-	// End commits or rolls back, and is paired when it ends a transaction of a request. Drivers end
-	// transactions themselves, so one that ends a transaction in which no statement named a request needs none.
+	// End commits or rolls back, and is paired by its outcome when it ends a transaction.
 	End
-	// Savepoint sets, releases or rolls back to a savepoint, and is paired inside a transaction.
+	// Savepoint sets, releases or rolls back to a savepoint, and is paired by the savepoint's depth.
 	Savepoint
 	// Unsupported quarantines the candidate.
 	Unsupported
 )
 
-// classify returns what a command does to its connection, and why it is unsupported if it is.
-func classify(command normaliser.Command) (kind Kind, unsupported string) {
-	switch command := command.(type) {
-	case normaliser.UseDatabase:
-		return Setting, ""
-	case normaliser.UnparsedQuery:
-		return Data, ""
-	case normaliser.Query:
-		return classifyStatement(command.Statement)
-	}
-	return Data, ""
+// classified is what a statement does to its connection, before the session's state is known.
+type classified struct {
+	kind Kind
+	// unsupported is why the proxy cannot follow an Unsupported statement.
+	unsupported string
+	control     Option[control]
 }
 
-func classifyStatement(statement ast.StmtNode) (kind Kind, unsupported string) {
-	switch statement := statement.(type) {
+// classify returns what a command does to its connection.
+func classify(command normaliser.Command) classified {
+	switch command := command.(type) {
+	case normaliser.UseDatabase:
+		return classified{kind: Setting}
+	case normaliser.UnparsedQuery:
+		// The parser rejects some transaction statements, such as BEGIN WORK.
+		if read, ok := readControl(command.SQL); ok {
+			return controlled(read)
+		}
+		return classified{kind: Data}
+	case normaliser.Query:
+		return classifyStatement(command)
+	}
+	return classified{kind: Data}
+}
+
+func classifyStatement(query normaliser.Query) classified {
+	switch statement := query.Statement.(type) {
 	case *ast.UseStmt:
-		return Setting, ""
+		return classified{kind: Setting}
 	case *ast.SetStmt:
 		for _, variable := range statement.Variables {
 			// A global setting changes the server, not the session, so it is paired as any other change.
 			if variable.IsGlobal || variable.IsInstance {
-				return Data, ""
+				return classified{kind: Data}
 			}
 		}
-		return Setting, ""
+		return classified{kind: Setting}
 	case *ast.SelectStmt:
 		if readsSettings(statement) {
-			return SettingsRead, ""
+			return classified{kind: SettingsRead}
 		}
 	case *ast.ShowStmt:
 		if statement.Tp == ast.ShowVariables {
-			return Unsupported, "SHOW VARIABLES is not supported"
+			return classified{kind: Unsupported, unsupported: "SHOW VARIABLES is not supported"}
 		}
-	case *ast.BeginStmt:
-		return Begin, ""
-	case *ast.CommitStmt:
-		if statement.CompletionType != ast.CompletionTypeDefault {
-			return Unsupported, "COMMIT AND CHAIN and COMMIT RELEASE are not supported"
+	case *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SavepointStmt, *ast.ReleaseSavepointStmt:
+		if read, ok := readControl(query.SQL); ok {
+			return controlled(read)
 		}
-		return End, ""
-	case *ast.RollbackStmt:
-		switch {
-		case statement.CompletionType != ast.CompletionTypeDefault:
-			return Unsupported, "ROLLBACK AND CHAIN and ROLLBACK RELEASE are not supported"
-		case statement.SavepointName != "":
-			return Savepoint, ""
-		}
-		return End, ""
-	case *ast.SavepointStmt, *ast.ReleaseSavepointStmt:
-		return Savepoint, ""
+		return classified{kind: Unsupported, unsupported: "the transaction statement is not supported"}
 	case *ast.PrepareStmt, *ast.ExecuteStmt, *ast.DeallocateStmt:
-		return Unsupported, "prepared statements are not supported"
+		return classified{kind: Unsupported, unsupported: "prepared statements are not supported"}
 	}
-	return Data, ""
+	return classified{kind: Data}
+}
+
+// controlled classifies a transaction statement.
+func controlled(read control) classified {
+	switch read := read.(type) {
+	case begin:
+		return classified{kind: Begin, control: Some[control](read)}
+	case end:
+		if read.Chained {
+			return classified{kind: Unsupported, unsupported: "AND CHAIN and RELEASE are not supported"}
+		}
+		return classified{kind: End, control: Some[control](read)}
+	case savepointControl:
+		return classified{kind: Savepoint, control: Some[control](read)}
+	}
+	return classified{kind: Data}
+}
+
+// touchesTables reports whether a data statement may read or change a table, and so start a transaction
+// when autocommit is off. The server's status flags catch statements it misjudges.
+func touchesTables(command normaliser.Command) bool {
+	query, ok := command.(normaliser.Query)
+	if !ok {
+		return true
+	}
+	switch statement := query.Statement.(type) {
+	case *ast.SelectStmt:
+		return statement.From != nil
+	case ast.DDLNode:
+		// DDL commits implicitly, so it leaves no transaction open.
+		return false
+	case *ast.SetStmt, *ast.ShowStmt, *ast.DoStmt:
+		return false
+	}
+	return true
 }
 
 // readsSettings reports whether a SELECT reads only system variables and constants, from no table,
@@ -107,19 +142,4 @@ func readsSettings(selection *ast.SelectStmt) (reads bool) {
 		}
 	}
 	return true
-}
-
-// Paired reports whether a statement of the kind is paired, given whether it runs inside a transaction
-// and the request it belongs to.
-func (k Kind) Paired(inside bool, requestID Option[engine.RequestID]) bool {
-	switch k {
-	case Data:
-		return true
-	case End:
-		return inside && requestID.Ok()
-	case Savepoint:
-		return inside
-	case Setting, SettingsRead, Begin, Unsupported:
-	}
-	return false
 }

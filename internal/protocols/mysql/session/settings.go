@@ -57,6 +57,10 @@ type setting struct {
 type table struct {
 	// compared settings change what a statement does. Those missing are unknown when set, unless ignored.
 	compared map[string]setting
+	// transactional settings decide where transactions start and end, and what they run with.
+	transactional map[string]setting
+	// aliases are the names the parser gives transaction settings in SET TRANSACTION.
+	aliases map[string]string
 	// ignored settings change nothing a statement returns, or change with every statement.
 	ignored map[string]bool
 	// handshake settings take the handshake collation's values, and DEFAULT gives them the global values.
@@ -70,7 +74,18 @@ type table struct {
 
 func newTable() *table {
 	return &table{
-		compared:  comparedSettings(),
+		compared: comparedSettings(),
+		transactional: map[string]setting{
+			autocommit:     {kind: boolean},
+			completionType: {kind: enum, values: []string{"NO_CHAIN", "CHAIN", "RELEASE"}},
+			transactionIsolation: {kind: enum, values: []string{
+				string(ReadUncommitted), string(ReadCommitted), string(RepeatableRead), string(Serializable),
+			}},
+			transactionReadOnly: {kind: boolean},
+		},
+		aliases: map[string]string{
+			"tx_isolation": transactionIsolation, "tx_read_only": transactionReadOnly, "tx_isolation_one_shot": transactionIsolation,
+		},
 		ignored:   ignoredSettings(),
 		handshake: []string{characterSetClient, characterSetConnection, characterSetResults, collationConnection},
 		modes: []SQLMode{
@@ -177,12 +192,8 @@ func ignoredSettings() map[string]bool {
 		"rand_seed2": true, "statement_id": true, "timestamp": true, "warning_count": true,
 		// The database's collation follows the default database, which is part of every statement's key.
 		"character_set_database": true, "collation_database": true,
-		// Transaction settings.
-		"autocommit": true, "completion_type": true, "group_replication_consistency": true, "innodb_table_locks": true,
-		"transaction_allow_batching": true, "transaction_isolation": true, "transaction_read_only": true,
-		"tx_isolation": true, "tx_read_only": true,
-		// The parser names the isolation level of SET TRANSACTION without a scope this way.
-		"tx_isolation_one_shot": true,
+		// Transaction settings that change neither where transactions start and end nor what they run with.
+		"group_replication_consistency": true, "innodb_table_locks": true, "transaction_allow_batching": true,
 	}
 }
 
@@ -191,14 +202,41 @@ func (t *table) comparedNames() []string {
 	return slices.Collect(maps.Keys(t.compared))
 }
 
+// followedNames returns the names of the settings that the session keeps the values of.
+func (t *table) followedNames() []string {
+	return append(t.comparedNames(), slices.Collect(maps.Keys(t.transactional))...)
+}
+
+// canonical returns the name of a setting that the parser may name otherwise.
+func (t *table) canonical(name string) string {
+	if canonical, ok := t.aliases[name]; ok {
+		return canonical
+	}
+	return name
+}
+
+func (t *table) isTransactional(name string) bool {
+	_, ok := t.transactional[name]
+	return ok
+}
+
+// rule returns how the session follows a setting whose value it keeps.
+func (t *table) rule(name string) (setting, bool) {
+	if how, ok := t.compared[name]; ok {
+		return how, true
+	}
+	how, ok := t.transactional[name]
+	return how, ok
+}
+
 // handshakeSettings returns the settings that a handshake sets.
 func (t *table) handshakeSettings() []string {
 	return t.handshake
 }
 
-// listed reports whether a setting is one of the compared settings.
+// listed reports whether the session keeps a setting's value.
 func (t *table) listed(name string) (listed bool) {
-	_, listed = t.compared[name]
+	_, listed = t.rule(name)
 	return listed
 }
 
@@ -209,7 +247,7 @@ func (t *table) followed(name string) bool {
 
 // shown returns the value of a setting that SHOW VARIABLES lists as text. SHOW lists NULL as empty.
 func (t *table) shown(name string, value Option[string]) (SettingValue, error) {
-	how := t.compared[name]
+	how, _ := t.rule(name)
 	listed, present := value.Get()
 	switch {
 	case how.nullable && listed == "":
@@ -223,7 +261,7 @@ func (t *table) shown(name string, value Option[string]) (SettingValue, error) {
 // setting returns the value that a compared setting takes from an SQL value, as the server converts it.
 // Errors never quote the value.
 func (t *table) setting(name string, value Value) (SettingValue, error) {
-	how, listed := t.compared[name]
+	how, listed := t.rule(name)
 	if !listed {
 		return nil, errors.Errorf("%s is not a setting SPECTRE compares", name)
 	}

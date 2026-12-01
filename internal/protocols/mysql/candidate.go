@@ -169,7 +169,7 @@ func (c *candidateConn) run(command normaliser.Command, statement session.Statem
 			saved.Release()
 		}
 	}()
-	if conflict := c.transactions.next(command, named); conflict != nil {
+	if conflict := c.transactions.next(statement.Span, named); conflict != nil {
 		malformed = Some(conflict)
 	}
 	refused := None[error]()
@@ -178,7 +178,11 @@ func (c *candidateConn) run(command normaliser.Command, statement session.Statem
 			c.server.unpaired(ctx, route, invalid)
 			return nil, errors.WithStack(invalid)
 		}
-		if !statement.Kind.Paired(c.transactions.inTransaction(), c.transactions.requestID()) {
+		if fails, ok := statement.Fails.Get(); ok {
+			// The database would refuse the statement, as the reference's refused it.
+			return fails, nil
+		}
+		if !statement.Paired(c.transactions.requestID()) {
 			// The reference's unpaired statements are never offered, so the proxy accepts the candidate's.
 			return normaliser.OK{}, nil
 		}
@@ -187,8 +191,7 @@ func (c *candidateConn) run(command normaliser.Command, statement session.Statem
 			refused = Some(refusal(unknown.String()))
 			return nil, errors.New(unknown.String())
 		}
-		by := c.transactions.key(key)
-		by.Context = statement.Context
+		route, by := pairedBy(statement, route, c.transactions.key(key))
 		saved, err := c.server.claim(ctx, &claimed, c.transactions.requestID(), route, by)
 		if err != nil {
 			return nil, err

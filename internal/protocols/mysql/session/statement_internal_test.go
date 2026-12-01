@@ -40,74 +40,74 @@ func TestStatementsAreClassifiedByWhatTheyDoToTheConnection(t *testing.T) {
 			statement: "/* mysql-connector-j-9.7.0 */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client",
 			kind:      SettingsRead,
 		},
-		"ReadSettingAndConstant":  {statement: "SELECT @@FOREIGN_KEY_CHECKS, 1, 'a', NULL", kind: SettingsRead},
-		"ReadConstant":            {statement: "SELECT 1", kind: SettingsRead},
-		"ReadSettingFromDual":     {statement: "SELECT @@sql_mode FROM DUAL", kind: SettingsRead},
-		"ReadUserVariable":        {statement: "SELECT @mark", kind: Data},
-		"AssignUserVariable":      {statement: "SELECT @mark := 1", kind: Data},
-		"ReadFunction":            {statement: "SELECT LAST_INSERT_ID()", kind: Data},
-		"ReadSettingFromTable":    {statement: "SELECT @@sql_mode FROM orders", kind: Data},
-		"ReadSettingIntoVariable": {statement: "SELECT @@sql_mode INTO @mode", kind: Data},
-		"ReadSettingWhere":        {statement: "SELECT @@sql_mode WHERE 1 = 1", kind: Data},
-		"ReadSettingsInUnion":     {statement: "SELECT @@sql_mode UNION SELECT @@time_zone", kind: Data},
-		"ReadSubquery":            {statement: "SELECT (SELECT 1)", kind: Data},
-		"ShowVariables":           {statement: "SHOW VARIABLES LIKE 'sql_mode'", kind: Unsupported, unsupported: "SHOW VARIABLES is not supported"},
-		"Begin":                   {statement: "BEGIN", kind: Begin},
-		"StartTransaction":        {statement: "START TRANSACTION READ ONLY", kind: Begin},
-		"Commit":                  {statement: "COMMIT", kind: End},
-		"Rollback":                {statement: "ROLLBACK", kind: End},
-		"CommitAndChain":          {statement: "COMMIT AND CHAIN", kind: Unsupported, unsupported: "COMMIT AND CHAIN and COMMIT RELEASE are not supported"},
-		"RollbackRelease":         {statement: "ROLLBACK RELEASE", kind: Unsupported, unsupported: "ROLLBACK AND CHAIN and ROLLBACK RELEASE are not supported"},
-		"Savepoint":               {statement: "SAVEPOINT before", kind: Savepoint},
-		"RollbackToSavepoint":     {statement: "ROLLBACK TO SAVEPOINT before", kind: Savepoint},
-		"ReleaseSavepoint":        {statement: "RELEASE SAVEPOINT before", kind: Savepoint},
-		"Prepare":                 {statement: "PREPARE items FROM 'SELECT 1'", kind: Unsupported, unsupported: "prepared statements are not supported"},
-		"Execute":                 {statement: "EXECUTE items", kind: Unsupported, unsupported: "prepared statements are not supported"},
-		"Deallocate":              {statement: "DEALLOCATE PREPARE items", kind: Unsupported, unsupported: "prepared statements are not supported"},
+		"ReadSettingAndConstant":   {statement: "SELECT @@FOREIGN_KEY_CHECKS, 1, 'a', NULL", kind: SettingsRead},
+		"ReadConstant":             {statement: "SELECT 1", kind: SettingsRead},
+		"ReadSettingFromDual":      {statement: "SELECT @@sql_mode FROM DUAL", kind: SettingsRead},
+		"ReadUserVariable":         {statement: "SELECT @mark", kind: Data},
+		"AssignUserVariable":       {statement: "SELECT @mark := 1", kind: Data},
+		"ReadFunction":             {statement: "SELECT LAST_INSERT_ID()", kind: Data},
+		"ReadSettingFromTable":     {statement: "SELECT @@sql_mode FROM orders", kind: Data},
+		"ReadSettingIntoVariable":  {statement: "SELECT @@sql_mode INTO @mode", kind: Data},
+		"ReadSettingWhere":         {statement: "SELECT @@sql_mode WHERE 1 = 1", kind: Data},
+		"ReadSettingsInUnion":      {statement: "SELECT @@sql_mode UNION SELECT @@time_zone", kind: Data},
+		"ReadSubquery":             {statement: "SELECT (SELECT 1)", kind: Data},
+		"ShowVariables":            {statement: "SHOW VARIABLES LIKE 'sql_mode'", kind: Unsupported, unsupported: "SHOW VARIABLES is not supported"},
+		"Begin":                    {statement: "BEGIN", kind: Begin},
+		"StartTransaction":         {statement: "START TRANSACTION READ ONLY", kind: Begin},
+		"Commit":                   {statement: "COMMIT", kind: End},
+		"Rollback":                 {statement: "ROLLBACK", kind: End},
+		"BeginWork":                {statement: "BEGIN WORK", kind: Begin},
+		"StartWithCharacteristics": {statement: "START TRANSACTION READ ONLY, WITH CONSISTENT SNAPSHOT", kind: Begin},
+		"CommitWork":               {statement: "COMMIT WORK AND NO CHAIN NO RELEASE", kind: End},
+		"CommitAndChain":           {statement: "COMMIT AND CHAIN", kind: Unsupported, unsupported: "AND CHAIN and RELEASE are not supported"},
+		"RollbackRelease":          {statement: "ROLLBACK RELEASE", kind: Unsupported, unsupported: "AND CHAIN and RELEASE are not supported"},
+		"RollbackWorkToSavepoint":  {statement: "ROLLBACK WORK TO before", kind: Savepoint},
+		"Savepoint":                {statement: "SAVEPOINT before", kind: Savepoint},
+		"RollbackToSavepoint":      {statement: "ROLLBACK TO SAVEPOINT before", kind: Savepoint},
+		"ReleaseSavepoint":         {statement: "RELEASE SAVEPOINT before", kind: Savepoint},
+		"Prepare":                  {statement: "PREPARE items FROM 'SELECT 1'", kind: Unsupported, unsupported: "prepared statements are not supported"},
+		"Execute":                  {statement: "EXECUTE items", kind: Unsupported, unsupported: "prepared statements are not supported"},
+		"Deallocate":               {statement: "DEALLOCATE PREPARE items", kind: Unsupported, unsupported: "prepared statements are not supported"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			commands := normaliser.NewParser().Parse(test.statement)
 			assert.Equal(t, 1, len(commands))
-			kind, unsupported := classify(commands[0])
-			assert.Equal(t, test.kind, kind)
-			assert.Equal(t, test.unsupported, unsupported)
+			sorted := classify(commands[0])
+			assert.Equal(t, test.kind, sorted.kind)
+			assert.Equal(t, test.unsupported, sorted.unsupported)
 		})
 	}
 }
 
 func TestDatabaseSelectionsChangeTheSession(t *testing.T) {
-	kind, unsupported := classify(normaliser.UseDatabase{Name: "shop"})
-	assert.Equal(t, Setting, kind)
-	assert.Equal(t, "", unsupported)
+	assert.Equal(t, classified{kind: Setting}, classify(normaliser.UseDatabase{Name: "shop"}))
 }
 
-// Only data statements, and transaction statements inside a transaction, are paired. A transaction's ending is
-// paired only when the transaction belongs to a request, because drivers end transactions themselves.
-func TestStatementsArePairedByKindTransactionAndRequest(t *testing.T) {
-	type place struct {
-		kind    Kind
-		inside  bool
-		request bool
-	}
-	expected := map[place]bool{
-		{Data, false, false}: true, {Data, true, false}: true,
-		{Data, false, true}: true, {Data, true, true}: true,
-		{End, true, true}:        true,
-		{Savepoint, true, false}: true, {Savepoint, true, true}: true,
-	}
-	requestID := typeid.Must(typeid.New[engine.RequestID]())
-	for _, kind := range []Kind{
-		Data, Setting, SettingsRead, Begin, End, Savepoint, Unsupported,
+// Data statements are always paired, and so are transaction ends and savepoint statements in a transaction.
+// An end is paired only when its transaction belongs to a request, because drivers end transactions themselves.
+func TestStatementsArePairedByWhatTheyDo(t *testing.T) {
+	requestID := Some(typeid.Must(typeid.New[engine.RequestID]()))
+	for name, test := range map[string]struct {
+		statement Statement
+		requestID Option[engine.RequestID]
+		paired    bool
+	}{
+		"Data":                      {statement: Statement{Kind: Data}, paired: true},
+		"Setting":                   {statement: Statement{Kind: Setting}, requestID: requestID},
+		"SettingsRead":              {statement: Statement{Kind: SettingsRead}, requestID: requestID},
+		"Begin":                     {statement: Statement{Kind: Begin}, requestID: requestID},
+		"BeginEndingATransaction":   {statement: Statement{Kind: Begin, Ends: Some(Commit)}, requestID: requestID, paired: true},
+		"EndOfARequest":             {statement: Statement{Kind: End, Ends: Some(Rollback)}, requestID: requestID, paired: true},
+		"EndOfNoRequest":            {statement: Statement{Kind: End, Ends: Some(Commit)}},
+		"EndOutsideATransaction":    {statement: Statement{Kind: End}, requestID: requestID},
+		"AutocommitEndingOne":       {statement: Statement{Kind: Setting, Ends: Some(Commit)}, requestID: requestID, paired: true},
+		"Savepoint":                 {statement: Statement{Kind: Savepoint, Savepoint: Some(SavepointChange{Action: SetSavepoint, Depth: 1})}, paired: true},
+		"SavepointOutside":          {statement: Statement{Kind: Savepoint}, requestID: requestID},
+		"SavepointTheServerRefuses": {statement: Statement{Kind: Savepoint, Fails: Some(normaliser.Error{Code: 1305})}, requestID: requestID},
+		"Unsupported":               {statement: Statement{Kind: Unsupported}, requestID: requestID},
 	} {
-		for _, inside := range []bool{false, true} {
-			for _, request := range []bool{false, true} {
-				named := None[engine.RequestID]()
-				if request {
-					named = Some(requestID)
-				}
-				assert.Equal(t, expected[place{kind, inside, request}], kind.Paired(inside, named),
-					"kind %d inside %t request %t", kind, inside, request)
-			}
-		}
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, test.paired, test.statement.Paired(test.requestID))
+		})
 	}
 }
