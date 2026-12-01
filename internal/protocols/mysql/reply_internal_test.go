@@ -20,6 +20,7 @@ import (
 	"github.com/block/spectre/internal/protocols/mysql/exact"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
+	"github.com/block/spectre/internal/protocols/mysql/session"
 	"github.com/block/spectre/internal/proxy"
 	"github.com/block/spectre/internal/schema"
 )
@@ -138,7 +139,7 @@ func TestLongPayloadsContinueInTheNextPacket(t *testing.T) {
 
 func TestRepliesBeyondTheBudgetQuarantineAndReturnIt(t *testing.T) {
 	server, budget := budgetedServer()
-	observer := newObserver(t.Context(), server, exact.New().NewSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+	observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 	long := normaliser.Rows{Columns: items.Columns}
 	for range 20 {
 		long.Rows = append(long.Rows, items.Rows[0])
@@ -229,7 +230,7 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 	} {
 		t.Run(name, func(t *testing.T) {
 			server, budget := budgetedServer()
-			observer := newObserver(t.Context(), server, exact.New().NewSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 			results := test.results
 			if len(results) == 0 {
 				results = []normaliser.Reply{items}
@@ -281,7 +282,7 @@ func TestReferenceTransactionsPairByTheirRequest(t *testing.T) {
 			server, _ := budgetedServer()
 			reference := &recordingAcceptor{}
 			server.reference = reference
-			observer := newObserver(t.Context(), server, exact.New().NewSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 
 			for _, statement := range test.statements {
 				observer.sent(append([]byte{mysql.COM_QUERY}, statement...), true)
@@ -326,7 +327,7 @@ func TestConnectionResetsEndTheTransactionsRequest(t *testing.T) {
 			server, _ := budgetedServer()
 			reference := &recordingAcceptor{}
 			server.reference = reference
-			observer := newObserver(t.Context(), server, exact.New().NewSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 			named := " /* " + requestID.String() + " */"
 
 			observer.sent(append([]byte{mysql.COM_QUERY}, "BEGIN"+named...), true)
@@ -366,12 +367,13 @@ func (r *recordingAcceptor) ProcessResponse(_ context.Context, _ engine.Exchange
 
 func (r *recordingAcceptor) Unable(context.Context, engine.Exchange, error) {}
 
-// Each statement of a command offers its own result, under the command's request, until one fails.
+// Each statement of a command offers its own result, under the command's request and the session it ran
+// under, until one fails.
 func TestStatementsOfACommandOfferTheirOwnResults(t *testing.T) {
 	const requestID = "srid_01jx0000000000000000000000"
 	failure := normaliser.Error{Code: 1146, State: "42S02", Message: "Table 'shop.missing' doesn't exist"}
 	server, _ := budgetedServer()
-	observer := newObserver(t.Context(), server, exact.New().NewSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+	observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 	sent := sentCommand{
 		code: mysql.COM_QUERY,
 		text: "/* " + requestID + " */ SELECT id, sku FROM items; SET @mark = 1; SELECT id FROM missing; SELECT 1 FROM items",
@@ -386,11 +388,14 @@ func TestStatementsOfACommandOfferTheirOwnResults(t *testing.T) {
 	assert.Equal(t, []scopedUnit{
 		{
 			Unit:      normaliser.Unit{Route: "SELECT", Key: normaliser.Key{Statement: "SELECT `id`,`sku` FROM `items`"}, Reply: items},
-			requestID: named, pairing: pairing{Key: normaliser.Key{Statement: "SELECT `id`,`sku` FROM `items`"}},
+			requestID: named, pairing: pairing{Key: normaliser.Key{Statement: "SELECT `id`,`sku` FROM `items`"}, Context: Some(handshakeContext(map[string]session.Value{}))},
 		},
 		{
 			Unit:      normaliser.Unit{Route: "SELECT", Key: normaliser.Key{Statement: "SELECT `id` FROM `missing`"}, Reply: failure},
-			requestID: named, pairing: pairing{Key: normaliser.Key{Statement: "SELECT `id` FROM `missing`"}},
+			requestID: named, pairing: pairing{
+				Key:     normaliser.Key{Statement: "SELECT `id` FROM `missing`"},
+				Context: Some(handshakeContext(map[string]session.Value{"mark": session.SignedValue(1)})),
+			},
 		},
 	}, offered)
 	assert.False(t, server.candidates.QuarantineStatus().Ok())
@@ -420,7 +425,7 @@ func egressReason(kind model.QuarantineKind, route model.Route, detail string) m
 
 func TestRepliesBeingReadHoldTheBudgetUntilTheConnectionEnds(t *testing.T) {
 	server, budget := budgetedServer()
-	observer := newObserver(t.Context(), server, exact.New().NewSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+	observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 	packets := packetsOf(items, 0, true)
 
 	observer.sent(append([]byte{mysql.COM_QUERY}, "SELECT id, sku FROM items"...), true)
@@ -434,7 +439,7 @@ func TestRepliesBeingReadHoldTheBudgetUntilTheConnectionEnds(t *testing.T) {
 // gives back what it held of the budget.
 func TestRepliesThatAreNotOfferedReturnTheBudget(t *testing.T) {
 	server, budget := budgetedServer()
-	observer := newObserver(t.Context(), server, failingSession{}, mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+	observer := newObserver(t.Context(), server, failingSession{}, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 
 	observer.sent(append([]byte{mysql.COM_QUERY}, "SELECT id, sku FROM items"...), true)
 	receive(observer, packetsOf(items, 0, true))
@@ -556,4 +561,20 @@ func eof(status uint16) []byte {
 func frame(sequence uint8, payload []byte) []byte {
 	header := binary.LittleEndian.AppendUint32(nil, uint32(len(payload))|uint32(sequence)<<24)
 	return append(header, payload...)
+}
+
+// testSession is a connection's session on a server that has none of the compared settings.
+func testSession() *session.Session {
+	return session.New(session.NewDefaults(nil, nil), mysql.DEFAULT_COLLATION_ID)
+}
+
+// handshakeContext is the context of a statement on a testSession, with user variables.
+func handshakeContext(variables map[string]session.Value) session.Context {
+	return session.Context{
+		Settings: map[string]session.SettingValue{
+			"character_set_client": session.Text("utf8mb4"), "character_set_connection": session.Text("utf8mb4"),
+			"character_set_results": session.Text("utf8mb4"), "collation_connection": session.Text("utf8mb4_0900_ai_ci"),
+		},
+		Variables: variables,
+	}
 }

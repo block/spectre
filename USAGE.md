@@ -384,11 +384,41 @@ accepts them. Selections are not paired.
 `SET` statements only change session state, so they are not paired either, and
 need no request ID. Neither are transaction starts, `BEGIN` and `START
 TRANSACTION`, which drivers send themselves. The proxy accepts the candidate's
-itself, and forwards the reference's. Neither side's settings are compared yet,
-so a candidate that sets up its session differently, such as with another
-`time_zone` or `sql_mode`, or that starts transactions with other options, such
-as `READ ONLY`, is not detected. A `SET GLOBAL` or `SET PERSIST` changes the
-server rather than the session, so it pairs like any other statement.
+itself, and forwards the reference's. A `SET GLOBAL` or `SET PERSIST` changes
+the server rather than the session, so it pairs like any other statement.
+
+Instead, the proxy follows each connection's session, as the server would, and
+pairs statements by the session they run under as well as by their text. That
+context holds the connection's settings and the user variables it set. The two services may set up their sessions with different
+statements, in different commands, as long as they reach the same settings. A
+candidate that runs a statement under another `time_zone` or `sql_mode`, for
+example, does not match the reference's. Only settings that change what a
+statement does or returns are compared. Settings that change how the connection
+is run, how the server plans a statement, when it times out, or what `SHOW` and
+`EXPLAIN` print are not, such as `wait_timeout`, `autocommit`,
+`optimizer_switch`, `max_execution_time` or `explain_format`. A `SET` of a
+setting that is neither compared nor ignored makes that setting unknown.
+Transaction settings are not compared yet, so a candidate that starts
+transactions with other options, such as `READ ONLY`, is not detected.
+
+Each setting holds the type of its values: a boolean, an integer, one of its
+names, a list of SQL modes, or a time zone, which is the system's, an
+offset in minutes or a name. A user variable holds an integer, a decimal, a
+double or a string, tagged with its type, or null.
+
+A session starts from the server's own settings, which the proxy reads once
+with `SHOW VARIABLES`, and the character set and collation that the client
+named when it connected. A session reset returns it to them. A reference `SET`
+changes the session only if the server accepts it, and every value of a `SET`
+is worked out before any is assigned, as the server does. The proxy works out
+literals, `DEFAULT`, reads of settings and user variables, and `CONCAT`, so
+`SET sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES')` is followed. A setting
+given any other value, such as a function call, becomes unknown on that
+connection, as do the connection's character set settings after
+`SET CHARACTER SET`, which depends on the default database. A later statement
+whose context holds an unknown setting quarantines the candidate as `unable`,
+naming the setting. If the proxy cannot read the server's settings, every
+setting is unknown.
 
 A settings read selects only system variables and constants from no table, such
 as `SELECT @@session.transaction_isolation` or a pool's `SELECT 1`. Each client
@@ -459,7 +489,18 @@ does a reference statement that no candidate statement claims. As for HTTP
 calls, a candidate statement with exactly one unclaimed reference statement of
 the same request and route is compared with it instead, and quarantines the
 candidate as `divergent`. The reason lists the paths where what the two
-statements pair by differs, such as `$.key.statement`, and never their values.
+statements pair by differs, such as `$.key.statement` or
+`$.context.settings.time_zone.minutes`, and never their values.
+
+Scripts normalise the context with the `Context` type of `spectre.mysql`. For
+example, to ignore the time zone:
+
+```ts
+import { field } from "spectre";
+import type { Context } from "spectre.mysql";
+
+field<Context, "settings">(({ time_zone, ...settings }) => settings);
+```
 
 A transaction's statements pair with one reference transaction's statements. A
 transaction runs from `BEGIN` or `START TRANSACTION` to `COMMIT` or `ROLLBACK`,

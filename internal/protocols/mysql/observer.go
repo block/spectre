@@ -13,6 +13,7 @@ import (
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
+	"github.com/block/spectre/internal/protocols/mysql/session"
 )
 
 // observer follows a reference connection as the relay passes it, and reads the reply
@@ -26,6 +27,8 @@ type observer struct {
 	capability uint32
 	mu         sync.Mutex
 	session    normaliser.Session
+	// state is the connection's session, which only the connection's offers use, in order.
+	state *session.Session
 	// reading is the reply of the command sent, if it is being observed.
 	reading Option[*replyReader]
 	pending sentCommand
@@ -34,9 +37,10 @@ type observer struct {
 	held int
 }
 
-func newObserver(ctx context.Context, server *Server, session normaliser.Session, capability uint32) *observer {
+func newObserver(ctx context.Context, server *Server, normalising normaliser.Session, state *session.Session, capability uint32,
+) *observer {
 	return &observer{
-		ctx: ctx, server: server, capability: capability, session: session, framer: newFramer(),
+		ctx: ctx, server: server, capability: capability, session: normalising, state: state, framer: newFramer(),
 		transactions: newReferenceTransactions(),
 	}
 }
@@ -79,7 +83,7 @@ func (o *observer) received(data []byte) (offer Option[func()]) {
 		if len(payload) == 0 || payload[0] != mysql.OK_HEADER {
 			return None[func()]()
 		}
-		return Some(o.transactions.reset)
+		return Some(o.reset)
 	}
 	for {
 		payload, framed := o.framer.next()
@@ -186,14 +190,34 @@ func ranInOrder(commands []normaliser.Command, replies []normaliser.Reply) bool 
 	return failed
 }
 
-// statementUnits returns the units that one statement and its result offer, if it is paired.
+// reset forgets the connection's transaction and returns its session to a fresh one's, once the
+// database has reset the connection.
+func (o *observer) reset() {
+	o.transactions.reset()
+	o.state.Reset()
+}
+
+// statementUnits runs one statement through the connection's session with its result, and returns the
+// units it offers, if it is paired.
 func (o *observer) statementUnits(command normaliser.Command, reply normaliser.Reply, named Option[engine.RequestID],
 	malformed Option[error],
 ) []scopedUnit {
-	kind, unsupported := classify(command)
+	var units []scopedUnit
+	//nolint:errcheck // run never fails, so neither does Execute.
+	_, _ = o.state.Execute(command, func(statement session.Statement) (normaliser.Reply, error) {
+		units = o.offered(command, statement, reply, named, malformed)
+		return reply, nil
+	})
+	return units
+}
+
+// offered returns the units that one statement and its result offer, if it is paired.
+func (o *observer) offered(command normaliser.Command, statement session.Statement, reply normaliser.Reply,
+	named Option[engine.RequestID], malformed Option[error],
+) []scopedUnit {
 	route, pairs := unsupportedRoute, false
 	requestID, units, conflict := o.transactions.scope(command, named, func(inside bool, requestID Option[engine.RequestID]) []normaliser.Unit {
-		pairs = paired(kind, inside, requestID)
+		pairs = statement.Kind.Paired(inside, requestID)
 		units, err := o.session.Reference(o.ctx, command, reply)
 		if err != nil {
 			logger.FromContext(o.ctx).WarnContext(o.ctx, "Reference command is not offered", "event", logger.EventCorrelation, "reason", err)
@@ -209,14 +233,23 @@ func (o *observer) statementUnits(command normaliser.Command, reply normaliser.R
 		}
 		return units
 	})
+	unknown, isUnknown := statement.Unknown.Get()
 	switch {
 	case o.invalid(malformed, conflict, route):
 		return nil
-	case kind == unsupportedStatement:
-		o.server.unable(o.ctx, unsupportedRoute, unsupported)
+	case statement.Kind == session.Unsupported:
+		o.server.unable(o.ctx, unsupportedRoute, statement.Unsupported)
 		return nil
-	case !pairs, !o.pairs(requestID, route):
+	case !pairs:
 		return nil
+	case isUnknown:
+		o.server.unable(o.ctx, route, unknown.String())
+		return nil
+	case !o.pairs(requestID, route):
+		return nil
+	}
+	for index := range units {
+		units[index].pairing.Context = statement.Context
 	}
 	return units
 }
@@ -229,19 +262,22 @@ func (o *observer) follow(sent sentCommand) (deliver func()) {
 	}
 }
 
-// followCommands follows statements whose replies are not offered, and quarantines the candidate
-// for those it cannot answer: ones with an invalid request ID, unsupported ones, and paired ones that name no request.
+// followCommands follows statements whose replies are not offered, as if they succeeded, and quarantines the
+// candidate for those it cannot answer: ones with an invalid request ID, unsupported ones, and paired ones that name no request.
 func (o *observer) followCommands(commands []normaliser.Command, named Option[engine.RequestID], malformed Option[error]) {
 	for _, command := range commands {
-		kind, unsupported := classify(command)
-		requestID, inside, conflict := o.transactions.follow(command, named)
-		switch {
-		case o.invalid(malformed, conflict, unsupportedRoute):
-		case kind == unsupportedStatement:
-			o.server.unable(o.ctx, unsupportedRoute, unsupported)
-		case paired(kind, inside, requestID):
-			o.pairs(requestID, unsupportedRoute)
-		}
+		//nolint:errcheck // run never fails, so neither does Execute.
+		_, _ = o.state.Execute(command, func(statement session.Statement) (normaliser.Reply, error) {
+			requestID, inside, conflict := o.transactions.follow(command, named)
+			switch {
+			case o.invalid(malformed, conflict, unsupportedRoute):
+			case statement.Kind == session.Unsupported:
+				o.server.unable(o.ctx, unsupportedRoute, statement.Unsupported)
+			case statement.Kind.Paired(inside, requestID):
+				o.pairs(requestID, unsupportedRoute)
+			}
+			return normaliser.OK{}, nil
+		})
 	}
 }
 

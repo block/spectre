@@ -1,4 +1,4 @@
-package mysql
+package session
 
 import (
 	. "github.com/alecthomas/types/optional"
@@ -9,82 +9,82 @@ import (
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 )
 
-// statementKind is what a statement does to its connection. It is the one place that decides
+// Kind is what a statement does to its connection. It is the one place that decides
 // which statements are paired, and so which need a request ID.
-type statementKind int
+type Kind int
 
 const (
-	// dataStatement reads or changes the database, and is always paired.
-	dataStatement statementKind = iota
-	// sessionSetting changes the session's settings, variables or default database, and is never paired.
-	sessionSetting
-	// settingsRead only reads settings, which each client stack reads its own way, so it is never paired.
-	settingsRead
-	// transactionBegin starts a transaction, which client stacks start in different ways, so it is never paired.
-	transactionBegin
-	// transactionEnd commits or rolls back, and is paired when it ends a transaction of a request. Drivers end
+	// Data reads or changes the database, and is always paired.
+	Data Kind = iota
+	// Setting changes the session's settings, variables or default database, and is never paired.
+	Setting
+	// SettingsRead only reads settings, which each client stack reads its own way, so it is never paired.
+	SettingsRead
+	// Begin starts a transaction, which client stacks start in different ways, so it is never paired.
+	Begin
+	// End commits or rolls back, and is paired when it ends a transaction of a request. Drivers end
 	// transactions themselves, so one that ends a transaction in which no statement named a request needs none.
-	transactionEnd
-	// savepointStatement sets, releases or rolls back to a savepoint, and is paired inside a transaction.
-	savepointStatement
-	// unsupportedStatement quarantines the candidate.
-	unsupportedStatement
+	End
+	// Savepoint sets, releases or rolls back to a savepoint, and is paired inside a transaction.
+	Savepoint
+	// Unsupported quarantines the candidate.
+	Unsupported
 )
 
 // classify returns what a command does to its connection, and why it is unsupported if it is.
-func classify(command normaliser.Command) (kind statementKind, unsupported string) {
+func classify(command normaliser.Command) (kind Kind, unsupported string) {
 	switch command := command.(type) {
 	case normaliser.UseDatabase:
-		return sessionSetting, ""
+		return Setting, ""
 	case normaliser.UnparsedQuery:
-		return dataStatement, ""
+		return Data, ""
 	case normaliser.Query:
 		return classifyStatement(command.Statement)
 	}
-	return dataStatement, ""
+	return Data, ""
 }
 
-func classifyStatement(statement ast.StmtNode) (kind statementKind, unsupported string) {
+func classifyStatement(statement ast.StmtNode) (kind Kind, unsupported string) {
 	switch statement := statement.(type) {
 	case *ast.UseStmt:
-		return sessionSetting, ""
+		return Setting, ""
 	case *ast.SetStmt:
 		for _, variable := range statement.Variables {
 			// A global setting changes the server, not the session, so it is paired as any other change.
 			if variable.IsGlobal || variable.IsInstance {
-				return dataStatement, ""
+				return Data, ""
 			}
 		}
-		return sessionSetting, ""
+		return Setting, ""
 	case *ast.SelectStmt:
 		if readsSettings(statement) {
-			return settingsRead, ""
+			return SettingsRead, ""
 		}
 	case *ast.ShowStmt:
 		if statement.Tp == ast.ShowVariables {
-			return unsupportedStatement, "SHOW VARIABLES is not supported"
+			return Unsupported, "SHOW VARIABLES is not supported"
 		}
 	case *ast.BeginStmt:
-		return transactionBegin, ""
+		return Begin, ""
 	case *ast.CommitStmt:
 		if statement.CompletionType != ast.CompletionTypeDefault {
-			return unsupportedStatement, "COMMIT AND CHAIN and COMMIT RELEASE are not supported"
+			return Unsupported, "COMMIT AND CHAIN and COMMIT RELEASE are not supported"
 		}
-		return transactionEnd, ""
+		return End, ""
 	case *ast.RollbackStmt:
 		switch {
 		case statement.CompletionType != ast.CompletionTypeDefault:
-			return unsupportedStatement, "ROLLBACK AND CHAIN and ROLLBACK RELEASE are not supported"
+			return Unsupported, "ROLLBACK AND CHAIN and ROLLBACK RELEASE are not supported"
 		case statement.SavepointName != "":
-			return savepointStatement, ""
+			return Savepoint, ""
 		}
-		return transactionEnd, ""
+		return End, ""
 	case *ast.SavepointStmt, *ast.ReleaseSavepointStmt:
-		return savepointStatement, ""
+		return Savepoint, ""
 	case *ast.PrepareStmt, *ast.ExecuteStmt, *ast.DeallocateStmt:
-		return unsupportedStatement, "prepared statements are not supported"
+		return Unsupported, "prepared statements are not supported"
 	}
-	return dataStatement, ""
+	return Data, ""
 }
 
 // readsSettings reports whether a SELECT reads only system variables and constants, from no table,
@@ -109,17 +109,17 @@ func readsSettings(selection *ast.SelectStmt) (reads bool) {
 	return true
 }
 
-// paired reports whether a statement of a kind is paired, given whether it runs inside a transaction
+// Paired reports whether a statement of the kind is paired, given whether it runs inside a transaction
 // and the request it belongs to.
-func paired(kind statementKind, inside bool, requestID Option[engine.RequestID]) bool {
-	switch kind {
-	case dataStatement:
+func (k Kind) Paired(inside bool, requestID Option[engine.RequestID]) bool {
+	switch k {
+	case Data:
 		return true
-	case transactionEnd:
+	case End:
 		return inside && requestID.Ok()
-	case savepointStatement:
+	case Savepoint:
 		return inside
-	case sessionSetting, settingsRead, transactionBegin, unsupportedStatement:
+	case Setting, SettingsRead, Begin, Unsupported:
 	}
 	return false
 }

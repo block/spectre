@@ -28,6 +28,7 @@ import (
 	"github.com/block/spectre/internal/protocols/mysql/exact"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
+	"github.com/block/spectre/internal/protocols/mysql/session"
 	"github.com/block/spectre/internal/proxy"
 	"github.com/block/spectre/internal/schema"
 )
@@ -58,9 +59,9 @@ type Server struct {
 	parser     *normaliser.Parser
 	// schema types the pairings egress hashes.
 	schema *schema.Schema
-	// version is the database's version once the proxy has connected to it.
-	versionMu sync.Mutex
-	version   Option[string]
+	// facts are what the proxy reads once from the database, once it has.
+	factsMu sync.Mutex
+	facts   Option[upstreamFacts]
 }
 
 // New returns a MySQL proxy that pairs the units of statements on the egress side, as the replacements
@@ -159,7 +160,8 @@ func (s *Server) accept(ctx context.Context, listener net.Listener, connections 
 func (s *Server) serveReference(ctx context.Context, conn net.Conn) {
 	from := bufio.NewReader(conn)
 	thread := s.threads.reserve()
-	asked, err := greet(conn, from, s.serverVersion(ctx), thread)
+	facts := s.upstreamFacts(ctx)
+	asked, err := greet(conn, from, facts.version, thread)
 	if err != nil {
 		if ctx.Err() == nil {
 			logger.FromContext(ctx).WarnContext(ctx, "MySQL reference handshake failed", "error", err)
@@ -180,14 +182,15 @@ func (s *Server) serveReference(ctx context.Context, conn net.Conn) {
 	}
 	release := s.threads.connect(thread, upstream.GetConnectionID())
 	defer release()
-	session := s.normaliser.NewSession()
+	normalising := s.normaliser.NewSession()
 	if asked.database != "" {
 		// The database accepted the login's database, so it is the default.
-		if _, err := session.Reference(ctx, normaliser.UseDatabase{Name: asked.database}, normaliser.OK{}); err != nil {
+		if _, err := normalising.Reference(ctx, normaliser.UseDatabase{Name: asked.database}, normaliser.OK{}); err != nil {
 			logger.FromContext(ctx).WarnContext(ctx, "Reference database is not followed", "error", err)
 		}
 	}
-	relay(ctx, s.threads, newObserver(ctx, s, session, asked.capability), conn, from, upstream.Conn.Conn)
+	state := session.New(facts.defaults, asked.collation)
+	relay(ctx, s.threads, newObserver(ctx, s, normalising, state, asked.capability), conn, from, upstream.Conn.Conn)
 }
 
 // refusedConnection is the error a reference gets when the proxy cannot connect it:
@@ -265,27 +268,71 @@ func (s *Server) dial(ctx context.Context, database string, options ...client.Op
 	return upstream, errors.WithStack(err)
 }
 
-// serverVersion returns the database's version, which clients adapt their statements
-// to. It connects once to read it, and reports a fallback while it cannot.
-func (s *Server) serverVersion(ctx context.Context) string {
-	s.versionMu.Lock()
-	defer s.versionMu.Unlock()
-	if version, ok := s.version.Get(); ok {
-		return version
+// upstreamFacts are what the proxy reads once from the database: its version, which clients adapt their
+// statements to, and the defaults that every connection's session starts from.
+type upstreamFacts struct {
+	version  string
+	defaults session.Defaults
+}
+
+// upstreamFacts returns what the proxy reads once from the database. While it cannot read them, it reports
+// a fallback version and defaults that leave every setting unknown.
+func (s *Server) upstreamFacts(ctx context.Context) upstreamFacts {
+	s.factsMu.Lock()
+	defer s.factsMu.Unlock()
+	if facts, ok := s.facts.Get(); ok {
+		return facts
 	}
 	upstream, err := s.dial(ctx, "")
 	if err != nil {
-		return fallbackVersion
+		return upstreamFacts{version: fallbackVersion, defaults: session.UnreadDefaults()}
 	}
 	defer upstream.Close()
-	s.version = Some(upstream.GetServerVersion())
-	return upstream.GetServerVersion()
+	defaults, err := readDefaults(upstream)
+	if err != nil {
+		logger.FromContext(ctx).WarnContext(ctx, "MySQL session defaults are not read", "error", err)
+		return upstreamFacts{version: upstream.GetServerVersion(), defaults: session.UnreadDefaults()}
+	}
+	facts := upstreamFacts{version: upstream.GetServerVersion(), defaults: defaults}
+	s.facts = Some(facts)
+	return facts
+}
+
+// readDefaults reads a fresh session's settings from the database.
+func readDefaults(upstream *client.Conn) (session.Defaults, error) {
+	sessionQuery, globalQuery := session.DefaultsQueries()
+	read := []map[string]Option[string]{}
+	for _, query := range []string{sessionQuery, globalQuery} {
+		result, err := upstream.Execute(query)
+		if err != nil {
+			return session.Defaults{}, errors.Wrap(err, "read session defaults")
+		}
+		rows := map[string]Option[string]{}
+		for row := range result.RowNumber() {
+			name, nameErr := result.GetString(row, 0)
+			value, valueErr := result.GetString(row, 1)
+			null, nullErr := result.IsNull(row, 1)
+			if err := errors.Join(nameErr, valueErr, nullErr); err != nil {
+				result.Close()
+				return session.Defaults{}, errors.Wrap(err, "read session defaults")
+			}
+			// The strings share the result's buffer, which Close returns for reuse, so the defaults copy them.
+			rows[strings.Clone(name)] = Some(strings.Clone(value))
+			if null {
+				rows[strings.Clone(name)] = None[string]()
+			}
+		}
+		result.Close()
+		read = append(read, rows)
+	}
+	return session.NewDefaults(read[0], read[1]), nil
 }
 
 // serveCandidate answers a candidate connection without a database. It accepts any
 // credentials, and reports the version the reference sees.
 func (s *Server) serveCandidate(ctx context.Context, conn net.Conn) {
-	wireServer := server.NewServerWithAuth(s.serverVersion(ctx), mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil, acceptAny{})
+	facts := s.upstreamFacts(ctx)
+	wireServer := server.NewServerWithAuth(facts.version, mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil, acceptAny{})
 	candidate := newCandidateConn(ctx, s, s.normaliser.NewSession())
 	wire, err := wireServer.NewCustomizedConn(newMultiStatementHandshake(conn), anyUser{}, candidate)
 	if err != nil {
@@ -294,7 +341,7 @@ func (s *Server) serveCandidate(ctx context.Context, conn net.Conn) {
 		}
 		return
 	}
-	candidate.serve(wire)
+	candidate.serve(wire, facts.defaults)
 }
 
 // multiStatementHandshake advertises CLIENT_MULTI_STATEMENTS in the handshake, its connection's

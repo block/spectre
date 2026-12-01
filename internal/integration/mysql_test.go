@@ -5,6 +5,7 @@ package integration_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -23,7 +24,9 @@ import (
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/integration/it"
 	"github.com/block/spectre/internal/model"
+	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
+	"github.com/block/spectre/internal/protocols/mysql/session"
 )
 
 const (
@@ -140,17 +143,207 @@ func TestMySQLReferenceStatementWithoutARequestIDQuarantines(t *testing.T) {
 }
 
 // SET statements only change session state, so neither side's are paired, and they need no request ID.
-func TestMySQLSetStatementsAreNotPaired(t *testing.T) {
+// The sides reach the same session with different statements, so their statements pair.
+func TestMySQLStatementsPairByTheSessionTheyRunUnder(t *testing.T) {
 	m := startOrdersMirror(t)
+	reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+	executed(t, reference, "SET time_zone = '+0:00', @mark = 1")
+	executed(t, candidate, "SET @mark = 1")
+	executed(t, candidate, "SET @@SESSION.time_zone = '+00:00'")
 
-	_, err := m.MySQL().Reference.ExecContext(t.Context(), "SET time_zone = '+00:00'")
-	assert.NoError(t, err)
-	_, err = m.MySQL().Candidate.ExecContext(t.Context(), "SET @@SESSION.sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), @mark = 1")
-	assert.NoError(t, err)
+	expected := rowsOf(t, executed(t, reference, it.InTestRequest(selectMerchantOneOrders)))
+	assert.Equal(t, expected, rowsOf(t, executed(t, candidate, it.InTestRequest(selectMerchantOneOrders))))
+	m.ExpectCalls(it.Calls{})
+}
 
-	// The candidate is not quarantined, so ingress still compares a call.
-	m.Ingress.Get("/merchants/1/orders").ExpectStatus(http.StatusOK).ExpectBodyContains(merchantOneOrders)
-	m.ExpectCalls(it.Calls{merchantOneOrdersRoute: 1})
+func TestMySQLCandidateStatementUnderOtherSettingsDiverges(t *testing.T) {
+	m := startOrdersMirror(t)
+	reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+	executed(t, reference, "SET time_zone = '+00:00'")
+	executed(t, candidate, "SET time_zone = '+01:00'")
+
+	executed(t, reference, it.InTestRequest(selectMerchantOneOrders))
+	_, err := candidate.Execute(it.InTestRequest(selectMerchantOneOrders))
+	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(model.QuarantineReason{
+		Kind:        model.QuarantineDivergent,
+		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+		Differences: []model.Difference{{Path: "$.context.settings.time_zone.minutes", Change: model.ChangeChanged, Count: 1}},
+	})
+}
+
+func TestMySQLScriptsNormaliseTheSessionStatementsRunUnder(t *testing.T) {
+	m := startOrdersMirror(t, it.Scripts(`
+		import { field } from "spectre";
+		import type { Context } from "spectre.mysql";
+
+		field<Context, "settings">(({ time_zone, ...settings }) => settings);
+	`))
+	reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+	executed(t, reference, "SET time_zone = '+00:00'")
+	executed(t, candidate, "SET time_zone = '+01:00'")
+
+	expected := rowsOf(t, executed(t, reference, it.InTestRequest(selectMerchantOneOrders)))
+	assert.Equal(t, expected, rowsOf(t, executed(t, candidate, it.InTestRequest(selectMerchantOneOrders))))
+	m.ExpectCalls(it.Calls{})
+}
+
+// A statement under a setting that SPECTRE cannot evaluate quarantines on either side, naming the setting.
+func TestMySQLStatementUnderAnUnknownSettingQuarantines(t *testing.T) {
+	const unknown = "time_zone is unknown: UPPER is not evaluated"
+	for name, candidateSets := range map[string]bool{"Reference": false, "Candidate": true} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t)
+			conn := m.MySQL().ConnectReference()
+			if candidateSets {
+				conn = m.MySQL().ConnectCandidate()
+			}
+			executed(t, conn, "SET time_zone = UPPER('+00:00')")
+
+			result, err := conn.Execute(it.InTestRequest(selectMerchantOneOrders))
+			if candidateSets {
+				assert.Contains(t, err.Error(), "SPECTRE: "+unknown)
+			} else {
+				assert.NoError(t, err)
+				assert.Equal(t, [][]Option[string]{{Some("7"), Some("A")}, {Some("8"), Some("B")}, {Some("9"), Some("C")}}, rowsOf(t, result))
+			}
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "SELECT", unknown))
+		})
+	}
+}
+
+// executed runs a statement that must succeed on a connection.
+func executed(t *testing.T, conn *client.Conn, statement string) *gomysql.Result {
+	t.Helper()
+	result, err := conn.Execute(statement)
+	assert.NoError(t, err)
+	return result
+}
+
+// The session must read each setting and user variable as the server does, or identical sessions on
+// the two sides would differ.
+func TestMySQLSessionFollowsTheServer(t *testing.T) {
+	m := startOrdersMirror(t)
+	for name, statements := range map[string][]string{
+		"Fresh":              {},
+		"Offset":             {"SET time_zone = '+1:00'"},
+		"NegativeOffset":     {"SET time_zone = '-09:30'"},
+		"UTC":                {"SET time_zone = 'utc'"},
+		"NamedZone":          {"SET time_zone = 'Australia/Sydney'"},
+		"System":             {"SET time_zone = '+01:00'", "SET time_zone = system"},
+		"RejectedZone":       {"SET time_zone = '+01:00'", "SET time_zone = 'Mars/Olympus'"},
+		"Default":            {"SET time_zone = '+01:00', sql_select_limit = 10", "SET time_zone = DEFAULT, sql_select_limit = DEFAULT"},
+		"Rails":              {"SET @@SESSION.sql_mode = CONCAT(CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), ',NO_AUTO_VALUE_ON_ZERO'), @@SESSION.sql_auto_is_null = 0, @@SESSION.wait_timeout = 2147483"},
+		"CombinedModes":      {"SET sql_mode = 'ansi,traditional'"},
+		"NoModes":            {"SET sql_mode = ''"},
+		"Names":              {"SET NAMES utf8 COLLATE utf8_bin"},
+		"NamesDefault":       {"SET NAMES latin1"},
+		"NamesUTF8MB4":       {"SET default_collation_for_utf8mb4 = utf8mb4_general_ci", "SET NAMES 'UTF8MB4'"},
+		"CharacterSets":      {"SET character_set_connection = latin1, collation_server = utf8mb3_bin"},
+		"ServerDefault":      {"SET character_set_server = latin1", "SET character_set_server = DEFAULT"},
+		"HandshakeDefaults":  {"SET NAMES latin1", "SET collation_connection = DEFAULT, character_set_results = NULL"},
+		"Booleans":           {"SET foreign_key_checks = OFF, unique_checks = 0, sql_safe_updates = TRUE, sql_notes = 'on'"},
+		"Integers":           {"SET sql_select_limit = 10, group_concat_max_len = 4096, div_precision_increment = 8"},
+		"Enums":              {"SET default_storage_engine = innodb, updatable_views_with_limit = no, use_secondary_engine = forced"},
+		"Locales":            {"SET lc_time_names = 'EN_us', lc_messages = 'fr_fr'"},
+		"LaterAssignments":   {"SET @a = 1, @B = CONCAT(@a, 'x', 2.50), @c = NULL, @d = CONCAT(@unset, 'x'), @e = -5"},
+		"TypedVariables":     {"SET @a = 2.50, @b = -1.5e0, @c = 18446744073709551615, @d = -9223372036854775808, @e = @@foreign_key_checks, @f = @@sql_select_limit"},
+		"NumberForAName":     {"SET time_zone = '+01:00'", "SET @zone = @@time_zone, @mode = @@sql_mode"},
+		"VariableToSetting":  {"SET @zone = '+03:00'", "SET time_zone = @zone, @zone = @@time_zone"},
+		"RejectedAssignment": {"SET time_zone = '+01:00'", "SET time_zone = '+02:00', foreign_key_checks = 'sometimes'"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := freshServerConn(t, m)
+			var collation uint8
+			assert.NoError(t, conn.QueryRowContext(t.Context(),
+				"SELECT ID FROM information_schema.COLLATIONS WHERE COLLATION_NAME = @@collation_connection").Scan(&collation))
+			state := session.New(serverDefaults(t, conn), collation)
+			for _, statement := range append(statements, "SELECT NOW()") {
+				commands := normaliser.NewParser().Parse(statement)
+				assert.Equal(t, 1, len(commands), statement)
+				_, err := state.Execute(commands[0], func(ran session.Statement) (normaliser.Reply, error) {
+					if ran.Kind == session.Data {
+						context, ok := ran.Context.Get()
+						assert.True(t, ok)
+						assert.Equal(t, None[session.UnknownSetting](), ran.Unknown)
+						assert.Equal(t, serverContext(t, conn, context), contextText(context))
+					}
+					if _, err := conn.ExecContext(t.Context(), statement); err != nil {
+						return normaliser.Error{Message: err.Error()}, nil
+					}
+					return normaliser.OK{}, nil
+				})
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// freshServerConn connects to the mirror's database itself, on a connection that no other test used.
+func freshServerConn(t *testing.T, m *it.Mirror) *sql.Conn {
+	t.Helper()
+	conn, err := m.MySQL().Server().Conn(t.Context())
+	assert.NoError(t, err)
+	t.Cleanup(func() {
+		// A bad connection is closed rather than returned to the pool, so its session dies with it.
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		_ = conn.Close()
+	})
+	return conn
+}
+
+// serverDefaults reads the defaults of a connection's server, as the proxy does.
+func serverDefaults(t *testing.T, conn *sql.Conn) session.Defaults {
+	t.Helper()
+	sessionQuery, globalQuery := session.DefaultsQueries()
+	read := []map[string]Option[string]{}
+	for _, query := range []string{sessionQuery, globalQuery} {
+		rows, err := conn.QueryContext(t.Context(), query)
+		assert.NoError(t, err)
+		settings := map[string]Option[string]{}
+		for _, row := range values(t, rows) {
+			settings[row[0].Default("")] = row[1]
+		}
+		assert.NoError(t, rows.Close())
+		read = append(read, settings)
+	}
+	return session.NewDefaults(read[0], read[1])
+}
+
+// textContext is a context as the server reads it as text, with NULL as None.
+type textContext struct {
+	settings, variables map[string]Option[string]
+}
+
+// contextText returns a context's settings as @@ reads them, and its user variables, as text.
+func contextText(context session.Context) textContext {
+	text := textContext{settings: map[string]Option[string]{}, variables: map[string]Option[string]{}}
+	for name, value := range context.Settings {
+		text.settings[name] = value.Read().Text()
+	}
+	for name, value := range context.Variables {
+		text.variables[name] = value.Text()
+	}
+	return text
+}
+
+// serverContext reads from the server the settings and user variables that a context names.
+func serverContext(t *testing.T, conn *sql.Conn, context session.Context) textContext {
+	t.Helper()
+	read := textContext{settings: map[string]Option[string]{}, variables: map[string]Option[string]{}}
+	for prefix, names := range map[string][]string{"@@SESSION.": slices.Collect(maps.Keys(context.Settings)), "@": slices.Collect(maps.Keys(context.Variables))} {
+		into := read.variables
+		if prefix == "@@SESSION." {
+			into = read.settings
+		}
+		for _, name := range names {
+			rows, err := conn.QueryContext(t.Context(), "SELECT "+prefix+name)
+			assert.NoError(t, err)
+			into[name] = values(t, rows)[0][0]
+			assert.NoError(t, rows.Close())
+		}
+	}
+	return read
 }
 
 // Settings reads pair with nothing, so they need no request ID, and the reference's do not quarantine.
@@ -536,13 +729,11 @@ func TestMySQLReferenceConnectionResetEndsItsTransaction(t *testing.T) {
 	_, err = reference.Execute(it.InTestRequest(selectOrders))
 	assert.NoError(t, err)
 
-	transaction, err := m.MySQL().Candidate.Conn(t.Context())
-	assert.NoError(t, err)
-	t.Cleanup(func() { _ = transaction.Close() })
-	_, err = transaction.ExecContext(t.Context(), "SET autocommit = 0")
-	assert.NoError(t, err)
-	queried(t, transaction, selectOrders)
-	queried(t, m.MySQL().Candidate, selectOrders)
+	// Both sides connect with go-mysql, so their sessions start with the same character set.
+	transaction := m.MySQL().ConnectCandidate()
+	executed(t, transaction, "SET autocommit = 0")
+	executed(t, transaction, it.InTestRequest(selectOrders))
+	executed(t, m.MySQL().ConnectCandidate(), it.InTestRequest(selectOrders))
 	m.ExpectCalls(it.Calls{})
 }
 
@@ -929,13 +1120,9 @@ func TestMySQLCandidateUsesTheDatabaseItSelected(t *testing.T) {
 	assert.Equal(t, "information_schema", database)
 
 	// The candidate pairs with the reference only once it selected the same database.
-	candidate, err := m.MySQL().Candidate.Conn(t.Context())
-	assert.NoError(t, err)
-	defer candidate.Close()
-	_, err = candidate.ExecContext(t.Context(), "USE `information_schema`")
-	assert.NoError(t, err)
-	assert.NoError(t, candidate.QueryRowContext(t.Context(), it.InTestRequest("SELECT DATABASE()")).Scan(&database))
-	assert.Equal(t, "information_schema", database)
+	candidate := m.MySQL().ConnectCandidate()
+	executed(t, candidate, "USE `information_schema`")
+	assert.Equal(t, rowsOf(t, selected), rowsOf(t, executed(t, candidate, it.InTestRequest("SELECT DATABASE()"))))
 }
 
 func TestMySQLCandidateStatementInAnotherDatabaseIsNotPaired(t *testing.T) {

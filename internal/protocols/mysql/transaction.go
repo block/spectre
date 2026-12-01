@@ -12,6 +12,7 @@ import (
 
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
+	"github.com/block/spectre/internal/protocols/mysql/session"
 )
 
 type transactionPrefix struct{}
@@ -28,9 +29,11 @@ func newTransactionID() transactionID {
 	return typeid.Must(typeid.New[transactionID]())
 }
 
-// pairing is what egress pairs a unit by: its key, within the transaction it ran in.
+// pairing is what egress pairs a unit by: its key and session, within the transaction it ran in.
 type pairing struct {
 	Key normaliser.Key `json:"key"`
+	// Context is the session that a data statement ran under.
+	Context Option[session.Context] `json:"context,omitzero"`
 	// Opens pairs the first unit of a transaction only with the first unit of another.
 	Opens bool `json:"opens,omitzero"`
 	// Transaction pairs a unit only with units of the same transaction.
