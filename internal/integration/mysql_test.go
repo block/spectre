@@ -1673,9 +1673,9 @@ func TestMySQLRequestIDsThatCannotBeReadQuarantine(t *testing.T) {
 		},
 		"MalformedOnASet":          {statement: "SET @mark = 1 /* srid_nonsense */", failure: "request ID is invalid", route: "SET", detail: malformed},
 		"MalformedOnASettingsRead": {statement: "SELECT @@time_zone /* srid_nonsense */", failure: "request ID is invalid", route: "SELECT", detail: malformed},
-		"MalformedOnASelection":    {statement: "USE information_schema /* srid_nonsense */", failure: "request ID is invalid", route: "command", detail: malformed},
+		"MalformedOnASelection":    {statement: "USE information_schema /* srid_nonsense */", failure: "request ID is invalid", route: "USE", detail: malformed},
 		"ReferenceMalformedOnASelection": {
-			reference: true, statement: "USE information_schema /* srid_nonsense */", route: "command", detail: malformed,
+			reference: true, statement: "USE information_schema /* srid_nonsense */", route: "USE", detail: malformed,
 		},
 		"ReferenceMalformed":       {reference: true, statement: selectMerchantOneOrders + " /* srid_nonsense */", route: "SELECT", detail: malformed},
 		"ReferenceMalformedOnASet": {reference: true, statement: "SET @mark = 1 /* srid_nonsense */", route: "SET", detail: malformed},

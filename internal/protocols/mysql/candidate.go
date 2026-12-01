@@ -193,7 +193,7 @@ func (c *candidateConn) run(command normaliser.Command, statement session.Statem
 	if invalid, ok := malformed.Get(); ok {
 		if _, selects := normaliser.SelectedDatabase(command); selects {
 			// A selection claims no reply, so the claim below never sees its ID. The reference's has no route either.
-			c.server.unpaired(ctx, unsupportedRoute, invalid)
+			c.server.unpaired(ctx, normaliser.CommandRoute(command), invalid)
 			return nil, refusal("request ID is invalid")
 		}
 	}

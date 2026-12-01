@@ -15,6 +15,7 @@ import (
 	. "github.com/alecthomas/types/optional"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	_ "github.com/pingcap/tidb/pkg/parser/test_driver" // Literal values for the parser, without the rest of TiDB.
@@ -84,6 +85,16 @@ type Query struct {
 }
 
 func (Query) command() {}
+
+// Text returns the text a statement pairs by: what its tree restores to, and its hints. A statement
+// that cannot be restored pairs by the text it was sent as.
+func (q Query) Text() string {
+	var restored strings.Builder
+	if err := q.Statement.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &restored)); err != nil {
+		return q.SQL
+	}
+	return q.PairedBy(restored.String())
+}
 
 // PairedBy returns the text a statement pairs by, given what its tree restores to. The hints that the tree
 // lacks are part of it, so statements that differ only in them do not pair.

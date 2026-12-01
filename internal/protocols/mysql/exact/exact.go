@@ -6,17 +6,9 @@ package exact
 
 import (
 	"context"
-	"strings"
-	"unicode"
 
-	"github.com/pingcap/tidb/pkg/parser/format"
-
-	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 )
-
-// statementRoute names statements that start with no keyword.
-const statementRoute = model.Route("statement")
 
 // Normaliser pairs statements that parse to the same text in the same default database.
 type Normaliser struct{}
@@ -50,7 +42,7 @@ func (s *session) Reference(_ context.Context, command normaliser.Command, reply
 		}
 		return nil, nil
 	}
-	return []normaliser.Unit{{Route: route(text), Key: s.key(text), Reply: reply}}, nil
+	return []normaliser.Unit{{Route: normaliser.RouteOf(text), Key: s.key(text), Reply: reply}}, nil
 }
 
 // Candidate replays the reply of the same reference statement. Selecting a database
@@ -62,7 +54,7 @@ func (s *session) Candidate(ctx context.Context, command normaliser.Command, cla
 		s.database = database
 		return normaliser.OK{}, nil
 	}
-	return claim(ctx, route(text), s.key(text))
+	return claim(ctx, normaliser.RouteOf(text), s.key(text))
 }
 
 // pairing returns the text a statement pairs by, or the database it selects. A
@@ -76,11 +68,7 @@ func pairing(command normaliser.Command) (text, database string, selects bool) {
 	case normaliser.UnparsedQuery:
 		return command.SQL, "", false
 	case normaliser.Query:
-		var text strings.Builder
-		if err := command.Statement.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &text)); err != nil {
-			return command.SQL, "", false
-		}
-		return command.PairedBy(text.String()), "", false
+		return command.Text(), "", false
 	}
 	return "", "", false
 }
@@ -88,17 +76,4 @@ func pairing(command normaliser.Command) (text, database string, selects bool) {
 // key is what pairs a statement: its text, and the database that unqualified names are in.
 func (s *session) key(text string) normaliser.Key {
 	return normaliser.Key{Database: s.database, Statement: text}
-}
-
-// route is the statement's leading keyword in upper case, which names it without values.
-func route(sql string) model.Route {
-	trimmed := strings.TrimLeftFunc(sql, func(r rune) bool { return unicode.IsSpace(r) || r == '(' })
-	end := strings.IndexFunc(trimmed, func(r rune) bool { return !unicode.IsLetter(r) })
-	if end < 0 {
-		end = len(trimmed)
-	}
-	if end == 0 {
-		return statementRoute
-	}
-	return model.Route(strings.ToUpper(trimmed[:end]))
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 
+	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 )
 
@@ -267,6 +268,25 @@ func TestStatementsThatDoNotParseAreUnparsed(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			assert.Equal(t, []normaliser.Command{normaliser.UnparsedQuery{SQL: test.sql, Reason: test.reason}}, normaliser.NewParser().Parse(test.sql))
+		})
+	}
+}
+
+// A command's route is its statement's leading keyword, so a selection is routed as USE.
+func TestCommandsAreRoutedByTheirFirstKeyword(t *testing.T) {
+	for name, test := range map[string]struct {
+		command  normaliser.Command
+		expected model.Route
+	}{
+		"Select":       {command: normaliser.NewParser().Parse("/* tag */ select 1")[0], expected: "SELECT"},
+		"Parenthesis":  {command: normaliser.NewParser().Parse("(SELECT 1)")[0], expected: "SELECT"},
+		"Use":          {command: normaliser.NewParser().Parse("use shop /* tag */")[0], expected: "USE"},
+		"SelectedByID": {command: normaliser.UseDatabase{Name: "shop"}, expected: "USE"},
+		"Unparsed":     {command: normaliser.NewParser().Parse("SELEKT 1")[0], expected: "SELEKT"},
+		"NoKeyword":    {command: normaliser.NewParser().Parse("/* tag */ 1 SELEKT")[0], expected: "statement"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, test.expected, normaliser.CommandRoute(test.command))
 		})
 	}
 }

@@ -235,7 +235,7 @@ func (o *observer) statementUnits(command normaliser.Command, reply normaliser.R
 func (o *observer) offered(command normaliser.Command, statement session.Statement, reply normaliser.Reply,
 	named Option[engine.RequestID], malformed Option[error],
 ) ([]scopedUnit, model.Route) {
-	route, pairs := unsupportedRoute, false
+	route, pairs := normaliser.CommandRoute(command), false
 	requestID, units, conflict := o.transactions.scope(statement.Span, named, func(requestID Option[engine.RequestID]) []normaliser.Unit {
 		pairs = statement.Paired(requestID)
 		units, err := o.session.Reference(o.ctx, command, reply)
