@@ -25,8 +25,8 @@ func (r *runtimeCallbacks) add(function sobek.Callable) int {
 	return len(r.functions) - 1
 }
 
-// mapValue runs a mapping function on JSON decoded as its From type.
-func (r *runtimeCallbacks) mapValue(mapping Mapping, data []byte) (schema.Value, error) {
+// mapValue runs a mapping function on a value checked as its From type.
+func (r *runtimeCallbacks) mapValue(mapping Mapping, value schema.Value) (schema.Value, error) {
 	function, ok := mapping.function(r.functions)
 	if !ok {
 		return nil, errors.Errorf("JavaScript function mapping %s to %s is unavailable", mapping.From, mapping.To)
@@ -40,11 +40,11 @@ func (r *runtimeCallbacks) mapValue(mapping Mapping, data []byte) (schema.Value,
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	value, err := schema.Decode(from, data)
+	typed, err := schema.As(from, value)
 	if err != nil {
 		return nil, errors.Wrapf(err, "decode %s", mapping.From)
 	}
-	mapped, err := r.scope.Call(function, value)
+	mapped, err := r.scope.Call(function, typed)
 	if err != nil {
 		return nil, errors.Wrapf(err, "map %s to %s", mapping.From, mapping.To)
 	}
@@ -52,8 +52,8 @@ func (r *runtimeCallbacks) mapValue(mapping Mapping, data []byte) (schema.Value,
 	if !ok {
 		return nil, errors.Errorf("JavaScript function mapping %s to %s returned undefined", mapping.From, mapping.To)
 	}
-	typed, err := schema.As(to, result)
-	return typed, errors.Wrapf(err, "result of mapping %s to %s", mapping.From, mapping.To)
+	checked, err := schema.As(to, result)
+	return checked, errors.Wrapf(err, "result of mapping %s to %s", mapping.From, mapping.To)
 }
 
 // Callbacks are the mapping functions in one evaluator's runtime, so they are confined to its
@@ -66,11 +66,11 @@ func newCallbacks(runtime *runtimeCallbacks) Callbacks {
 	return Callbacks{runtime: Some(runtime)}
 }
 
-// Map decodes JSON as the mapping's From type, maps it, and checks the result is its To type.
-func (c Callbacks) Map(mapping Mapping, data []byte) (schema.Value, error) {
+// Map checks a value as the mapping's From type, maps it, and checks the result is its To type.
+func (c Callbacks) Map(mapping Mapping, value schema.Value) (schema.Value, error) {
 	runtime, ok := c.runtime.Get()
 	if !ok {
 		return nil, errors.Errorf("JavaScript function mapping %s to %s is unavailable", mapping.From, mapping.To)
 	}
-	return runtime.mapValue(mapping, data)
+	return runtime.mapValue(mapping, value)
 }

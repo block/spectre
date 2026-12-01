@@ -9,6 +9,7 @@ import (
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
+	"github.com/block/spectre/internal/baggage"
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
@@ -158,7 +159,7 @@ func recordingProxy(destination *httputil.ReverseProxy, recorded *recording, req
 		rewrite := destination.Rewrite
 		forward.Rewrite = func(request *httputil.ProxyRequest) {
 			rewrite(request)
-			setRequestID(request.Out.Header, id)
+			baggage.SetRequestID(request.Out.Header, id)
 		}
 	}
 	return &forward

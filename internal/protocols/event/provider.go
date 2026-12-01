@@ -1,7 +1,7 @@
 // Package event mirrors background work, such as cron ticks and queued jobs.
 //
-// The reference reports each start, SPECTRE streams the candidate the same work under a run ID,
-// and egress pairs the events both runs produce like any other dependency call.
+// SPECTRE streams the candidate each job the reference handles, and compares both runs' results.
+// Triggers, which enqueue jobs, pair through egress like any other dependency call.
 package event
 
 import (
@@ -52,7 +52,7 @@ func (p *Provider) Kinds() []state.Kind {
 			Settings: []state.Setting{{
 				Name:        "types",
 				Required:    true,
-				Description: "Each reference event type that starts the node's work.",
+				Description: "Each reference event type the node handles.",
 				Key:         "<event type>",
 				Unique:      true,
 			}},
@@ -60,7 +60,7 @@ func (p *Provider) Kinds() []state.Kind {
 		{
 			Direction:   model.Egress,
 			Protocol:    script.Protocol,
-			Description: "Module that sends events that start other work, such as queuing a job, scheduling a task or publishing a message.",
+			Description: "Module that triggers events that start other work, such as queuing a job, scheduling a task or publishing a message.",
 		},
 	}
 }

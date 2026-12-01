@@ -311,11 +311,13 @@ func TestMySQLStatementsOfARunPairByItsRequestID(t *testing.T) {
 	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService), it.Events(), it.Scripts(`
 		import { ingress } from "spectre";
 
-		ingress.event("jobs/refresh-orders").triggers();
+		interface RefreshOrders { merchant: number }
+
+		ingress.event("jobs/refresh-orders").match<RefreshOrders>();
 	`))
 	runs := m.Events().Receive()
-	requestID := m.Events().Start("jobs/refresh-orders")
-	assert.Equal(t, requestID.String(), it.NextRun(t, runs).GetRunId())
+	requestID := m.Events().Start("jobs/refresh-orders", `{"merchant":1}`)
+	assert.Equal(t, requestID.String(), it.NextRun(t, runs).RunID)
 	inRun := func(database *sql.DB) [][]Option[string] {
 		rows, err := database.QueryContext(t.Context(), it.InRequest(requestID, selectOrders))
 		assert.NoError(t, err)

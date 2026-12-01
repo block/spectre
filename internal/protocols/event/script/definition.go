@@ -11,10 +11,9 @@ import (
 )
 
 const (
-	triggersMethod = "triggers"
+	pairsMethod    = "pairs"
 	optionalMethod = "optional"
 	matchMethod    = "match"
-	pairsMethod    = "pairs"
 	payloadMethod  = "payload"
 	resultMethod   = "result"
 )
@@ -25,8 +24,8 @@ type definition struct {
 	runtime   *sobek.Runtime
 	declared  *Declarations
 	callbacks *runtimeCallbacks
-	// types holds every reference event type a rule has declared, so each has one rule.
-	types map[string]bool
+	// types holds each direction's declared reference event types, so each has one rule there.
+	types map[model.Direction]map[string]bool
 }
 
 func define(scope *javascript.Scope) (javascript.Members[Declarations, Callbacks], error) {
@@ -39,17 +38,17 @@ func newDefinition(scope *javascript.Scope) *definition {
 		runtime:   scope.Runtime(),
 		declared:  &Declarations{},
 		callbacks: newRuntimeCallbacks(scope),
-		types:     map[string]bool{},
+		types:     map[model.Direction]map[string]bool{model.Ingress: {}, model.Egress: {}},
 	}
 }
 
 // members defines ingress.event and egress.event.
 func (d *definition) members() (javascript.Members[Declarations, Callbacks], error) {
 	return javascript.Members[Declarations, Callbacks]{
-		Ingress: Some(d.runtime.ToValue(d.ingressRule)),
-		Egress:  Some(d.runtime.ToValue(d.egressRule)),
+		Ingress: Some(d.runtime.ToValue(func(call sobek.FunctionCall) sobek.Value { return d.rule(call, model.Ingress) })),
+		Egress:  Some(d.runtime.ToValue(func(call sobek.FunctionCall) sobek.Value { return d.rule(call, model.Egress) })),
 		Declared: func() Declarations {
-			return Declarations{Starts: slices.Clone(d.declared.Starts), Produced: slices.Clone(d.declared.Produced)}
+			return Declarations{Handled: slices.Clone(d.declared.Handled), Triggered: slices.Clone(d.declared.Triggered)}
 		},
 		Instance: newCallbacks(d.callbacks),
 	}, nil
@@ -62,101 +61,97 @@ func (d *definition) defineMethod(object *sobek.Object, owner, method string, fn
 	}
 }
 
-// eventType reads the event type that starts a rule, which no other rule may have.
-func (d *definition) eventType(call sobek.FunctionCall, qualified string) string {
+// pending is a rule whose payload comparison is not yet declared. Only egress rules are optional.
+type pending struct {
+	direction model.Direction
+	// owner names the rule's interface in errors.
+	owner     string
+	eventType string
+	candidate string
+	optional  bool
+}
+
+// rule starts a direction's rule for a reference event type, which no other rule there may have.
+func (d *definition) rule(call sobek.FunctionCall, direction model.Direction) sobek.Value {
+	qualified := string(direction) + ".event"
 	if len(call.Arguments) != 1 {
 		panic(d.runtime.NewTypeError("spectre.%s requires an event type", qualified))
 	}
 	eventType := d.scope.StringArgument(call, 0, qualified, "event type")
-	if d.types[eventType] {
+	if d.types[direction][eventType] {
 		panic(d.runtime.NewTypeError("spectre.%s event type %q already has a rule", qualified, eventType))
 	}
-	d.types[eventType] = true
-	return eventType
+	d.types[direction][eventType] = true
+	owner := "IngressEventRule"
+	if direction == model.Egress {
+		owner = "EgressEventRule"
+	}
+	return d.ruleObject(pending{direction: direction, owner: owner, eventType: eventType, candidate: eventType})
 }
 
-// ingressRule starts a rule for a reference event type that starts work.
-func (d *definition) ingressRule(call sobek.FunctionCall) sobek.Value {
-	eventType := d.eventType(call, "ingress.event")
-	rule := d.runtime.NewObject()
-	d.defineMethod(rule, "IngressEventRule", triggersMethod, func(call sobek.FunctionCall) sobek.Value {
-		candidate := eventType
-		switch len(call.Arguments) {
-		case 0:
-		case 1:
-			candidate = d.scope.StringArgument(call, 0, "IngressEventRule."+triggersMethod, "event type")
-		default:
-			panic(d.runtime.NewTypeError("spectre.IngressEventRule.%s takes at most an event type", triggersMethod))
-		}
-		index := len(d.declared.Starts)
-		d.declared.Starts = append(d.declared.Starts, Start{Type: eventType, Candidate: candidate})
-		trigger := d.runtime.NewObject()
-		d.defineMethod(trigger, "IngressEventTrigger", payloadMethod, func(call sobek.FunctionCall) sobek.Value {
-			d.declared.Starts[index].Payload = Some(d.mapping(call, "IngressEventTrigger."+payloadMethod))
-			return sobek.Undefined()
-		})
-		return trigger
-	})
-	return rule
-}
-
-// egressRule starts a rule for a reference event type that work produces.
-func (d *definition) egressRule(call sobek.FunctionCall) sobek.Value {
-	return d.egressRuleObject(d.eventType(call, "egress.event"), false)
-}
-
-// egressRuleObject is an egress rule for eventType whose comparison is not yet declared.
-func (d *definition) egressRuleObject(eventType string, optional bool) sobek.Value {
-	rule := d.runtime.NewObject()
-	d.defineMethod(rule, "EgressEventRule", optionalMethod, func(call sobek.FunctionCall) sobek.Value {
-		if len(call.Arguments) != 0 {
-			panic(d.runtime.NewTypeError("spectre.EgressEventRule.%s takes no arguments", optionalMethod))
-		}
-		return d.egressRuleObject(eventType, true)
-	})
-	d.defineMethod(rule, "EgressEventRule", matchMethod, func(call sobek.FunctionCall) sobek.Value {
-		return d.match(call, "EgressEventRule."+matchMethod, eventType, eventType, optional)
-	})
-	d.defineMethod(rule, "EgressEventRule", pairsMethod, func(call sobek.FunctionCall) sobek.Value {
-		const qualified = "EgressEventRule." + pairsMethod
+func (d *definition) ruleObject(rule pending) sobek.Value {
+	object := d.runtime.NewObject()
+	d.defineMethod(object, rule.owner, pairsMethod, func(call sobek.FunctionCall) sobek.Value {
+		qualified := rule.owner + "." + pairsMethod
 		if len(call.Arguments) != 1 {
 			panic(d.runtime.NewTypeError("spectre.%s requires an event type", qualified))
 		}
-		candidate := d.scope.StringArgument(call, 0, qualified, "event type")
-		pairing := d.runtime.NewObject()
-		d.defineMethod(pairing, "EgressEventPairing", matchMethod, func(call sobek.FunctionCall) sobek.Value {
-			return d.match(call, "EgressEventPairing."+matchMethod, eventType, candidate, optional)
-		})
-		d.defineMethod(pairing, "EgressEventPairing", payloadMethod, func(call sobek.FunctionCall) sobek.Value {
-			mapping := d.mapping(call, "EgressEventPairing."+payloadMethod)
-			return d.produce(Produced{Type: eventType, Candidate: candidate, Compared: mapping.To, Payload: Some(mapping)}, optional)
-		})
-		return pairing
+		rule.candidate = d.scope.StringArgument(call, 0, qualified, "event type")
+		return d.ruleObject(rule)
 	})
-	return rule
-}
-
-// match receives the type name compile inserts, and compares payloads as that type unchanged.
-func (d *definition) match(call sobek.FunctionCall, qualified, eventType, candidate string, optional bool) sobek.Value {
-	if len(call.Arguments) != 1 {
-		panic(d.runtime.NewTypeError("spectre.%s requires a type name", qualified))
+	if rule.direction == model.Egress {
+		d.defineMethod(object, rule.owner, optionalMethod, func(call sobek.FunctionCall) sobek.Value {
+			if len(call.Arguments) != 0 {
+				panic(d.runtime.NewTypeError("spectre.%s.%s takes no arguments", rule.owner, optionalMethod))
+			}
+			rule.optional = true
+			return d.ruleObject(rule)
+		})
 	}
-	compared := d.scope.TypeNameArgument(call, 0, qualified, "type name")
-	return d.produce(Produced{Type: eventType, Candidate: candidate, Compared: compared}, optional)
+	d.defineMethod(object, rule.owner, matchMethod, func(call sobek.FunctionCall) sobek.Value {
+		qualified := rule.owner + "." + matchMethod
+		if len(call.Arguments) != 1 {
+			panic(d.runtime.NewTypeError("spectre.%s requires a type name", qualified))
+		}
+		return d.declare(rule, Comparison{Compared: d.scope.TypeNameArgument(call, 0, qualified, "type name")})
+	})
+	d.defineMethod(object, rule.owner, payloadMethod, func(call sobek.FunctionCall) sobek.Value {
+		return d.declare(rule, mapped(d.mapping(call, rule.owner+"."+payloadMethod)))
+	})
+	return object
 }
 
-// produce declares a produced event type, whose route is the candidate's type, and returns
-// the object that maps its result.
-func (d *definition) produce(produced Produced, optional bool) sobek.Value {
-	d.scope.DeclareEndpoint(javascript.NewEndpoint(model.Egress, Protocol, produced.Candidate, produced.Compared, optional))
-	index := len(d.declared.Produced)
-	d.declared.Produced = append(d.declared.Produced, produced)
+// declare records a rule. An egress rule's triggers pair under the candidate's type, and an
+// ingress rule returns the object that declares how its run results compare.
+func (d *definition) declare(rule pending, payload Comparison) sobek.Value {
+	event := Event{Type: rule.eventType, Candidate: rule.candidate, Payload: payload}
+	if rule.direction == model.Egress {
+		d.scope.DeclareEndpoint(javascript.NewEndpoint(model.Egress, Protocol, event.Candidate, payload.Compared, rule.optional))
+		d.declared.Triggered = append(d.declared.Triggered, event)
+		return sobek.Undefined()
+	}
+	index := len(d.declared.Handled)
+	d.declared.Handled = append(d.declared.Handled, Handled{Event: event})
 	result := d.runtime.NewObject()
-	d.defineMethod(result, "EgressEventResult", resultMethod, func(call sobek.FunctionCall) sobek.Value {
-		d.declared.Produced[index].Result = Some(d.mapping(call, "EgressEventResult."+resultMethod))
+	d.defineMethod(result, "IngressEventResult", resultMethod, func(call sobek.FunctionCall) sobek.Value {
+		const qualified = "IngressEventResult." + resultMethod
+		switch len(call.Arguments) {
+		case 1:
+			compared := d.scope.TypeNameArgument(call, 0, qualified, "type name")
+			d.declared.Handled[index].Result = Some(Comparison{Compared: compared})
+		case 3:
+			d.declared.Handled[index].Result = Some(mapped(d.mapping(call, qualified)))
+		default:
+			panic(d.runtime.NewTypeError("spectre.%s requires a type, or two types and a function", qualified))
+		}
 		return sobek.Undefined()
 	})
 	return result
+}
+
+// mapped compares values as the mapping's To type.
+func mapped(mapping Mapping) Comparison {
+	return Comparison{Compared: mapping.To, Map: Some(mapping)}
 }
 
 // mapping receives the two type names compile inserts before a mapping function.

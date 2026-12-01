@@ -9,6 +9,7 @@ import (
 
 	"github.com/alecthomas/errors"
 
+	"github.com/block/spectre/internal/baggage"
 	"github.com/block/spectre/internal/httpservice"
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/netaddr"
@@ -39,7 +40,7 @@ func NewReverseProxy(ctx context.Context, target *netaddr.Endpoint, transport ne
 			}
 			request.Out.Header.Del("X-Real-IP")
 			// Only a forwarding point adds a request ID, so no sender ever chooses one.
-			removeRequestID(request.Out.Header)
+			baggage.RemoveRequestID(request.Out.Header)
 			request.SetXForwarded()
 			// Drop X-Forwarded-Host so the inbound host is never forwarded as a hint.
 			request.Out.Header.Del("X-Forwarded-Host")

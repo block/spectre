@@ -8,33 +8,36 @@ import (
 	"github.com/block/spectre/internal/schema"
 )
 
-// Declarations are what scripts declare through the event binding.
+// Declarations are what scripts declare through the event binding, in declaration order.
 type Declarations struct {
-	// Starts are the reference event types that start work, in declaration order.
-	Starts []Start
-	// Produced are the reference event types that work produces, in declaration order.
-	Produced []Produced
+	// Handled are the reference event types whose runs are shadowed, from ingress.event.
+	Handled []Handled
+	// Triggered are the reference event types whose triggers pair, from egress.event.
+	Triggered []Event
 }
 
-// Start is a reference event type that starts work, and what the candidate receives for it.
-type Start struct {
-	Type      string
-	Candidate string
-	// Payload maps the reference's payload to the candidate's. Without it, the payload passes unchanged.
-	Payload Option[Mapping]
-}
-
-// Produced is a reference event type that work produces, and how the candidate's events pair with it.
-type Produced struct {
+// Event is a reference event type, and how the candidate's events of its paired type compare.
+type Event struct {
 	Type string
-	// Candidate is the candidate's event type, which is also the route both sides pair under.
+	// Candidate is the candidate's event type, which is also the route triggers pair under.
 	Candidate string
-	// Compared is the type both sides' payloads are compared as.
+	// Payload is how both sides' payloads compare, and for a run, what the candidate receives.
+	Payload Comparison
+}
+
+// Handled is a reference event type whose runs are shadowed.
+type Handled struct {
+	Event
+	// Result says how a run's results compare. Without it, they compare as JSON of any shape.
+	Result Option[Comparison]
+}
+
+// Comparison is how the reference's and the candidate's values compare.
+type Comparison struct {
+	// Compared is the type both sides' values are compared as.
 	Compared schema.TypeRef
-	// Payload maps the reference's payload to a Compared value. Without it, the payload passes unchanged.
-	Payload Option[Mapping]
-	// Result maps the reference's result to the candidate's. Without it, the result passes unchanged.
-	Result Option[Mapping]
+	// Map maps the reference's value to a Compared value. Without it, the value passes unchanged.
+	Map Option[Mapping]
 }
 
 // Mapping is a script function from a value of type From to a value of type To.

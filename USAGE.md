@@ -568,80 +568,103 @@ They never include a statement or its values.
 
 Events cover background work: work that no request starts, such as a scheduled
 job, a timer, a queued job or a consumed message. Set `--event-reference-listen=ADDRESS` to serve
-them. The reference reports its events there, and the candidate receives runs from
-and reports its events to `--event-candidate-listen`. Both listeners must be on a
-loopback address or a unix socket. Each serves the Connect service
-`spectre.event.v1.EventService` in `proto/spectre/event/v1/event.proto`.
+them. The reference reports its events there, and the candidate reports its
+events to and receives runs from `--event-candidate-listen`. Both listeners must
+be on a loopback address or a unix socket, and serve plain HTTP with JSON bodies
+of at most 1 MiB.
 
-An event has a type, a JSON payload, and attributes that are logged but never
-compared. Each side uses its own type names, such as `sidekiq/SendInvoiceWorker`
-for the reference and `jobs/send-invoice` for the candidate, and scripts map
-one onto the other.
+An event is either side of a job. A service *triggers* an event when it enqueues
+work, and *handles* one when it runs that work. Each side uses its own type
+names, such as `SendInvoiceWorker` for the reference and `jobs/send-invoice` for
+the candidate, and scripts map one onto the other.
 
-The reference calls `Report` when work starts, and again for each event that
-work produces, such as a job it enqueues:
+| Endpoint | Listener | Purpose |
+| --- | --- | --- |
+| `POST /events` | both | Report an event that the service triggers or handles. |
+| `GET /events` | candidate | Receive runs to handle, as Server-Sent Events. |
+| `POST /events/{run_id}/result` | both | Report a run's result. |
 
-- For an event that starts work, `Report` returns a run ID when the run is
-  shadowed. The candidate then receives the run from its `Receive` stream, with
-  the event in the candidate's terms. Without a run ID, the reference runs the
-  work as usual and nothing is compared.
-- For an event that work produces, the reference passes the run ID and what its
-  send returned, either a message or a failure. Events outside a run are not
-  compared.
+`POST /events` takes `kind`, either `trigger` or `handle`, the event's `type`, a
+JSON `payload`, and optional string `attributes`, which are logged but never
+compared:
+
+```json
+{"kind": "handle", "type": "SendInvoiceWorker", "payload": {"invoice_id": 7}, "attributes": {"queue": "default"}}
+```
+
+Only the reference reports the events it handles. Before it runs a job, it
+reports the job as a `handle` event:
+
+- When the run is shadowed, SPECTRE answers `200` with `{"run_id": "..."}`, and
+  sends the candidate the same job in its own terms. The reference runs the job
+  as usual, then posts the job's result to `/events/{run_id}/result`.
+- Otherwise SPECTRE answers `204`, and nothing about the job is compared.
+
+The candidate keeps a `GET /events` stream open. Each run arrives as an event
+named `run`, whose data is `{"run_id", "type", "payload", "attributes"}`. The
+candidate runs the job and posts its result to `/events/{run_id}/result`.
+Results are JSON of any shape, and answer `204`. A run is shadowed only while a
+stream is open and fewer than `--event-run-queue` runs are waiting. Runs still
+queued when the last stream closes are dropped. The candidate reporting an event
+it handles gets a `409`, and quarantines it as `unmatched`.
 
 A run ID is the run's request ID, as an ID that ingress gives a mirrored request
 is. Both services must pass it on to every dependency call their work for the
 run makes: as the `spectre_request_id` member of the `baggage` header, and in a
 comment on each MySQL statement. Egress then pairs those calls within the run.
 
-The candidate keeps a `Receive` stream open, runs each run it receives, and calls
-`Report` with the run ID for each event the work produces. `Report` returns the
-reference's result for the paired event, in place of a real send. A run is
-shadowed only while a `Receive` stream is open and fewer than
-`--event-trigger-queue` runs are waiting. Runs still queued when the last stream
-closes are dropped.
+Both sides report each event they trigger, with the request or run's `baggage`,
+as a `trigger` event. SPECTRE answers `204` at once. Triggers pair within a
+request as egress calls do. The candidate should report its trigger instead of
+enqueuing the job, because the reference's copy of the job is the one that runs.
+A reference trigger outside a mirrored request or shadowed run is not compared.
+A candidate trigger outside one gets a `409`, and quarantines the candidate as
+`pairing`.
 
-Scripts declare the event types. `ingress.event(type)` declares a reference type
-that starts work, and `.triggers(candidateType?)` names the candidate's type,
-which defaults to the same name. `.payload<From, To>(map)` maps the reference's
-payload into the candidate's.
+Scripts declare event types by direction. `ingress.event(type)` declares a
+reference type whose runs are shadowed, and `egress.event(type)` one whose
+triggers pair. Both take the reference's type, and:
 
-`egress.event(type)` declares a reference type that work produces.
-`.optional()` lets the candidate leave it out. `.match<T>()` compares the
-candidate's events of the same type as `T`. `.pairs(candidateType)` pairs it with
-a candidate type of another name, and then `.match<T>()` compares both as `T`, or
-`.payload<From, To>(map)` maps the reference's payload into the candidate's type
-`To` and compares as that. `.result<From, To>(map)` maps the reference's
-result into what the candidate expects. Failures and unmapped results pass
-unchanged. Events pair within a run as egress calls do, so a candidate event that
-differs quarantines the candidate as `divergent`, and a missing one as
-`unmatched`.
+- `.pairs(candidateType)` names the candidate's type, which defaults to the same name.
+- `.match<T>()` compares both sides' payloads as `T`.
+- `.payload<From, To>(map)` maps the reference's payload into the candidate's
+  type `To`, and compares as that. For a run, the candidate receives the mapped payload.
+
+Only `egress.event` has `.optional()`, which lets the candidate leave out a
+trigger of the type. Only `ingress.event` says how run results compare, after
+`.match` or `.payload`. `.result<T>()` compares both sides' results as `T`, and
+`.result<From, To>(map)` maps the reference's result into the candidate's type
+`To`. Without either, results compare as JSON of any shape. Only types declared
+with `ingress.event` are shadowed. A job that a service both handles and
+triggers needs both declarations, which can share a mapping function.
 
 ```ts
 import { egress, ingress } from "spectre";
 // Schema types: the reference names a job's arguments after its method's parameters.
-import type { InvoiceArgs, InvoiceJob, Pushed, Enqueued } from "jobs";
+import type { InvoiceArgs, InvoiceJob, Sent, Delivered, RateTick } from "jobs";
 
-// The reference's queued job starts work, which the candidate runs as its own job type.
+const toJob = (args: InvoiceArgs): InvoiceJob => ({ invoiceId: args.invoice_id });
+
+// The reference's queued job, which the candidate runs as its own job type.
 ingress
-  .event("sidekiq/SendInvoiceWorker")
-  .triggers("jobs/send-invoice")
-  .payload<InvoiceArgs, InvoiceJob>((args) => ({ invoiceId: args.invoice_id }));
+  .event("SendInvoiceWorker")
+  .pairs("jobs/send-invoice")
+  .payload<InvoiceArgs, InvoiceJob>(toJob)
+  .result<Sent, Delivered>((sent) => ({ delivered: sent.ok }));
+// Enqueuing the same job.
+egress.event("SendInvoiceWorker").pairs("jobs/send-invoice").payload<InvoiceArgs, InvoiceJob>(toJob);
 // A scheduled task that both sides name alike.
-ingress.event("cron/refresh-rates").triggers();
-
-// The reference enqueues a job that the candidate enqueues on its own queue.
-egress
-  .event("sidekiq/push/SendInvoiceWorker")
-  .pairs("jobs/enqueue/send-invoice")
-  .payload<InvoiceArgs, InvoiceJob>((args) => ({ invoiceId: args.invoice_id }))
-  .result<Pushed, Enqueued>((pushed) => ({ jobId: pushed.jid }));
-egress.event("audit/record").optional().match<InvoiceJob>();
+ingress.event("cron/refresh-rates").match<RateTick>();
+// A job that the candidate may not enqueue.
+egress.event("RecordAudit").optional().match<InvoiceJob>();
 ```
 
 Event quarantines have the protocol `event`, and their route is the event type.
-The candidate reporting an event that starts work quarantines it as `unmatched`,
-because only the reference starts work.
+A run result that differs quarantines the candidate as `divergent`. A trigger
+that differs does too, and a missing one quarantines it as `unmatched`.
+`--event-run-timeout` bounds how long a run waits for both results. A candidate
+that has not posted its result by then is quarantined as `unable`. A run whose
+reference posts no result is dropped, because the reference may have stopped.
 
 ### Quarantine
 
@@ -779,6 +802,8 @@ The `spectre` module provides:
 | --- | --- |
 | `ingress.http(select)` | Start a rule that decides how responses are compared. |
 | `egress.http(pattern)` | Declare a dependency endpoint, as `<METHOD> <host>/<path>`. |
+| `ingress.event(type)` | Declare a background job type whose runs are shadowed, as [Events](#events) describes. |
+| `egress.event(type)` | Declare a background job type whose triggers pair. |
 | `field<T, "path">(normalise)` | Normalise one field of every `T`. |
 | `message<T, N>(normalise?)` | Declare `N` as the normalised type of `T`, and normalise every `T`. |
 | `variable(name)` | Read a script variable. |
@@ -918,10 +943,10 @@ status = "pending"
 | `<direction>.<protocol>` | A kind of IO the node's own code performs, holding that kind's settings. |
 
 The kinds of IO are `ingress[http]`, which lists the routes it handles under
-`routes`, `ingress[event]`, which lists the reference event types that start its
-work under `types`, and `egress[http]`, `egress[mysql]` and `egress[event]`,
+`routes`, `ingress[event]`, which lists the reference event types it handles
+under `types`, and `egress[http]`, `egress[mysql]` and `egress[event]`,
 which take no settings. Write a node that sends MySQL statements as
-`[nodes.<id>.egress.mysql]`. A start event whose type no node lists quarantines
+`[nodes.<id>.egress.mysql]`. A handled event whose type no node lists quarantines
 the candidate as `unlisted`, and one in a pending node is not shadowed.
 
 A node with no IO is a library, shared by more than one other node. Each route
