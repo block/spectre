@@ -8,7 +8,6 @@ import (
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
-	"github.com/pingcap/tidb/pkg/parser/charset"
 )
 
 // Settings that the session keeps in step with others.
@@ -64,15 +63,14 @@ type table struct {
 	aliases map[string]string
 	// ignored settings change nothing a statement returns.
 	ignored map[string]bool
-	// volatile settings change with every statement, so they are ignored, and reads of them are not answered.
+	// volatile settings take their values from the statements run or the time, unless set, so reads of them are
+	// not answered, and statements after a SET of one are unknown.
 	volatile map[string]bool
 	// handshake settings take the handshake collation's values, and DEFAULT gives them the global values.
 	handshake []string
 	// modes are the SQL modes in the order @@sql_mode lists them, and combined those that turn others on.
 	modes    []SQLMode
 	combined map[SQLMode][]SQLMode
-	// collations are the collations that character sets other than utf8mb4 take when none is named.
-	collations map[string]string
 }
 
 func newTable() *table {
@@ -109,9 +107,6 @@ func newTable() *table {
 				"STRICT_TRANS_TABLES", "STRICT_ALL_TABLES", "NO_ZERO_IN_DATE", "NO_ZERO_DATE", "ERROR_FOR_DIVISION_BY_ZERO",
 				"NO_ENGINE_SUBSTITUTION",
 			},
-		},
-		collations: map[string]string{
-			"utf8mb3": "utf8mb3_general_ci", "latin1": "latin1_swedish_ci", "ascii": "ascii_general_ci", binaryCharacterSet: binaryCharacterSet,
 		},
 	}
 }
@@ -249,12 +244,13 @@ func (t *table) followed(name string) bool {
 	return !t.ignored[name] && !t.volatile[name]
 }
 
-// isVolatile reports whether a setting changes with every statement.
+// isVolatile reports whether a setting's value depends on the statements run or the time, unless it is set.
 func (t *table) isVolatile(name string) bool {
 	return t.volatile[name]
 }
 
-// shown returns the value of a setting that SHOW VARIABLES lists as text. SHOW lists NULL as empty.
+// shown returns the value of a setting that SHOW VARIABLES lists as text. SHOW lists NULL as empty, and
+// integers as digits, which a SET of the setting would reject.
 func (t *table) shown(name string, value Option[string]) (SettingValue, error) {
 	how, _ := t.rule(name)
 	listed, present := value.Get()
@@ -263,6 +259,12 @@ func (t *table) shown(name string, value Option[string]) (SettingValue, error) {
 		return NullSetting{}, nil
 	case !present:
 		return t.setting(name, NullValue{})
+	case how.kind == integer:
+		number, err := strconv.ParseUint(listed, 10, 64)
+		if err != nil {
+			return nil, errors.Errorf("%s: the value is not an unsigned integer", name)
+		}
+		return t.setting(name, UnsignedValue(number))
 	}
 	return t.setting(name, StringValue(listed))
 }
@@ -299,7 +301,11 @@ func (t *table) converted(how setting, value Value) (SettingValue, error) {
 	if !ok {
 		return nil, errors.New("the value is not a string")
 	}
-	name := strings.TrimSpace(string(given))
+	name := string(given)
+	if how.kind != text && strings.TrimSpace(name) != name {
+		// The server rejects names with spaces around them.
+		return nil, errors.New("the value has spaces around it")
+	}
 	switch how.kind {
 	case enum:
 		return enumOf(name, how.values)
@@ -329,10 +335,11 @@ func flagOf(value Value) (SettingValue, error) {
 			return Flag(value == 1), nil
 		}
 	case StringValue:
-		switch strings.ToUpper(strings.TrimSpace(string(value))) {
-		case "1", "ON", "TRUE":
+		// The server reads only the names of the two values from a string.
+		switch strings.ToUpper(string(value)) {
+		case "ON":
 			return Flag(true), nil
-		case "0", "OFF", "FALSE":
+		case "OFF":
 			return Flag(false), nil
 		}
 	case NullValue, DecimalValue, DoubleValue:
@@ -340,7 +347,7 @@ func flagOf(value Value) (SettingValue, error) {
 	return nil, errors.New("the value is not a boolean")
 }
 
-// integerOf accepts a string of digits, which the server rejects, so no setting the server accepted is lost.
+// integerOf rejects strings, as the server does.
 func integerOf(value Value) (SettingValue, error) {
 	switch value := value.(type) {
 	case SignedValue:
@@ -349,11 +356,7 @@ func integerOf(value Value) (SettingValue, error) {
 		}
 	case UnsignedValue:
 		return Integer(value), nil
-	case StringValue:
-		if number, err := strconv.ParseUint(strings.TrimSpace(string(value)), 10, 64); err == nil {
-			return Integer(number), nil
-		}
-	case NullValue, DecimalValue, DoubleValue:
+	case StringValue, NullValue, DecimalValue, DoubleValue:
 	}
 	return nil, errors.New("the value is not an unsigned integer")
 }
@@ -397,7 +400,10 @@ func writtenCollation(name string) string {
 func (t *table) modesOf(value string) (SettingValue, error) {
 	set := map[SQLMode]bool{}
 	for name := range strings.SplitSeq(value, ",") {
-		mode := SQLMode(strings.ToUpper(strings.TrimSpace(name)))
+		if strings.TrimSpace(name) != name {
+			return nil, errors.New("the value has spaces around a mode")
+		}
+		mode := SQLMode(strings.ToUpper(name))
 		if mode == "" {
 			continue
 		}
@@ -418,7 +424,14 @@ func (t *table) modesOf(value string) (SettingValue, error) {
 	return listed, nil
 }
 
-// timeZoneOf reads an offset, which may have one-digit hours, SYSTEM, or the name of a zone.
+// lowestOffset and highestOffset are the limits, in minutes, of the offsets that the server accepts: -13:59 and +14:00.
+const (
+	lowestOffset  = -(13*60 + 59)
+	highestOffset = 14 * 60
+)
+
+// timeZoneOf reads an offset, which may have one-digit hours and lies between the server's limits, SYSTEM, or
+// the name of a zone.
 func timeZoneOf(zone string) (SettingValue, error) {
 	switch {
 	case strings.EqualFold(zone, "SYSTEM"):
@@ -438,6 +451,9 @@ func timeZoneOf(zone string) (SettingValue, error) {
 	if zone[0] == '-' {
 		offset = -offset
 	}
+	if offset < lowestOffset || offset > highestOffset {
+		return nil, errors.New("the time zone offset is beyond the server's limits")
+	}
 	return TimeZoneOffset{Minutes: offset}, nil
 }
 
@@ -448,44 +464,4 @@ func localeOf(value string) (SettingValue, error) {
 		return nil, errors.New("the value is not a locale")
 	}
 	return Text(strings.ToLower(language) + "_" + strings.ToUpper(region)), nil
-}
-
-// defaultCollation returns the collation a character set takes when none is named, given the session's
-// collation for utf8mb4.
-func (t *table) defaultCollation(characterSet, utf8mb4 string) (string, error) {
-	if characterSet == "utf8mb4" {
-		return utf8mb4, nil
-	}
-	if collation, ok := t.collations[characterSet]; ok {
-		return collation, nil
-	}
-	return "", errors.New("the character set's default collation is unknown")
-}
-
-// compiledCollation returns the collation that a character set has when the session names none. Unlike the
-// default collation, it ignores default_collation_for_utf8mb4.
-func (t *table) compiledCollation(characterSet string) (string, bool) {
-	if characterSet == "utf8mb4" {
-		return "utf8mb4_0900_ai_ci", true
-	}
-	collation, ok := t.collations[characterSet]
-	return collation, ok
-}
-
-// handshakeCollation returns the character set and collation that a handshake's collation ID names.
-func handshakeCollation(id uint8) (characterSet, collation string, err error) {
-	named, err := charset.GetCollationByID(int(id))
-	if err != nil {
-		return "", "", errors.Errorf("the handshake's collation %d is unknown", id)
-	}
-	return writtenCharacterSet(named.CharsetName), writtenCollation(named.Name), nil
-}
-
-// collationCharacterSet returns the character set of a collation.
-func collationCharacterSet(name string) (string, error) {
-	named, err := charset.GetCollationByName(strings.Replace(name, "utf8mb3_", "utf8_", 1))
-	if err != nil {
-		return "", errors.New("the collation is unknown")
-	}
-	return writtenCharacterSet(named.CharsetName), nil
 }

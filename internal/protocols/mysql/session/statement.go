@@ -37,6 +37,8 @@ type classified struct {
 	// unsupported is why the proxy cannot follow an Unsupported statement.
 	unsupported string
 	control     Option[control]
+	// changesDefaults is whether it may change the defaults that the server gives new sessions.
+	changesDefaults bool
 }
 
 // classify returns what a command does to its connection.
@@ -48,6 +50,10 @@ func classify(command normaliser.Command) classified {
 		// The parser rejects some transaction statements, such as BEGIN WORK.
 		if read, ok := readControl(command.SQL); ok {
 			return controlled(read)
+		}
+		if words := statementWords(command.SQL); len(words) > 0 && words[0] == setWord {
+			// The parser rejects some that the server accepts, such as SET NAMES of a character set it lacks.
+			return classified{kind: Unsupported, unsupported: "the SET statement is not read"}
 		}
 		return classified{kind: Data}
 	case normaliser.Query:
@@ -64,10 +70,13 @@ func classifyStatement(query normaliser.Query) classified {
 		for _, variable := range statement.Variables {
 			// A global setting changes the server, not the session, so it is paired as any other change.
 			if variable.IsGlobal || variable.IsInstance {
-				return classified{kind: Data}
+				return classified{kind: Data, changesDefaults: true}
 			}
 		}
 		return classified{kind: Setting}
+	case *ast.CreateDatabaseStmt, *ast.AlterDatabaseStmt, *ast.DropDatabaseStmt:
+		// A database's character set is a default of the sessions that select it.
+		return classified{kind: Data, changesDefaults: true}
 	case *ast.SelectStmt:
 		if readsSettings(statement) {
 			return classified{kind: SettingsRead}

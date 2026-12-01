@@ -130,7 +130,7 @@ func readControl(sql string) (control, bool) {
 			return begin{}, true
 		}
 	case "start":
-		if len(rest) > 0 && rest[0] == "transaction" {
+		if len(rest) > 0 && rest[0] == transactionWord {
 			return readBegin(rest[1:])
 		}
 	case "commit":
@@ -215,6 +215,12 @@ func hasWords(words []string, prefix ...string) bool {
 	return len(words) >= len(prefix) && slices.Equal(words[:len(prefix)], prefix)
 }
 
+// Words of statements that statementWords reads.
+const (
+	setWord         = "set"
+	transactionWord = "transaction"
+)
+
 // statementWords returns a statement's words in lower case, without comments, with each literal as "?" and
 // each quoted name unquoted.
 func statementWords(sql string) []string {
@@ -245,15 +251,20 @@ func statementWords(sql string) []string {
 	return words
 }
 
+// setsTransaction reports whether a SET statement's words are SET TRANSACTION's, with or without a scope,
+// whose assignments the parser names rather than the client.
+func setsTransaction(words []string) bool {
+	return len(words) > 2 && words[0] == setWord && (words[1] == transactionWord || words[2] == transactionWord)
+}
+
 // oneShots reports which of a SET's assignments hold for the next transaction only: all of SET TRANSACTION's, and
 // unscoped @@transaction_isolation or @@transaction_read_only. It is false when they cannot be told apart.
-func oneShots(sql string, assignments int) (oneShot []bool, ok bool) {
-	words := statementWords(sql)
+func oneShots(words []string, assignments int) (oneShot []bool, ok bool) {
 	oneShot = make([]bool, assignments)
-	if len(words) < 2 || words[0] != "set" {
+	if len(words) < 2 || words[0] != setWord {
 		return nil, false
 	}
-	if words[1] == "transaction" {
+	if words[1] == transactionWord {
 		for index := range oneShot {
 			oneShot[index] = true
 		}

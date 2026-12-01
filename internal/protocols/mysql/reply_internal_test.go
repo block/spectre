@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alecthomas/assert/v2"
 	"github.com/alecthomas/errors"
@@ -255,6 +256,31 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 			}
 			assert.Equal(t, test.expected, reason)
 			assert.True(t, budget.Reserve(budget.Limit()))
+		})
+	}
+}
+
+// A reference statement that may change the defaults of new sessions makes the next connection read them again.
+func TestReferenceChangesToTheServersDefaultsAreReadAgain(t *testing.T) {
+	failed := normaliser.Error{Code: 1227, State: "42000", Message: "Access denied"}
+	for name, test := range map[string]struct {
+		text      string
+		result    normaliser.Reply
+		forgotten bool
+	}{
+		"SetGlobal":      {text: "SET GLOBAL sql_mode = 'ANSI'", result: normaliser.OK{}, forgotten: true},
+		"FailedGlobal":   {text: "SET GLOBAL sql_mode = 'ANSI'", result: failed},
+		"CreateDatabase": {text: "CREATE DATABASE shop CHARACTER SET latin1", result: normaliser.OK{}, forgotten: true},
+		"DropDatabase":   {text: "DROP DATABASE shop", result: normaliser.OK{}, forgotten: true},
+		"SetSession":     {text: "SET sql_mode = 'ANSI'", result: normaliser.OK{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := budgetedServer()
+			server.facts = Some(upstreamFacts{version: "8.4.0", read: time.Now()})
+			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			observer.sent(append([]byte{mysql.COM_QUERY}, test.text...), true)
+			receive(observer, resultsOf([]normaliser.Reply{test.result}, outsideTransaction))
+			assert.Equal(t, test.forgotten, !server.facts.Ok())
 		})
 	}
 }
@@ -591,10 +617,17 @@ func frame(sequence uint8, payload []byte) []byte {
 
 // testSession is a connection's session on a server that has only the transaction settings, none compared.
 func testSession() *session.Session {
-	return session.New(session.NewDefaults(session.Read{Session: map[string]Option[string]{
+	settings := map[string]Option[string]{
 		"autocommit": Some("ON"), "completion_type": Some("NO_CHAIN"), "transaction_isolation": Some("REPEATABLE-READ"),
 		"transaction_read_only": Some("OFF"),
-	}}), mysql.DEFAULT_COLLATION_ID, None[string]())
+	}
+	variables := map[string]session.Variable{}
+	for name, value := range settings {
+		variables[name] = session.Variable{Value: value}
+	}
+	collations := map[string]session.Collation{"utf8mb4_0900_ai_ci": {ID: uint16(mysql.DEFAULT_COLLATION_ID), CharacterSet: "utf8mb4", Default: true, Width: 4}}
+	return session.New(session.NewDefaults(session.Read{Session: settings, Variables: variables, Collations: collations}),
+		mysql.DEFAULT_COLLATION_ID, None[string]())
 }
 
 // handshakeContext is the context of a statement on a testSession, with user variables.

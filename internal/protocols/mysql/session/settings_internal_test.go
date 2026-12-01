@@ -67,6 +67,13 @@ func TestContextJSONIsTheDeclaredContext(t *testing.T) {
 		`"characteristics":{"isolation":"READ-COMMITTED","readOnly":true,"consistentSnapshot":false}}`, string(data))
 }
 
+// Zones that differ only in case are the same zone, so they pair.
+func TestNamedTimeZonesPairWithoutRegardToCase(t *testing.T) {
+	data, err := json.Marshal(NamedTimeZone("Australia/Sydney"))
+	assert.NoError(t, err)
+	assert.Equal(t, `{"kind":"named","name":"australia/sydney"}`, string(data))
+}
+
 func payloadSchema(t *testing.T) *schema.Schema {
 	t.Helper()
 	payloads, err := os.ReadFile("../scripted/payloads.d.ts")

@@ -5,11 +5,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
 
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
@@ -37,14 +35,15 @@ type textCollation struct {
 }
 
 // textColumns are how a connection's results describe text: in the character set of the results, or, while
-// character_set_results is NULL, in the text's own.
+// character_set_results is NULL, in the text's own. Settings hold their text in settings.
 type textColumns struct {
 	results    Option[textCollation]
 	connection textCollation
+	settings   textCollation
 }
 
-func newTextColumns(connection textCollation, results Option[textCollation]) textColumns {
-	return textColumns{results: results, connection: connection}
+func newTextColumns(connection, settings textCollation, results Option[textCollation]) textColumns {
+	return textColumns{results: results, connection: connection, settings: settings}
 }
 
 // constant returns the collation and length of a string constant's column. Constants are in the connection's
@@ -59,40 +58,9 @@ func (t textColumns) constant(characters uint32) (collation uint16, length uint3
 }
 
 // setting returns the collation and length of a text setting's column, whose values take up to characters.
-func (t textColumns) setting(characters uint32) (collation uint16, length uint32, err error) {
-	encoded, converted := t.results.Get()
-	if !converted {
-		system, err := collationOf(settingsCollation)
-		if err != nil {
-			return 0, 0, err
-		}
-		encoded = system
-	}
-	return encoded.id, characters * encoded.width, nil
-}
-
-// collationOf returns a collation's ID and width.
-func collationOf(name string) (textCollation, error) {
-	named, err := charset.GetCollationByName(strings.Replace(name, "utf8mb3_", "utf8_", 1))
-	if err != nil {
-		return textCollation{}, errors.New("the collation is unknown")
-	}
-	info, err := charset.GetCharsetInfo(named.CharsetName)
-	if err != nil {
-		return textCollation{}, errors.New("the character set is unknown")
-	}
-	binary := named.Name == binaryCharacterSet || strings.HasSuffix(named.Name, "_bin")
-	return textCollation{id: uint16(named.ID), width: uint32(info.Maxlen), binary: binary}, nil //nolint:gosec // IDs and widths are small.
-}
-
-// collationWidth returns the most bytes that a character of a collation's character set takes.
-func collationWidth(id uint16) (uint32, error) {
-	named, err := charset.GetCollationByID(int(id))
-	if err != nil {
-		return 0, errors.New("the collation is unknown")
-	}
-	collation, err := collationOf(named.Name)
-	return collation.width, err
+func (t textColumns) setting(characters uint32) (collation uint16, length uint32) {
+	encoded := t.results.Default(t.settings)
+	return encoded.id, characters * encoded.width
 }
 
 // answersConstant reports whether a settings read can answer a constant as the server describes it: an
@@ -107,6 +75,22 @@ func answersConstant(constant *test_driver.ValueExpr, text string) bool {
 		return quoted && isASCII(constant.GetString())
 	}
 	return false
+}
+
+// longestColumnName is the most bytes of a column name that the server keeps.
+const longestColumnName = 256
+
+// answersText reports whether an answer can give a column's name and value as the server does. Only ASCII
+// reads the same in every character set the results may be in, and the server shortens long names.
+func answersText(name string, value Option[string]) (reason string, answers bool) {
+	text, _ := value.Get()
+	switch {
+	case !isASCII(name) || !isASCII(text):
+		return "the column's name or value is not ASCII", false
+	case len(name) > longestColumnName:
+		return "the column's name is longer than the server keeps", false
+	}
+	return "", true
 }
 
 func isASCII(text string) bool {
@@ -162,7 +146,17 @@ func fieldText(field *ast.SelectField) string {
 	}
 }
 
-// unknownSettingError is MySQL's error for a read of a setting that it does not have.
+// writtenName returns a field's setting name as written. The parser gives it in lower case, and the name ends
+// the field's text unless it is quoted.
+func writtenName(field *ast.SelectField, name string) string {
+	text := fieldText(field)
+	if len(text) < len(name) || !strings.EqualFold(text[len(text)-len(name):], name) {
+		return name
+	}
+	return text[len(text)-len(name):]
+}
+
+// unknownSettingError is MySQL's error for a setting that it does not have.
 func unknownSettingError(name string) normaliser.Error {
 	return normaliser.Error{Code: errorUnknownSetting, State: "HY000", Message: "Unknown system variable '" + name + "'"}
 }

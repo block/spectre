@@ -397,11 +397,14 @@ statement does or returns are compared. Settings that change how the connection
 is run, how the server plans a statement, when it times out, or what `SHOW` and
 `EXPLAIN` print are not, such as `wait_timeout`, `optimizer_switch`,
 `max_execution_time` or `explain_format`. A `SET` of a setting that is neither
-compared nor ignored makes that setting unknown.
+compared nor ignored makes that setting unknown. So does a `SET` of a setting
+whose value otherwise comes from the statements run or the time, such as
+`timestamp` or `insert_id`, until it is set back to `DEFAULT`.
 
 The context also holds the characteristics of the transaction a statement runs
 in, or of the next transaction outside one: its isolation level, whether it is
-read only, and whether it started `WITH CONSISTENT SNAPSHOT`. They come from
+read only, and whether it started `WITH CONSISTENT SNAPSHOT` under `REPEATABLE
+READ`, the only level at which the server takes a snapshot. They come from
 `START TRANSACTION`, `SET TRANSACTION`, and the `transaction_isolation` and
 `transaction_read_only` settings, with or without a scope, so a candidate that
 starts its transactions with other options than the reference does not match.
@@ -412,18 +415,30 @@ changes the session.
 Each setting holds the type of its values: a boolean, an integer, one of its
 names, a list of SQL modes, or a time zone, which is the system's, an
 offset in minutes or a name. A user variable holds an integer, a decimal, a
-double or a string, tagged with its type, or null.
+double or a string, tagged with its type, or null. A value that the server would
+reject makes the setting unknown, such as an integer or boolean written as a
+string other than `'ON'` or `'OFF'`, a name with spaces around it, an offset
+beyond `-13:59` or `+14:00`, or a character set or collation that the server
+does not have. The server finds named time zones without regard to case, so
+names that differ only in case match.
 
-A session starts from the server's own settings, which the proxy reads once
-with `SHOW VARIABLES`, and the character set and collation that the client
-named when it connected. A session reset returns it to them. A reference `SET`
+A session starts from the server's own settings and the character set and
+collation that the client named when it connected. The proxy reads the server's
+settings with `SHOW SESSION VARIABLES` when a connection starts, unless it read
+them less than a minute before, and again once a reference changes a global
+setting or creates, alters or drops a database. A session keeps the settings it
+started from. A session reset returns it to the server's settings, whose
+character sets are the server's global ones rather than the client's. A reference `SET`
 changes the session only if the server accepts it, and every value of a `SET`
 is worked out before any is assigned, as the server does. The proxy works out
 literals, `DEFAULT`, reads of settings and user variables, and `CONCAT`, so
 `SET sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES')` is followed. A setting
 given any other value, such as a function call, becomes unknown on that
-connection, as do the connection's character set settings after
-`SET CHARACTER SET`, which depends on the default database. A later statement
+connection. `SET CHARACTER SET` gives the connection the default database's
+character set and collation, as the proxy last read them. For a database
+created since then, they become unknown. A candidate `SET` of a variable that
+the server does not have gets the server's error, `Unknown system variable`, and
+assigns nothing. A later statement
 whose context holds an unknown setting quarantines the candidate as `unable`,
 naming the setting. If the proxy cannot read the server's settings, every
 setting is unknown.
@@ -435,18 +450,26 @@ reads its own settings, so settings reads are not paired and need no request
 ID. A reference settings read is only forwarded.
 
 The proxy answers a candidate settings read from the candidate's session, with
-the values and column descriptions that the server would give. When it starts,
-it reads every system variable once, as a client reads it, and each database's
-character set. A setting that the session does not follow reads as the server's
-value from that time. `character_set_database` and `collation_database` follow
+the values and column descriptions that the server would give. With the server's
+settings, the proxy reads every system variable as a client reads it, each
+database's character set, and the server's character sets and collations. A
+setting that the session does not follow reads as the server's value from that
+time. `character_set_database` and `collation_database` follow
 the default database. A read of a variable that the server does not have gets
 the server's error, `Unknown system variable`.
 
 These candidate reads quarantine the candidate as `unable`, naming the setting:
 
 - A read of a global value, such as `@@GLOBAL.time_zone`.
-- A read of a setting that changes with every statement, such as `@@timestamp`
-  or `@@identity`.
+- A read of a setting whose value comes from the statements run or the time,
+  such as `@@timestamp` or `@@identity`.
+- A read of a named time zone that the candidate set, unless it is the server's
+  default, because the server spells a zone as it first loaded it.
+- Any read while the results are in `ucs2`, `utf16`, `utf16le` or `utf32`, or
+  while `character_set_results` is `NULL` and the connection's character set is
+  one of them.
+- A read whose column name or value is not ASCII, or whose column name is longer
+  than 256 bytes.
 - A read of an ignored setting after the candidate set it, such as
   `@@wait_timeout` after `SET wait_timeout = 10`.
 - A read of an unknown setting, or any read while the connection's character

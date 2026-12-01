@@ -40,7 +40,8 @@ type SystemTimeZone struct{}
 // TimeZoneOffset is a time zone a fixed number of minutes from UTC.
 type TimeZoneOffset struct{ Minutes int }
 
-// NamedTimeZone is a time zone from the server's time zone tables, kept as it was given.
+// NamedTimeZone is a time zone from the server's time zone tables, kept as it was given. The server finds
+// zones without regard to case, so two that differ only in case are the same zone.
 type NamedTimeZone string
 
 // NullSetting is NULL, which only nullable settings hold.
@@ -129,7 +130,7 @@ func (v NamedTimeZone) MarshalJSON() ([]byte, error) {
 	return errors.WithStack2(json.Marshal(struct {
 		Kind string `json:"kind"`
 		Name string `json:"name"`
-	}{Kind: "named", Name: string(v)}))
+	}{Kind: "named", Name: strings.ToLower(string(v))}))
 }
 
 // MarshalJSON encodes null.

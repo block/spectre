@@ -38,6 +38,9 @@ import (
 // dialTimeout limits connecting to the database when a reference connection authenticates.
 const dialTimeout = 10 * time.Second
 
+// factsLifetime is how long connections start from facts read from the database, which others may change.
+const factsLifetime = time.Minute
+
 // fallbackVersion is the MySQL version the proxy reports while it cannot reach the database.
 const fallbackVersion = "8.0.0"
 
@@ -61,7 +64,7 @@ type Server struct {
 	parser     *normaliser.Parser
 	// schema types the pairings egress hashes.
 	schema *schema.Schema
-	// facts are what the proxy reads once from the database, once it has.
+	// facts are what the proxy last read from the database, until they expire or are forgotten.
 	factsMu sync.Mutex
 	facts   Option[upstreamFacts]
 }
@@ -272,19 +275,20 @@ func (s *Server) dial(ctx context.Context, database string, options ...client.Op
 	return upstream, errors.WithStack(err)
 }
 
-// upstreamFacts are what the proxy reads once from the database: its version, which clients adapt their
-// statements to, and the defaults that every connection's session starts from.
+// upstreamFacts are what the proxy reads from the database: its version, which clients adapt their
+// statements to, and the defaults that a connection's session starts from. A session keeps the defaults it started from.
 type upstreamFacts struct {
 	version  string
 	defaults session.Defaults
+	read     time.Time
 }
 
-// upstreamFacts returns what the proxy reads once from the database. While it cannot read them, it reports
-// a fallback version and defaults that leave every setting unknown.
+// upstreamFacts returns what the proxy last read from the database, reading it again once it expires. While it
+// cannot read them, it reports a fallback version and defaults that leave every setting unknown.
 func (s *Server) upstreamFacts(ctx context.Context) upstreamFacts {
 	s.factsMu.Lock()
 	defer s.factsMu.Unlock()
-	if facts, ok := s.facts.Get(); ok {
+	if facts, ok := s.facts.Get(); ok && time.Since(facts.read) < factsLifetime {
 		return facts
 	}
 	upstream, err := s.dial(ctx, "")
@@ -297,9 +301,16 @@ func (s *Server) upstreamFacts(ctx context.Context) upstreamFacts {
 		logger.FromContext(ctx).WarnContext(ctx, "MySQL session defaults are not read", "error", err)
 		return upstreamFacts{version: upstream.GetServerVersion(), defaults: session.UnreadDefaults()}
 	}
-	facts := upstreamFacts{version: upstream.GetServerVersion(), defaults: defaults}
+	facts := upstreamFacts{version: upstream.GetServerVersion(), defaults: defaults, read: time.Now()}
 	s.facts = Some(facts)
 	return facts
+}
+
+// forgetFacts makes the next connection read the database's facts again, after a reference changed them.
+func (s *Server) forgetFacts() {
+	s.factsMu.Lock()
+	defer s.factsMu.Unlock()
+	s.facts = None[upstreamFacts]()
 }
 
 // readDefaults reads a fresh session's settings from the database, how reads of every setting describe it,
@@ -333,7 +344,26 @@ func readDefaults(upstream *client.Conn) (session.Defaults, error) {
 	if err != nil {
 		return session.Defaults{}, err
 	}
+	read.Collations, err = queried(upstream, session.CollationsQuery(), collationRow)
+	if err != nil {
+		return session.Defaults{}, err
+	}
 	return session.NewDefaults(read), nil
+}
+
+// collationRow reads a row of the statement from session.CollationsQuery.
+func collationRow(result *mysql.Result, row int) (string, session.Collation, error) {
+	name, nameErr := result.GetString(row, 0)
+	characterSet, characterSetErr := result.GetString(row, 1)
+	id, idErr := result.GetUint(row, 2)
+	isDefault, defaultErr := result.GetInt(row, 3)
+	width, widthErr := result.GetUint(row, 4)
+	if err := errors.Join(nameErr, characterSetErr, idErr, defaultErr, widthErr); err != nil {
+		return "", session.Collation{}, errors.WithStack(err)
+	}
+	return strings.Clone(name), session.Collation{
+		ID: uint16(id), CharacterSet: strings.Clone(characterSet), Default: isDefault == 1, Width: uint32(width), //nolint:gosec // IDs and widths are small.
+	}, nil
 }
 
 // readVariables reads every named setting in one row, as a client reads them, with the columns that describe them.

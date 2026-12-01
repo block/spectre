@@ -3,6 +3,7 @@ package session_test
 import (
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/alecthomas/assert/v2"
@@ -83,7 +84,7 @@ func TestStatementsRunUnderTheSettingsThatSucceededBeforeThem(t *testing.T) {
 			settings:   map[string]session.SettingValue{"collation_connection": session.Text("utf8mb4_0900_ai_ci"), "character_set_results": session.NullSetting{}},
 		},
 		"Ignored": {
-			statements: []string{"SET wait_timeout = 10, interactive_timeout = 10, timestamp = 1, max_execution_time = 5, optimizer_switch = UPPER('x')"},
+			statements: []string{"SET wait_timeout = 10, interactive_timeout = 10, max_execution_time = 5, optimizer_switch = UPPER('x')"},
 		},
 		"NotInTheTable": {
 			statements: []string{"SET plugin_mode = 'Fast'"},
@@ -94,9 +95,44 @@ func TestStatementsRunUnderTheSettingsThatSucceededBeforeThem(t *testing.T) {
 			dropped:    []string{"character_set_server", "collation_server"},
 			unknown:    Some(session.UnknownSetting{Name: "character_set_server", Reason: "character_set_server: the value is not a string"}),
 		},
-		"IntegerFromDigits": {
+		"OffsetBeyondTheLimits": {
+			statements: []string{"SET time_zone = '+14:01'"},
+			dropped:    []string{"time_zone"},
+			unknown:    Some(session.UnknownSetting{Name: "time_zone", Reason: "time_zone: the time zone offset is beyond the server's limits"}),
+		},
+		"BooleanFromAString": {
+			statements: []string{"SET foreign_key_checks = 'true'"},
+			dropped:    []string{"foreign_key_checks"},
+			unknown:    Some(session.UnknownSetting{Name: "foreign_key_checks", Reason: "foreign_key_checks: the value is not a boolean"}),
+		},
+		"SpacesAroundAName": {
+			statements: []string{"SET sql_mode = 'ANSI, TRADITIONAL'"},
+			dropped:    []string{"sql_mode"},
+			unknown:    Some(session.UnknownSetting{Name: "sql_mode", Reason: "sql_mode: the value has spaces around a mode"}),
+		},
+		"MissingCharacterSet": {
+			statements: []string{"SET character_set_server = 'klingon'"},
+			dropped:    []string{"character_set_server", "collation_server"},
+			unknown:    Some(session.UnknownSetting{Name: "character_set_server", Reason: "the server has no such character set"}),
+		},
+		"CollationOfAnotherCharacterSet": {
+			statements: []string{"SET NAMES latin1 COLLATE utf8mb4_bin"},
+			settings: map[string]session.SettingValue{
+				"character_set_client": session.Text("latin1"), "character_set_results": session.Text("latin1"),
+				"character_set_connection": session.Text("latin1"),
+			},
+			dropped: []string{"collation_connection"},
+			unknown: Some(session.UnknownSetting{Name: "collation_connection", Reason: "the collation is not of the character set"}),
+		},
+		"WideClientCharacterSet": {
+			statements: []string{"SET character_set_client = utf16"},
+			dropped:    []string{"character_set_client"},
+			unknown:    Some(session.UnknownSetting{Name: "character_set_client", Reason: "the server rejects the character set for clients"}),
+		},
+		"IntegerFromAString": {
 			statements: []string{"SET sql_select_limit = '20'"},
-			settings:   map[string]session.SettingValue{"sql_select_limit": session.Integer(20)},
+			dropped:    []string{"sql_select_limit"},
+			unknown:    Some(session.UnknownSetting{Name: "sql_select_limit", Reason: "sql_select_limit: the value is not an unsigned integer"}),
 		},
 		"NamedZone": {
 			statements: []string{"SET time_zone = 'Australia/Sydney'"},
@@ -127,12 +163,33 @@ func TestStatementsRunUnderTheSettingsThatSucceededBeforeThem(t *testing.T) {
 			dropped:    []string{"time_zone"},
 			unknown:    Some(session.UnknownSetting{Name: "@zone", Reason: "@@time_zone is unknown: UPPER is not evaluated"}),
 		},
-		"CharacterSetOfTheDatabase": {
+		"PinnedTimestamp": {
+			statements: []string{"SET timestamp = 1700000000"},
+			unknown: Some(session.UnknownSetting{
+				Name: "timestamp", Reason: "statements use the value it was set to, which is not followed",
+			}),
+		},
+		"TimestampSetBack": {statements: []string{"SET timestamp = 1700000000, insert_id = 5", "SET timestamp = DEFAULT, insert_id = DEFAULT"}},
+		"CharacterSetWithoutADatabase": {
 			statements: []string{"SET CHARACTER SET latin1"},
+			settings: map[string]session.SettingValue{
+				"character_set_client": session.Text("latin1"), "character_set_results": session.Text("latin1"),
+				"character_set_connection": session.Text("utf8mb4"), "collation_connection": session.Text("utf8mb4_0900_ai_ci"),
+			},
+		},
+		"CharacterSetOfTheDatabase": {
+			statements: []string{"USE shop", "SET CHARACTER SET utf8mb4", "USE other"},
+			settings: map[string]session.SettingValue{
+				"character_set_client": session.Text("utf8mb4"), "character_set_results": session.Text("utf8mb4"),
+				"character_set_connection": session.Text("latin1"), "collation_connection": session.Text("latin1_swedish_ci"),
+			},
+		},
+		"CharacterSetOfAnUnknownDatabase": {
+			statements: []string{"USE created_later", "SET CHARACTER SET latin1"},
 			settings:   map[string]session.SettingValue{"character_set_client": session.Text("latin1"), "character_set_results": session.Text("latin1")},
 			dropped:    []string{"character_set_connection", "collation_connection"},
 			unknown: Some(session.UnknownSetting{
-				Name: "character_set_connection", Reason: "SET CHARACTER SET uses the default database's character set",
+				Name: "character_set_connection", Reason: "the default database's character set is not known",
 			}),
 		},
 	} {
@@ -185,7 +242,36 @@ func TestUserVariablesAreInTheContext(t *testing.T) {
 	}, ran)
 }
 
-func TestResetReturnsToAFreshSession(t *testing.T) {
+// A SET of a setting that the server lacks fails as a whole, with the name as written. SET TRANSACTION's
+// assignments are named by the parser, so they never fail this way.
+func TestSetsOfMissingSettingsFail(t *testing.T) {
+	missing := func(name string) Option[normaliser.Error] {
+		return Some(normaliser.Error{Code: 1193, State: "HY000", Message: "Unknown system variable '" + name + "'"})
+	}
+	for name, test := range map[string]struct {
+		statement string
+		fails     Option[normaliser.Error]
+	}{
+		"Missing":            {statement: "SET time_zone = '+01:00', No_Such_Setting = 1", fails: missing("No_Such_Setting")},
+		"Scoped":             {statement: "SET @@SESSION.no_such_setting = 1", fails: missing("no_such_setting")},
+		"RemovedAlias":       {statement: "SET tx_isolation = 'READ-COMMITTED'", fails: missing("tx_isolation")},
+		"Present":            {statement: "SET time_zone = '+01:00'"},
+		"Transaction":        {statement: "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"},
+		"SessionTransaction": {statement: "SET SESSION TRANSACTION READ ONLY"},
+		"Names":              {statement: "SET NAMES latin1"},
+		"UserVariable":       {statement: "SET @no_such_setting = 1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
+			ran := execute(t, state, test.statement, normaliser.OK{})
+			assert.Equal(t, test.fails, ran.Fails)
+		})
+	}
+}
+
+// A reset returns the session to the server's defaults, so the character sets are the server's global ones
+// rather than the handshake's.
+func TestResetReturnsToTheServersDefaults(t *testing.T) {
 	state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
 	execute(t, state, "SET time_zone = '+01:00', @a = 1, NAMES latin1", normaliser.OK{})
 	execute(t, state, "SET TRANSACTION READ ONLY", normaliser.OK{})
@@ -194,9 +280,11 @@ func TestResetReturnsToAFreshSession(t *testing.T) {
 	state.Reset()
 
 	ran := execute(t, state, "SELECT id FROM orders", normaliser.Rows{})
+	settings := handshake()
+	settings["collation_connection"] = session.Text("utf8mb4_0900_ai_ci")
 	assert.Equal(t, session.Statement{
 		Kind:    session.Data,
-		Context: Some(session.Context{Settings: handshake(), Variables: map[string]session.Value{}, Characteristics: freshCharacteristics}),
+		Context: Some(session.Context{Settings: settings, Variables: map[string]session.Value{}, Characteristics: freshCharacteristics}),
 	}, ran)
 }
 
@@ -340,14 +428,42 @@ func TestSettingsReadsAreAnsweredFromTheSession(t *testing.T) {
 			read:       "SELECT @@character_set_database",
 			expected:   unknownAs("character_set_database", "the default database's character set is not known"),
 		},
+		"WideResults": {
+			statements: []string{"SET character_set_results = utf16"},
+			read:       "SELECT @@time_zone",
+			expected:   unknownAs("character_set_results", "answers are not given in the results' character set"),
+		},
+		"NonASCIIName": {
+			read:     "SELECT @@time_zone AS `zoné`",
+			expected: unknownAs("zoné", "the column's name or value is not ASCII"),
+		},
+		"LongName": {
+			read:     "SELECT @@time_zone AS `" + strings.Repeat("z", 257) + "`",
+			expected: unknownAs(strings.Repeat("z", 257), "the column's name is longer than the server keeps"),
+		},
+		"NamedZone": {
+			statements: []string{"SET time_zone = 'Australia/Sydney'"},
+			read:       "SELECT @@time_zone",
+			expected:   unknownAs("time_zone", "the server spells a named time zone as it first loaded it"),
+		},
+		"SetDatabaseCharacterSet": {
+			statements: []string{"SET character_set_database = latin1"},
+			read:       "SELECT @@collation_database",
+			expected:   unknownAs("collation_database", "the value it was set to is not evaluated"),
+		},
+		"DatabaseSelectedAfterSettingItsCharacterSet": {
+			statements: []string{"SET collation_database = latin1_bin", "USE shop"},
+			read:       "SELECT @@collation_database",
+			expected:   ran{Kind: session.SettingsRead, Answer: Some(text("@@collation_database", "latin1_swedish_ci", utf8mb4GeneralCI, 87380))},
+		},
 		"MissingSettingFails": {
-			read: "SELECT @@time_zone, @@no_such_setting",
+			read: "SELECT @@time_zone, @@No_Such_Setting",
 			expected: ran{Kind: session.SettingsRead, Fails: Some(normaliser.Error{
-				Code: 1193, State: "HY000", Message: "Unknown system variable 'no_such_setting'",
+				Code: 1193, State: "HY000", Message: "Unknown system variable 'No_Such_Setting'",
 			})},
 		},
 		"Global":   {read: "SELECT @@GLOBAL.time_zone", expected: unknownAs("time_zone", "global values are not read")},
-		"Volatile": {read: "SELECT @@timestamp", expected: unknownAs("timestamp", "it changes with every statement")},
+		"Volatile": {read: "SELECT @@timestamp", expected: unknownAs("timestamp", "its value depends on the statements run or the time")},
 		"IgnoredSettingThatWasSet": {
 			statements: []string{"SET wait_timeout = 10"},
 			read:       "SELECT @@wait_timeout",
@@ -443,7 +559,7 @@ func TestTransactionsFollowTheConnectionsStatements(t *testing.T) {
 		},
 		"GlobalAndUserVariablesAreNotTheSessions": {
 			statements: []string{"SET GLOBAL autocommit = 0", "SET @autocommit = 0", "SELECT id FROM orders"},
-			expected:   []ran{{Kind: session.Data}, {Kind: session.Setting}, {Kind: session.Data}},
+			expected:   []ran{{Kind: session.Data, ChangesDefaults: true}, {Kind: session.Setting}, {Kind: session.Data}},
 		},
 		"FailedStatementStartsATransaction": {
 			statements: []string{"SET autocommit = 0", "INSERT INTO orders VALUES (1)", "SELECT id FROM orders"},
@@ -561,6 +677,10 @@ func TestStatementsRunWithTheirTransactionsCharacteristics(t *testing.T) {
 		"StartTransaction": {
 			statements: []string{"START TRANSACTION READ ONLY, WITH CONSISTENT SNAPSHOT"},
 			expected:   session.Characteristics{Isolation: session.RepeatableRead, ReadOnly: true, ConsistentSnapshot: true},
+		},
+		"SnapshotIgnoredByOtherIsolation": {
+			statements: []string{"SET TRANSACTION ISOLATION LEVEL READ COMMITTED", "START TRANSACTION WITH CONSISTENT SNAPSHOT"},
+			expected:   session.Characteristics{Isolation: session.ReadCommitted},
 		},
 		"StartTransactionOverridesTheSession": {
 			statements: []string{"SET SESSION TRANSACTION READ ONLY", "START TRANSACTION READ WRITE"},
@@ -680,8 +800,9 @@ func execute(t *testing.T, state *session.Session, statement string, result norm
 }
 
 // serverDefaults are the defaults of a server with a few of the compared settings, as SHOW VARIABLES lists them.
+// Reads of the settings without a typed description here give them as text.
 func serverDefaults() session.Defaults {
-	return session.NewDefaults(session.Read{Session: map[string]Option[string]{
+	read := session.Read{Session: map[string]Option[string]{
 		"time_zone": Some("SYSTEM"), "foreign_key_checks": Some("ON"), "sql_safe_updates": Some("OFF"),
 		"sql_select_limit": Some("18446744073709551615"), "optimizer_switch": Some("index_merge=on"),
 		"sql_mode": Some("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO," +
@@ -700,7 +821,30 @@ func serverDefaults() session.Defaults {
 		"timestamp":              {Column: normaliser.Column{Charset: 63, Length: 24, Type: mysql.MYSQL_TYPE_DOUBLE, Flags: mysql.BINARY_FLAG, Decimals: 6}, Value: Some("1700000000.000000")},
 		"character_set_database": textVariable("utf8mb4"), "collation_database": textVariable("utf8mb4_0900_ai_ci"),
 		"character_set_server": textVariable("utf8mb4"), "collation_server": textVariable("utf8mb4_0900_ai_ci"),
-	}, Schemas: map[string]session.Schema{"shop": {CharacterSet: "latin1", Collation: "latin1_swedish_ci"}}})
+	}, Schemas: map[string]session.Schema{"shop": {CharacterSet: "latin1", Collation: "latin1_swedish_ci"}}, Collations: map[string]session.Collation{
+		"utf8mb4_0900_ai_ci": {ID: 255, CharacterSet: "utf8mb4", Default: true, Width: 4},
+		"utf8mb4_general_ci": {ID: utf8mb4GeneralCI, CharacterSet: "utf8mb4", Width: 4},
+		"utf8mb4_bin":        {ID: 46, CharacterSet: "utf8mb4", Width: 4},
+		"utf8mb3_general_ci": {ID: 33, CharacterSet: "utf8mb3", Default: true, Width: 3},
+		"utf8mb3_bin":        {ID: 83, CharacterSet: "utf8mb3", Width: 3},
+		"latin1_swedish_ci":  {ID: 8, CharacterSet: "latin1", Default: true, Width: 1},
+		"latin1_bin":         {ID: 47, CharacterSet: "latin1", Width: 1},
+		"ascii_general_ci":   {ID: 11, CharacterSet: "ascii", Default: true, Width: 1},
+		"binary":             {ID: 63, CharacterSet: "binary", Default: true, Width: 1},
+		"utf16_general_ci":   {ID: 54, CharacterSet: "utf16", Default: true, Width: 4},
+	}}
+	for _, name := range []string{
+		"character_set_connection", "character_set_results", "interactive_timeout", "max_execution_time", "insert_id",
+		"plugin_mode", "max_connections",
+	} {
+		read.Session[name] = Some("")
+	}
+	for name, value := range read.Session {
+		if _, typed := read.Variables[name]; !typed {
+			read.Variables[name] = textVariable(value.Default(""))
+		}
+	}
+	return session.NewDefaults(read)
 }
 
 // textVariable is how a read of a text setting describes it to the proxy, whose results are utf8mb4_general_ci.

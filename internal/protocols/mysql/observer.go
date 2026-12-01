@@ -222,6 +222,9 @@ func (o *observer) statementUnits(command normaliser.Command, reply normaliser.R
 ) (units []scopedUnit, route model.Route) {
 	//nolint:errcheck // run never fails, so neither does Execute.
 	_, _ = o.state.Execute(command, func(statement session.Statement) (normaliser.Reply, error) {
+		if _, failed := reply.(normaliser.Error); statement.ChangesDefaults && !failed {
+			o.server.forgetFacts()
+		}
 		units, route = o.offered(command, statement, reply, named, malformed)
 		return reply, nil
 	})
@@ -286,6 +289,10 @@ func (o *observer) followCommands(text string, commands []normaliser.Command, na
 		//nolint:errcheck // run never fails, so neither does Execute.
 		_, _ = o.state.Execute(command, func(statement session.Statement) (normaliser.Reply, error) {
 			requestID, conflict := o.transactions.follow(statement.Span, named)
+			if statement.ChangesDefaults {
+				// Whether it succeeded is not read, so the facts are read again in case it did.
+				o.server.forgetFacts()
+			}
 			switch {
 			case o.invalid(malformed, conflict, unsupportedRoute):
 			case statement.Kind == session.Unsupported:

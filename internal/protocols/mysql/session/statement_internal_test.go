@@ -27,6 +27,7 @@ func TestStatementsAreClassifiedByWhatTheyDoToTheConnection(t *testing.T) {
 		"SetUserVariable":       {statement: "SET @mark = 1", kind: Setting},
 		"SetNames":              {statement: "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci", kind: Setting},
 		"SetCharacterSet":       {statement: "SET CHARACTER SET utf8mb4", kind: Setting},
+		"UnparsedSet":           {statement: "SET NAMES cp1251", kind: Unsupported, unsupported: "the SET statement is not read"},
 		"SetAutocommit":         {statement: "SET autocommit=0", kind: Setting},
 		"SetTransaction":        {statement: "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", kind: Setting},
 		"SetSessionTransaction": {statement: "SET SESSION TRANSACTION READ ONLY", kind: Setting},

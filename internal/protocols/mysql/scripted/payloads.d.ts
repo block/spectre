@@ -154,7 +154,7 @@ declare module "spectre.mysql" {
     minutes: number;
   }
 
-  /** A time zone from the server's time zone tables, as it was given. */
+  /** A time zone from the server's time zone tables, in lower case, because the server finds zones without regard to case. */
   interface NamedTimeZone {
     kind: "named";
     name: string;

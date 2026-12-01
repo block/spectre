@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -290,6 +291,8 @@ func TestMySQLSessionFollowsTheServer(t *testing.T) {
 		"CharacterSets":      {"SET character_set_connection = latin1, collation_server = utf8mb3_bin"},
 		"ServerDefault":      {"SET character_set_server = latin1", "SET character_set_server = DEFAULT"},
 		"HandshakeDefaults":  {"SET NAMES latin1", "SET collation_connection = DEFAULT, character_set_results = NULL"},
+		"CharacterSet":       {"SET CHARACTER SET latin1"},
+		"OtherDatabase":      {"USE information_schema", "SET CHARACTER SET latin1"},
 		"Booleans":           {"SET foreign_key_checks = OFF, unique_checks = 0, sql_safe_updates = TRUE, sql_notes = 'on'"},
 		"Integers":           {"SET sql_select_limit = 10, group_concat_max_len = 4096, div_precision_increment = 8"},
 		"Enums":              {"SET default_storage_engine = innodb, updatable_views_with_limit = no, use_secondary_engine = forced"},
@@ -299,17 +302,23 @@ func TestMySQLSessionFollowsTheServer(t *testing.T) {
 		"NumberForAName":     {"SET time_zone = '+01:00'", "SET @zone = @@time_zone, @mode = @@sql_mode"},
 		"VariableToSetting":  {"SET @zone = '+03:00'", "SET time_zone = @zone, @zone = @@time_zone"},
 		"RejectedAssignment": {"SET time_zone = '+01:00'", "SET time_zone = '+02:00', foreign_key_checks = 'sometimes'"},
+		"MissingSetting":     {"SET time_zone = '+01:00', No_Such_Setting = 1", "SET tx_isolation = 'READ-COMMITTED'"},
+		"MissingRead":        {"SELECT @@time_zone, @@No_Such_Setting"},
+		"Transaction":        {"SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			conn := freshServerConn(t, m)
-			var collation uint8
-			assert.NoError(t, conn.QueryRowContext(t.Context(),
-				"SELECT ID FROM information_schema.COLLATIONS WHERE COLLATION_NAME = @@collation_connection").Scan(&collation))
-			state := session.New(serverDefaults(t, conn), collation, None[string]())
+			state := connectionSession(t, conn)
 			for _, statement := range append(statements, "SELECT NOW()") {
 				commands := normaliser.NewParser().Parse(statement)
 				assert.Equal(t, 1, len(commands), statement)
 				_, err := state.Execute(commands[0], func(ran session.Statement) (normaliser.Reply, error) {
+					if fails, ok := ran.Fails.Get(); ok {
+						_, err := conn.ExecContext(t.Context(), statement)
+						assert.Error(t, err)
+						assert.Contains(t, err.Error(), fails.Message)
+						return fails, nil
+					}
 					if ran.Kind == session.Data {
 						context, ok := ran.Context.Get()
 						assert.True(t, ok)
@@ -325,6 +334,98 @@ func TestMySQLSessionFollowsTheServer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A candidate's SET succeeds whatever its value, because the proxy answers it. So each value the session takes
+// from one must be one the server would accept and read the same way, or unknown.
+func TestMySQLSessionKnowsOnlyValuesTheServerAccepts(t *testing.T) {
+	m := startOrdersMirror(t)
+	for name, statement := range map[string]string{
+		"IntegerString":       "SET sql_select_limit = '10'",
+		"IntegerSpaced":       "SET sql_select_limit = ' 10'",
+		"BooleanOn":           "SET foreign_key_checks = 'on'",
+		"BooleanTrueString":   "SET foreign_key_checks = 'true'",
+		"BooleanOneString":    "SET foreign_key_checks = '1'",
+		"BooleanSpaced":       "SET foreign_key_checks = ' off'",
+		"BooleanTrailing":     "SET foreign_key_checks = 'off '",
+		"BooleanTwo":          "SET foreign_key_checks = 2",
+		"EnumSpaced":          "SET updatable_views_with_limit = ' no'",
+		"EnumTrailing":        "SET updatable_views_with_limit = 'no '",
+		"EnumNumber":          "SET updatable_views_with_limit = 0",
+		"ModesSpaced":         "SET sql_mode = 'ANSI, TRADITIONAL'",
+		"ModesLeading":        "SET sql_mode = ' ANSI'",
+		"ModesTrailing":       "SET sql_mode = 'ANSI '",
+		"ModesEmptyElement":   "SET sql_mode = 'ANSI,,TRADITIONAL'",
+		"ModesTrailingComma":  "SET sql_mode = 'ANSI,'",
+		"ModesNumber":         "SET sql_mode = 2",
+		"OffsetHighest":       "SET time_zone = '+14:00'",
+		"OffsetTooHigh":       "SET time_zone = '+14:01'",
+		"OffsetLowest":        "SET time_zone = '-13:59'",
+		"OffsetTooLow":        "SET time_zone = '-14:00'",
+		"OffsetSpaced":        "SET time_zone = ' +01:00'",
+		"OffsetOneDigit":      "SET time_zone = '+1:5'",
+		"OffsetNoMinutes":     "SET time_zone = '+01'",
+		"OffsetMinusZero":     "SET time_zone = '-00:00'",
+		"NamedZoneCase":       "SET time_zone = 'australia/sydney'",
+		"SystemSpaced":        "SET time_zone = ' SYSTEM'",
+		"CharacterSetSpaced":  "SET character_set_client = ' latin1'",
+		"CharacterSetUnknown": "SET character_set_client = 'klingon'",
+		"CharacterSetNumber":  "SET character_set_client = 8",
+		"WideClient":          "SET character_set_client = utf16",
+		"WideNames":           "SET NAMES utf16",
+		"NamesOtherCollation": "SET NAMES latin1 COLLATE utf8mb4_bin",
+		"CollationSpaced":     "SET collation_connection = ' latin1_bin'",
+		"CollationNumber":     "SET collation_connection = 47",
+		"LocaleSpaced":        "SET lc_time_names = ' en_US'",
+		"LocaleNumber":        "SET lc_time_names = 0",
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := freshServerConn(t, m)
+			state := connectionSession(t, conn)
+			_, serverErr := conn.ExecContext(t.Context(), statement)
+			commands := normaliser.NewParser().Parse(statement)
+			assert.Equal(t, 1, len(commands), statement)
+			ran := execute(t, state, commands[0], normaliser.OK{})
+			if ran.Kind == session.Unsupported {
+				return
+			}
+			if ran.Fails.Ok() {
+				assert.Error(t, serverErr, "the session fails a statement that the server accepts")
+				return
+			}
+			read := execute(t, state, normaliser.NewParser().Parse("SELECT NOW()")[0], normaliser.Rows{})
+			if read.Unknown.Ok() {
+				return
+			}
+			assert.NoError(t, serverErr, "the session knows a value that the server rejects")
+			context, ok := read.Context.Get()
+			assert.True(t, ok)
+			assert.Equal(t, serverContext(t, conn, context), contextText(context))
+		})
+	}
+}
+
+// execute runs a command through a session as if it gave reply, and returns how the session saw it.
+func execute(t *testing.T, state *session.Session, command normaliser.Command, reply normaliser.Reply) session.Statement {
+	t.Helper()
+	var ran session.Statement
+	_, err := state.Execute(command, func(statement session.Statement) (normaliser.Reply, error) {
+		ran = statement
+		return reply, nil
+	})
+	assert.NoError(t, err)
+	return ran
+}
+
+// connectionSession starts a session as the proxy would for a connection that it has not yet changed.
+func connectionSession(t *testing.T, conn *sql.Conn) *session.Session {
+	t.Helper()
+	var collation uint8
+	assert.NoError(t, conn.QueryRowContext(t.Context(),
+		"SELECT ID FROM information_schema.COLLATIONS WHERE COLLATION_NAME = @@collation_connection").Scan(&collation))
+	database := None[string]()
+	assert.NoError(t, conn.QueryRowContext(t.Context(), "SELECT DATABASE()").Scan(&database))
+	return session.New(serverDefaults(t, conn), collation, database)
 }
 
 // freshServerConn connects to the mirror's database itself, on a connection that no other test used.
@@ -355,7 +456,36 @@ func serverDefaults(t *testing.T, conn *sql.Conn) session.Defaults {
 		}
 		read = append(read, settings)
 	}
-	return session.NewDefaults(session.Read{Session: read[0], Global: read[1]})
+	rows, err := conn.QueryContext(t.Context(), session.SchemasQuery())
+	assert.NoError(t, err)
+	_, listed := described(t, rows)
+	schemas := map[string]session.Schema{}
+	for _, row := range listed {
+		schemas[row[0].Default("")] = session.Schema{CharacterSet: row[1].Default(""), Collation: row[2].Default("")}
+	}
+	query, names := session.VariablesQuery(slices.Collect(maps.Keys(read[0])))
+	rows, err = conn.QueryContext(t.Context(), query)
+	assert.NoError(t, err)
+	_, listed = described(t, rows)
+	assert.Equal(t, 1, len(listed))
+	variables := map[string]session.Variable{}
+	for index, name := range names {
+		variables[name] = session.Variable{Value: listed[0][index]}
+	}
+	rows, err = conn.QueryContext(t.Context(), session.CollationsQuery())
+	assert.NoError(t, err)
+	_, listed = described(t, rows)
+	collations := map[string]session.Collation{}
+	for _, row := range listed {
+		id, err := strconv.ParseUint(row[2].Default(""), 10, 16)
+		assert.NoError(t, err)
+		width, err := strconv.ParseUint(row[4].Default(""), 10, 32)
+		assert.NoError(t, err)
+		collations[row[0].Default("")] = session.Collation{
+			ID: uint16(id), CharacterSet: row[1].Default(""), Default: row[3] == Some("1"), Width: uint32(width),
+		}
+	}
+	return session.NewDefaults(session.Read{Session: read[0], Global: read[1], Variables: variables, Schemas: schemas, Collations: collations})
 }
 
 // textContext is a context as the server reads it as text, with NULL as None.
@@ -367,7 +497,7 @@ type textContext struct {
 func contextText(context session.Context) textContext {
 	text := textContext{settings: map[string]Option[string]{}, variables: map[string]Option[string]{}}
 	for name, value := range context.Settings {
-		text.settings[name] = value.Read().Text()
+		text.settings[name] = zoneText(name, value.Read().Text())
 	}
 	for name, value := range context.Variables {
 		text.variables[name] = value.Text()
@@ -389,9 +519,20 @@ func serverContext(t *testing.T, conn *sql.Conn, context session.Context) textCo
 			assert.NoError(t, err)
 			_, values := described(t, rows)
 			into[name] = values[0][0]
+			if prefix == "@@SESSION." {
+				into[name] = zoneText(name, values[0][0])
+			}
 		}
 	}
 	return read
+}
+
+// zoneText writes a time zone in lower case, because the server spells a named zone as it first loaded it.
+func zoneText(name string, text Option[string]) Option[string] {
+	if zone, ok := text.Get(); ok && name == "time_zone" {
+		return Some(strings.ToLower(zone))
+	}
+	return text
 }
 
 // Settings reads pair with nothing, so they need no request ID, and the reference's do not quarantine.
@@ -514,7 +655,7 @@ func TestMySQLCandidateSettingsReadsThatTheSessionCannotAnswerQuarantine(t *test
 		detail     string
 	}{
 		"Global":           {read: "SELECT @@GLOBAL.time_zone", detail: "time_zone is unknown: global values are not read"},
-		"Volatile":         {read: "SELECT @@session.identity", detail: "identity is unknown: it changes with every statement"},
+		"Volatile":         {read: "SELECT @@session.identity", detail: "identity is unknown: its value depends on the statements run or the time"},
 		"IgnoredButSet":    {statements: []string{"SET wait_timeout = 10"}, read: "SELECT @@wait_timeout", detail: "wait_timeout is unknown: the value it was set to is not evaluated"},
 		"UnknownValue":     {statements: []string{"SET time_zone = UPPER('+00:00')"}, read: "SELECT @@time_zone", detail: "time_zone is unknown: UPPER is not evaluated"},
 		"UnknownCollation": {statements: []string{"SET collation_connection = UPPER('latin1_bin')"}, read: "SELECT 'a'", detail: "collation_connection is unknown: UPPER is not evaluated"},
@@ -761,13 +902,10 @@ func TestMySQLCandidateGlobalSetIsPaired(t *testing.T) {
 // Settings that the session cannot follow quarantine the candidate once a statement runs under them.
 func TestMySQLSettingsTheSessionCannotFollowQuarantine(t *testing.T) {
 	for name, test := range map[string]struct{ set, detail string }{
-		"CharacterSet": {
-			set:    "SET CHARACTER SET utf8mb4",
-			detail: "character_set_connection is unknown: SET CHARACTER SET uses the default database's character set",
+		"UnlistedSetting": {
+			set: "SET select_into_buffer_size = 131072", detail: "select_into_buffer_size is unknown: select_into_buffer_size is not a setting SPECTRE compares",
 		},
-		// The proxy does not refuse it as the server would, but nothing under it pairs.
-		"MissingSetting": {set: "SET no_such_setting = 1", detail: "no_such_setting is unknown: no_such_setting is not a setting SPECTRE compares"},
-		"SQLMode":        {set: "SET sql_mode = UPPER('ansi_quotes')", detail: "sql_mode is unknown: UPPER is not evaluated"},
+		"SQLMode": {set: "SET sql_mode = UPPER('ansi_quotes')", detail: "sql_mode is unknown: UPPER is not evaluated"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
@@ -779,6 +917,21 @@ func TestMySQLSettingsTheSessionCannotFollowQuarantine(t *testing.T) {
 			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "SELECT", test.detail))
 		})
 	}
+}
+
+// The candidate's SET of a variable that the server lacks fails as the reference's does, and changes nothing.
+func TestMySQLSetsOfMissingVariablesFail(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	const set = "SET time_zone = '+01:00', No_Such_Setting = 1"
+
+	_, referenceErr := m.MySQL().ConnectReference().Execute(set)
+	candidate := m.MySQL().ConnectCandidate()
+	_, candidateErr := candidate.Execute(set)
+
+	assert.Error(t, referenceErr)
+	assert.EqualError(t, candidateErr, referenceErr.Error())
+	assert.Equal(t, [][]Option[string]{{Some("SYSTEM")}}, rowsOf(t, executed(t, candidate, "SELECT @@time_zone")))
+	m.ExpectCalls(it.Calls{})
 }
 
 // The database runs no statement of a command after one that fails, and neither does the candidate.
@@ -913,6 +1066,11 @@ func TestMySQLSessionsReachedOtherwisePair(t *testing.T) {
 		"ThroughAVariable": {
 			reference: []string{"SET @zone = '+02:00'", "SET time_zone = '+02:00'"},
 			candidate: []string{"SET @zone = '+02:00'", "SET time_zone = @zone"},
+		},
+		// SET CHARACTER SET gives the connection the database's character set and collation, which SET NAMES names.
+		"CharacterSetOrNames": {
+			reference: []string{"SET CHARACTER SET latin1"},
+			candidate: []string{"SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci", "SET character_set_client = latin1, character_set_results = latin1"},
 		},
 		"IgnoredSettingsDiffer": {
 			reference: []string{"SET wait_timeout = 100, max_execution_time = 1000"},
