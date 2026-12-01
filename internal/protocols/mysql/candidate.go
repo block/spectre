@@ -81,7 +81,7 @@ func (c *candidateConn) use(use normaliser.UseDatabase) error {
 func (c *candidateConn) HandleQuery(query string) (*mysql.Result, error) {
 	// The statement outlives the wire library's buffer, as do the parts parsed from it.
 	query = strings.Clone(query)
-	commands := c.server.commands(mysql.COM_QUERY, query)
+	commands := c.server.commands(mysql.COM_QUERY, query, c.state.ParserMode())
 	if len(commands) > 1 && !c.wire.HasCapability(mysql.CLIENT_MULTI_STATEMENTS) {
 		// The database reads several statements only from a client that asked to send them.
 		return nil, mysql.NewError(mysql.ER_PARSE_ERROR, "You have an error in your SQL syntax")
@@ -91,17 +91,20 @@ func (c *candidateConn) HandleQuery(query string) (*mysql.Result, error) {
 	if err != nil {
 		malformed = Some(err)
 	}
-	last := len(commands) - 1
-	for _, command := range commands[:last] {
-		result, err := c.answer(command, named, malformed)
-		if err != nil {
-			return nil, err
+	var result *mysql.Result
+	c.server.eachStatement(c.state.ParserMode, query, commands, func(index int, command normaliser.Command) bool {
+		if index > 0 {
+			if err = c.writeBeforeLast(result); err != nil {
+				return false
+			}
 		}
-		if err := c.writeBeforeLast(result); err != nil {
-			return nil, err
-		}
+		result, err = c.answer(command, named, malformed)
+		return err == nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return c.answer(commands[last], named, malformed)
+	return result, nil
 }
 
 // writeBeforeLast writes a result that more results of the same command follow.

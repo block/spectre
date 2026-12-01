@@ -8,6 +8,7 @@ import (
 	"github.com/alecthomas/assert/v2"
 	. "github.com/alecthomas/types/optional"
 	"github.com/go-mysql-org/go-mysql/mysql"
+	parsermysql "github.com/pingcap/tidb/pkg/parser/mysql"
 
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 	"github.com/block/spectre/internal/protocols/mysql/session"
@@ -215,6 +216,37 @@ func TestOnlyDataStatementsHaveAContext(t *testing.T) {
 	} {
 		state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
 		assert.Equal(t, expected, execute(t, state, statement, normaliser.OK{}), statement)
+	}
+}
+
+// Statements read under the session's SQL mode, as far as it changes parsing.
+func TestStatementsReadUnderTheSessionsSQLMode(t *testing.T) {
+	for name, test := range map[string]struct {
+		statements []string
+		expected   parsermysql.SQLMode
+	}{
+		"ServerDefault": {
+			expected: parsermysql.ModeOnlyFullGroupBy | parsermysql.ModeStrictTransTables | parsermysql.ModeNoZeroInDate |
+				parsermysql.ModeNoZeroDate | parsermysql.ModeErrorForDivisionByZero | parsermysql.ModeNoEngineSubstitution,
+		},
+		"Set": {
+			statements: []string{"SET sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES'"},
+			expected:   parsermysql.ModeANSIQuotes | parsermysql.ModeNoBackslashEscapes,
+		},
+		"Combined": {
+			statements: []string{"SET sql_mode = 'ANSI'"},
+			expected: parsermysql.ModeANSI | parsermysql.ModeRealAsFloat | parsermysql.ModePipesAsConcat | parsermysql.ModeANSIQuotes |
+				parsermysql.ModeIgnoreSpace | parsermysql.ModeOnlyFullGroupBy,
+		},
+		"Unknown": {statements: []string{"SET sql_mode = UPPER('ansi_quotes')"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
+			for _, statement := range test.statements {
+				execute(t, state, statement, normaliser.OK{})
+			}
+			assert.Equal(t, test.expected, state.ParserMode())
+		})
 	}
 }
 

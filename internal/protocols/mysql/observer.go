@@ -2,7 +2,6 @@ package mysql
 
 import (
 	"context"
-	"slices"
 	"sync"
 
 	"github.com/alecthomas/errors"
@@ -157,25 +156,31 @@ func (o *observer) units(sent sentCommand, results Option[[]normaliser.Reply], s
 ) (deliver func()) {
 	return func() {
 		// A connection's offers run in order on one goroutine, so the session sees commands in order.
-		commands := o.server.commands(sent.code, sent.text)
+		commands := o.server.commands(sent.code, sent.text, o.state.ParserMode())
 		named, malformed := o.requestID(sent)
 		replies, read := results.Get()
-		if !read {
-			replies = slices.Repeat([]normaliser.Reply{normaliser.Rows{}}, len(commands))
-		}
-		if !ranInOrder(commands, replies) {
+		if read && !ranInOrder(commands, replies) {
 			// The results are not one for each statement that ran, such as those of a procedure.
-			o.followCommands(commands, named, malformed)
+			o.followCommands(sent.text, commands, named, malformed)
 			o.check(status, unsupportedRoute)
 			use(o.ctx, nil)
 			return
 		}
 		units, route := []scopedUnit{}, unsupportedRoute
-		for index, reply := range replies {
+		o.server.eachStatement(o.state.ParserMode, sent.text, commands, func(index int, command normaliser.Command) bool {
+			reply := normaliser.Reply(normaliser.Rows{})
+			if read {
+				if index >= len(replies) {
+					// The statements after one that failed did not run.
+					return false
+				}
+				reply = replies[index]
+			}
 			var offered []scopedUnit
-			offered, route = o.statementUnits(commands[index], reply, named, malformed)
+			offered, route = o.statementUnits(command, reply, named, malformed)
 			units = append(units, offered...)
-		}
+			return true
+		})
 		o.check(status, route)
 		use(o.ctx, units)
 	}
@@ -270,14 +275,14 @@ func (o *observer) offered(command normaliser.Command, statement session.Stateme
 func (o *observer) follow(sent sentCommand) (deliver func()) {
 	return func() {
 		named, malformed := o.requestID(sent)
-		o.followCommands(o.server.commands(sent.code, sent.text), named, malformed)
+		o.followCommands(sent.text, o.server.commands(sent.code, sent.text, o.state.ParserMode()), named, malformed)
 	}
 }
 
 // followCommands follows statements whose replies are not offered, as if they succeeded, and quarantines the
 // candidate for those it cannot answer: ones with an invalid request ID, unsupported ones, and paired ones that name no request.
-func (o *observer) followCommands(commands []normaliser.Command, named Option[engine.RequestID], malformed Option[error]) {
-	for _, command := range commands {
+func (o *observer) followCommands(text string, commands []normaliser.Command, named Option[engine.RequestID], malformed Option[error]) {
+	o.server.eachStatement(o.state.ParserMode, text, commands, func(_ int, command normaliser.Command) bool {
 		//nolint:errcheck // run never fails, so neither does Execute.
 		_, _ = o.state.Execute(command, func(statement session.Statement) (normaliser.Reply, error) {
 			requestID, conflict := o.transactions.follow(statement.Span, named)
@@ -290,7 +295,8 @@ func (o *observer) followCommands(commands []normaliser.Command, named Option[en
 			}
 			return normaliser.OK{}, nil
 		})
-	}
+		return true
+	})
 }
 
 // invalid reports whether a statement's request ID is malformed or conflicts with its transaction's. Either

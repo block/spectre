@@ -14,6 +14,7 @@ import (
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	parsermysql "github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/opcode"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
 
@@ -162,6 +163,21 @@ func (s *Session) Execute(command normaliser.Command, run func(statement Stateme
 	}
 	prepared.apply()
 	return reply, nil
+}
+
+// ParserMode returns the SQL mode that the connection's next statement is read under. While sql_mode is
+// unknown, it is the default's, which reads statements as most modes do.
+func (s *Session) ParserMode() parsermysql.SQLMode {
+	mode := parsermysql.SQLMode(parsermysql.ModeNone)
+	setting, known := s.settings[sqlMode].(knownSetting)
+	if !known {
+		return mode
+	}
+	modes, _ := setting.Value.(Modes)
+	for _, name := range modes {
+		mode |= parsermysql.Str2SQLMode[string(name)]
+	}
+	return mode
 }
 
 // Agrees compares the session's transaction state with the status flags of the server's reply to a reference

@@ -10,9 +10,11 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	_ "github.com/pingcap/tidb/pkg/parser/test_driver" // Literal values for the parser, without the rest of TiDB.
 
 	"github.com/block/spectre/internal/model"
@@ -159,22 +161,24 @@ type Parser struct {
 	parsers *sync.Pool
 }
 
-// NewParser returns a parser of MySQL statements in the default SQL mode.
+// NewParser returns a parser of MySQL statements.
 func NewParser() *Parser {
 	return &Parser{parsers: &sync.Pool{New: func() any { return parser.New() }}}
 }
 
-// Parse returns a Query for each statement that sql holds, in order, or one UnparsedQuery.
+// Parse returns a Query for each statement that sql holds, in order, or one UnparsedQuery. It reads them
+// as MySQL's default SQL mode does.
 func (p *Parser) Parse(sql string) []Command {
-	sqlParser, ok := p.parsers.Get().(*parser.Parser)
-	if !ok {
-		sqlParser = parser.New()
-	}
-	defer p.parsers.Put(sqlParser)
-	statements, _, err := sqlParser.Parse(sql, "", "")
+	return p.ParseInMode(sql, mysql.ModeNone)
+}
+
+// ParseInMode returns the commands that sql holds, read under an SQL mode, which changes how quotes,
+// backslashes, || and NOT read.
+func (p *Parser) ParseInMode(sql string, mode mysql.SQLMode) []Command {
+	statements, err := p.statements(sql, mode)
 	switch {
 	case err != nil:
-		return []Command{UnparsedQuery{SQL: sql, Reason: err.Error()}}
+		return p.parseApart(sql, mode, err)
 	case len(statements) == 0:
 		return []Command{UnparsedQuery{SQL: sql, Reason: "no statement"}}
 	}
@@ -185,4 +189,70 @@ func (p *Parser) Parse(sql string) []Command {
 		commands = append(commands, Query{SQL: text, Statement: statement})
 	}
 	return commands
+}
+
+// parseApart reads each statement before the first that does not parse on its own, as MySQL runs them before
+// it fails. A statement before it may change the SQL mode, so that the rest parse once read again.
+func (p *Parser) parseApart(sql string, mode mysql.SQLMode, failed error) []Command {
+	end, separated := p.firstStatementEnd(sql, mode)
+	if !separated {
+		return []Command{UnparsedQuery{SQL: strings.TrimSpace(sql), Reason: failed.Error()}}
+	}
+	return append(p.ParseInMode(sql[:end], mode), p.ParseInMode(sql[end:], mode)...)
+}
+
+// firstStatementEnd returns where the first of several statements ends, after its separator, if it parses.
+// A separator in a string or a comment ends nothing.
+func (p *Parser) firstStatementEnd(sql string, mode mysql.SQLMode) (end int, separated bool) {
+	for end < len(sql) {
+		next := strings.IndexByte(sql[end:], ';')
+		if next < 0 {
+			return 0, false
+		}
+		end += next + 1
+		statements, err := p.statements(sql[:end], mode)
+		if err != nil || len(statements) != 1 {
+			continue
+		}
+		// A separator in a line comment leaves the statement after it in the comment.
+		if after, err := p.statements(sql[:end]+" SELECT 1", mode); err == nil && len(after) == 2 {
+			return end, true
+		}
+	}
+	return 0, false
+}
+
+// statements parses sql under an SQL mode.
+func (p *Parser) statements(sql string, mode mysql.SQLMode) ([]ast.StmtNode, error) {
+	sqlParser, ok := p.parsers.Get().(*parser.Parser)
+	if !ok {
+		sqlParser = parser.New()
+	}
+	defer p.parsers.Put(sqlParser)
+	sqlParser.SetSQLMode(mode)
+	statements, _, err := sqlParser.Parse(sql, "", "")
+	return statements, errors.WithStack(err)
+}
+
+// Remaining returns the statements of sql after the first ran of commands, which parsing sql returned, read
+// again under mode. MySQL reads each statement only once those before it ran, which may change the mode.
+func (p *Parser) Remaining(sql string, commands []Command, ran int, mode mysql.SQLMode) []Command {
+	end := 0
+	for _, command := range commands[:ran] {
+		query, isQuery := command.(Query)
+		if !isQuery {
+			return commands[ran:]
+		}
+		// Statements' texts follow each other, but for a line break that may fall between them.
+		text := query.Statement.Text()
+		start := strings.Index(sql[end:], text)
+		if start < 0 {
+			return commands[ran:]
+		}
+		end += start + len(text)
+	}
+	if strings.TrimSpace(sql[end:]) == "" {
+		return nil
+	}
+	return p.ParseInMode(sql[end:], mode)
 }

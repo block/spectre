@@ -20,6 +20,7 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/server"
 	"github.com/pingcap/tidb/pkg/parser/charset"
+	parsermysql "github.com/pingcap/tidb/pkg/parser/mysql"
 
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/httpservice/health"
@@ -439,12 +440,30 @@ func (s *Server) offering() bool {
 	return !s.candidates.QuarantineStatus().Ok()
 }
 
-// commands is what a normaliser sees of a database selection, or of each statement of a text command.
-func (s *Server) commands(code byte, text string) []normaliser.Command {
+// commands is what a normaliser sees of a database selection, or of each statement of a text command, read
+// under the session's SQL mode.
+func (s *Server) commands(code byte, text string, mode parsermysql.SQLMode) []normaliser.Command {
 	if code == mysql.COM_INIT_DB {
 		return []normaliser.Command{normaliser.UseDatabase{Name: text}}
 	}
-	return s.parser.Parse(text)
+	return s.parser.ParseInMode(text, mode)
+}
+
+// eachStatement runs the commands of a text in turn until run returns false. The database reads each
+// statement only once those before it ran, so one that changes the SQL mode changes how the rest read.
+func (s *Server) eachStatement(sessionMode func() parsermysql.SQLMode, text string, commands []normaliser.Command,
+	run func(index int, command normaliser.Command) (more bool),
+) {
+	for index := 0; index < len(commands); index++ {
+		mode := sessionMode()
+		if !run(index, commands[index]) {
+			return
+		}
+		if changed := sessionMode(); changed != mode && index+1 < len(commands) {
+			remaining := s.parser.Remaining(text, commands, index+1, changed)
+			commands = append(slices.Clip(commands[:index+1]), remaining...)
+		}
+	}
 }
 
 // reserve claims size bytes of the saved replies budget, and reports whether they fit.

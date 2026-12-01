@@ -9,6 +9,7 @@ import (
 	"github.com/alecthomas/assert/v2"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 )
@@ -40,6 +41,94 @@ func TestStatementsParseIntoAQueryEach(t *testing.T) {
 			assert.Equal(t, test.restored, restored(t, statements))
 		})
 	}
+}
+
+// The SQL mode changes how quotes, backslashes, || and NOT read, as on the server.
+func TestStatementsReadUnderTheirSQLMode(t *testing.T) {
+	for name, test := range map[string]struct {
+		sql      string
+		mode     mysql.SQLMode
+		restored string
+	}{
+		"DoubleQuotesAreStrings": {sql: `SELECT "label" FROM orders`, restored: "SELECT _UTF8MB4'label' FROM `orders`"},
+		"AnsiQuotesAreNames":     {sql: `SELECT "label" FROM orders`, mode: mysql.ModeANSIQuotes, restored: "SELECT `label` FROM `orders`"},
+		"PipesAreOr":             {sql: "SELECT a || b FROM orders", restored: "SELECT `a` OR `b` FROM `orders`"},
+		"PipesAsConcat":          {sql: "SELECT a || b FROM orders", mode: mysql.ModePipesAsConcat, restored: "SELECT CONCAT(`a`, `b`) FROM `orders`"},
+		"BackslashEscapes":       {sql: `SELECT 'a\'b'`, restored: "SELECT _UTF8MB4'a''b'"},
+		"NoBackslashEscapes":     {sql: `SELECT 'a\'`, mode: mysql.ModeNoBackslashEscapes, restored: "SELECT _UTF8MB4'a\\'"},
+		"NotBindsLoosely":        {sql: "SELECT NOT 1 BETWEEN -5 AND 5", restored: "SELECT NOT 1 BETWEEN -5 AND 5"},
+		"HighNotPrecedence":      {sql: "SELECT NOT 1 BETWEEN -5 AND 5", mode: mysql.ModeHighNotPrecedence, restored: "SELECT !1 BETWEEN -5 AND 5"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			commands := normaliser.NewParser().ParseInMode(test.sql, test.mode)
+			assert.Equal(t, 1, len(commands))
+			query, ok := commands[0].(normaliser.Query)
+			assert.True(t, ok, "%v", commands[0])
+			assert.Equal(t, []string{test.restored}, restored(t, []ast.StmtNode{query.Statement}))
+		})
+	}
+}
+
+// The statements after one that ran read again under the mode it set, from where it ended.
+func TestRemainingStatementsReadUnderTheNewMode(t *testing.T) {
+	const sql = "SET sql_mode = 'ANSI_QUOTES';\nSELECT \"label\" FROM orders; SELECT 'x' /* end */ "
+	parser := normaliser.NewParser()
+	commands := parser.Parse(sql)
+	assert.Equal(t, 3, len(commands))
+
+	texts, statements := []string{}, []ast.StmtNode{}
+	for _, command := range parser.Remaining(sql, commands, 1, mysql.ModeANSIQuotes) {
+		query, ok := command.(normaliser.Query)
+		assert.True(t, ok)
+		texts, statements = append(texts, query.SQL), append(statements, query.Statement)
+	}
+	assert.Equal(t, []string{`SELECT "label" FROM orders`, "SELECT 'x' /* end */"}, texts)
+	assert.Equal(t, []string{"SELECT `label` FROM `orders`", "SELECT _UTF8MB4'x'"}, restored(t, statements))
+	assert.Equal(t, []normaliser.Command(nil), parser.Remaining(sql, commands, 3, mysql.ModeANSIQuotes))
+}
+
+// MySQL runs the statements before one that does not parse, so they are read apart from it.
+func TestStatementsBeforeOneThatDoesNotParseReadApart(t *testing.T) {
+	for name, test := range map[string]struct {
+		sql      string
+		expected []string
+	}{
+		"Second":                 {sql: "SELECT 1; SELEKT 2", expected: []string{"SELECT 1", "unparsed SELEKT 2"}},
+		"Third":                  {sql: "SELECT 1; SELECT 2;SELEKT 3", expected: []string{"SELECT 1", "SELECT 2", "unparsed SELEKT 3"}},
+		"SeparatorInAString":     {sql: "SELECT 'a;b'; SELEKT", expected: []string{"SELECT 'a;b'", "unparsed SELEKT"}},
+		"SeparatorInAComment":    {sql: "SELECT 1 /* ; */; SELEKT", expected: []string{"SELECT 1 /* ; */", "unparsed SELEKT"}},
+		"SeparatorInLineComment": {sql: "SELECT 1 -- ;\n+ 2; SELEKT", expected: []string{"SELECT 1 -- ;\n+ 2", "unparsed SELEKT"}},
+		"First":                  {sql: "SELEKT 1; SELECT 2", expected: []string{"unparsed SELEKT 1; SELECT 2"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, test.expected, commandTexts(normaliser.NewParser().Parse(test.sql)))
+		})
+	}
+}
+
+// A statement that sets the SQL mode lets those after it parse once read again.
+func TestStatementsThatParseOnlyUnderTheNewModeReadAgain(t *testing.T) {
+	const sql = `SET sql_mode = 'ANSI_QUOTES'; SELECT "id" FROM "orders"`
+	parser := normaliser.NewParser()
+	commands := parser.Parse(sql)
+	assert.Equal(t, []string{"SET sql_mode = 'ANSI_QUOTES'", `unparsed SELECT "id" FROM "orders"`}, commandTexts(commands))
+	assert.Equal(t, []string{`SELECT "id" FROM "orders"`}, commandTexts(parser.Remaining(sql, commands, 1, mysql.ModeANSIQuotes)))
+}
+
+// commandTexts returns each query's text, and each unparsed statement's after "unparsed ".
+func commandTexts(commands []normaliser.Command) []string {
+	texts := []string{}
+	for _, command := range commands {
+		switch command := command.(type) {
+		case normaliser.Query:
+			texts = append(texts, command.SQL)
+		case normaliser.UnparsedQuery:
+			texts = append(texts, "unparsed "+command.SQL)
+		default:
+			texts = append(texts, fmt.Sprintf("%T", command))
+		}
+	}
+	return texts
 }
 
 func TestStatementsThatDoNotParseAreUnparsed(t *testing.T) {

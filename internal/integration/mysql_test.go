@@ -584,6 +584,49 @@ func TestMySQLStatementsOfOneCommandPairOnTheirOwn(t *testing.T) {
 	}
 }
 
+// Each statement reads under the SQL mode that its connection has when it runs, so statements that mean the
+// same under it pair, even after a command's statement that sets the mode.
+func TestMySQLStatementsReadUnderTheirConnectionsSQLMode(t *testing.T) {
+	const (
+		setModes = "SET sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES,PIPES_AS_CONCAT')"
+		quoted   = `SELECT "id", "label" FROM "orders" WHERE "merchant_id" = 1 AND "label" <> 'D' || '' ORDER BY "id"`
+		plain    = "SELECT `id`, `label` FROM `orders` WHERE `merchant_id` = 1 AND `label` <> CONCAT('D', '') ORDER BY `id`"
+	)
+	for name, test := range map[string]struct{ referenceTogether, candidateTogether bool }{
+		"Apart":             {},
+		"ReferenceTogether": {referenceTogether: true},
+		"CandidateTogether": {candidateTogether: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			sends := func(database *sql.DB, together bool, selection string) [][]Option[string] {
+				conn, err := database.Conn(t.Context())
+				assert.NoError(t, err)
+				t.Cleanup(func() { _ = conn.Close() })
+				if together {
+					sets := resultSets(t, conn, it.InTestRequest(setModes+"; "+selection))
+					return sets[len(sets)-1]
+				}
+				_, err = conn.ExecContext(t.Context(), setModes)
+				assert.NoError(t, err)
+				_, rows := queried(t, conn, selection)
+				return rows
+			}
+
+			// The side that sends its statements together writes them with double quotes and ||.
+			referenceSelects, candidateSelects := quoted, plain
+			if test.candidateTogether {
+				referenceSelects, candidateSelects = plain, quoted
+			}
+
+			expected := sends(m.MySQL().Reference, test.referenceTogether, referenceSelects)
+			assert.Equal(t, [][]Option[string]{{Some("7"), Some("A")}, {Some("8"), Some("B")}, {Some("9"), Some("C")}}, expected)
+			assert.Equal(t, expected, sends(m.MySQL().Candidate, test.candidateTogether, candidateSelects))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
 // The database runs no statement of a command after one that fails, and neither does the candidate.
 func TestMySQLStatementsAfterAFailedStatementDoNotRun(t *testing.T) {
 	const statements = "SELECT sku FROM items WHERE id = 3; SELECT id FROM missing; UPDATE items SET quantity = 9 WHERE id = 3"
@@ -1858,7 +1901,7 @@ func selectItemsOf(ctx context.Context, database *sql.DB, tag func(statement str
 }
 
 // resultSets returns the rows of each result of a command of several statements.
-func resultSets(t *testing.T, database *sql.DB, statements string) [][][]Option[string] {
+func resultSets(t *testing.T, database querier, statements string) [][][]Option[string] {
 	t.Helper()
 	rows, err := database.QueryContext(t.Context(), statements)
 	assert.NoError(t, err)

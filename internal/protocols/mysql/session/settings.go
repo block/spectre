@@ -19,6 +19,7 @@ const (
 	characterSetServer     = "character_set_server"
 	collationConnection    = "collation_connection"
 	collationServer        = "collation_server"
+	sqlMode                = "sql_mode"
 )
 
 // Combined SQL modes, which turn others on.

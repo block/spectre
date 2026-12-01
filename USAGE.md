@@ -459,6 +459,12 @@ send several statements only once it has turned them on, when it connects or
 with the set option command. The server runs no statement after one that fails,
 and neither does the candidate: it gets the same error.
 
+The proxy reads each statement under the SQL mode of its connection when it
+runs, as the server does, so `ANSI_QUOTES`, `PIPES_AS_CONCAT`,
+`NO_BACKSLASH_ESCAPES` and `HIGH_NOT_PRECEDENCE` change how it reads. A
+statement that changes `sql_mode` changes how the rest of its command reads.
+While `sql_mode` is unknown, statements read as in the default mode.
+
 The candidate can send only text statements, select a database, and turn
 multiple statements on or off. A prepared statement, a column listing, or any
 other command gets an error and quarantines the candidate as `unable`, with the
