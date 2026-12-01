@@ -70,6 +70,45 @@ func TestStatementsReadUnderTheirSQLMode(t *testing.T) {
 	}
 }
 
+// While the SQL mode is unknown, a statement that reads differently under the default mode and under the
+// strictest is ambiguous. Statements that read alike stay as the default mode reads them.
+func TestStatementsAreAmbiguousWhenTheyReadDifferentlyWhileTheSQLModeIsUnknown(t *testing.T) {
+	type read struct {
+		text      string
+		ambiguous bool
+	}
+	for name, test := range map[string]struct {
+		sql      string
+		expected []read
+	}{
+		"Alike":          {sql: "SELECT 1, 'a'", expected: []read{{text: "SELECT 1, 'a'"}}},
+		"DoubleQuotes":   {sql: `SELECT "a"`, expected: []read{{text: `SELECT "a"`, ambiguous: true}}},
+		"Pipes":          {sql: "SELECT a || b", expected: []read{{text: "SELECT a || b", ambiguous: true}}},
+		"Not":            {sql: "SELECT NOT 1 BETWEEN -5 AND 5", expected: []read{{text: "SELECT NOT 1 BETWEEN -5 AND 5", ambiguous: true}}},
+		"Backslashes":    {sql: `SELECT 'a\'b'`, expected: []read{{text: `SELECT 'a\'b'`, ambiguous: true}}},
+		"OnlyTheOneThat": {sql: `SELECT 1; SELECT "a"; COMMIT`, expected: []read{{text: "SELECT 1"}, {text: `SELECT "a"`, ambiguous: true}, {text: "COMMIT"}}},
+		"UnparsedInNone": {sql: "SELEKT 1", expected: []read{{text: "unparsed SELEKT 1"}}},
+		"ReadsApart":     {sql: `SELECT "a"; SELEKT 2`, expected: []read{{text: `SELECT "a"`, ambiguous: true}, {text: "unparsed SELEKT 2"}}},
+		"UnparsedInTheDefaultOnly": {
+			// Only the strictest mode ends the string at its backslash, so it alone reads two statements.
+			sql: `SELECT 'a\'; SELECT 'b'`, expected: []read{{text: `unparsed SELECT 'a\'; SELECT 'b'`}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			actual := []read{}
+			for _, command := range normaliser.NewParser().ParseInMode(test.sql, normaliser.UnknownMode) {
+				switch command := command.(type) {
+				case normaliser.Query:
+					actual = append(actual, read{text: command.SQL, ambiguous: command.Ambiguous})
+				case normaliser.UnparsedQuery:
+					actual = append(actual, read{text: "unparsed " + command.SQL})
+				}
+			}
+			assert.Equal(t, test.expected, actual)
+		})
+	}
+}
+
 // The statements after one that ran read again under the mode it set, from where it ended.
 func TestRemainingStatementsReadUnderTheNewMode(t *testing.T) {
 	const sql = "SET sql_mode = 'ANSI_QUOTES';\nSELECT \"label\" FROM orders; SELECT 'x' /* end */ "

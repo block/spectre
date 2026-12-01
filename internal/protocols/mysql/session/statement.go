@@ -61,6 +61,10 @@ func classify(command normaliser.Command) classified {
 		}
 		return classified{kind: Data}
 	case normaliser.Query:
+		if command.Ambiguous {
+			// What it does depends on the SQL mode, so the session cannot tell whether it is a setting or a read.
+			return classified{kind: Unsupported, unsupported: "the statement reads differently under SQL modes, and sql_mode is unknown"}
+		}
 		return classifyStatement(command)
 	}
 	return classified{kind: Data}

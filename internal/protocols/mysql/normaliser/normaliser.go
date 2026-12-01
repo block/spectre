@@ -82,6 +82,9 @@ type Query struct {
 	// Hints are the optimiser hint comments of a statement that the parser read with some hint left out of
 	// its tree, which MySQL may follow. They are empty for a statement whose tree holds all its hints.
 	Hints []string
+	// Ambiguous is set for a statement that reads differently under the SQL modes that an UnknownMode
+	// connection may be in, so what it means is not known.
+	Ambiguous bool
 }
 
 func (Query) command() {}
@@ -197,9 +200,20 @@ func (p *Parser) Parse(sql string) []Command {
 	return p.ParseInMode(sql, mysql.ModeNone)
 }
 
+// UnknownMode stands for the SQL mode of a connection whose sql_mode is not known. It is not a mode that the
+// server has: ParseInMode reads under it as under several, and marks the statements that read differently.
+const UnknownMode mysql.SQLMode = 1 << 62
+
+// strictestMode changes how quotes, backslashes, || and NOT read, which are the readings that modes change.
+const strictestMode = mysql.ModeANSIQuotes | mysql.ModePipesAsConcat | mysql.ModeNoBackslashEscapes | mysql.ModeHighNotPrecedence
+
 // ParseInMode returns the commands that sql holds, read under an SQL mode, which changes how quotes,
-// backslashes, || and NOT read.
+// backslashes, || and NOT read. Under UnknownMode, it marks each statement that reads differently
+// under the default mode and under the strictest as Ambiguous.
 func (p *Parser) ParseInMode(sql string, mode mysql.SQLMode) []Command {
+	if mode == UnknownMode {
+		return p.parseUnderUnknownMode(sql)
+	}
 	commands, err := p.read(sql, mode)
 	switch {
 	case err != nil:
@@ -208,6 +222,30 @@ func (p *Parser) ParseInMode(sql string, mode mysql.SQLMode) []Command {
 		return []Command{UnparsedQuery{SQL: sql, Reason: "no statement"}}
 	}
 	return commands
+}
+
+// parseUnderUnknownMode returns the commands of sql read under the default mode, and marks as ambiguous
+// each statement that restores differently under the strictest. When the readings do not hold the same
+// number of statements, no statement can be matched to its other reading, so every one is ambiguous.
+func (p *Parser) parseUnderUnknownMode(sql string) []Command {
+	usual, strict := p.ParseInMode(sql, mysql.ModeNone), p.ParseInMode(sql, strictestMode)
+	for index, command := range usual {
+		query, isQuery := command.(Query)
+		if !isQuery {
+			continue
+		}
+		if index >= len(strict) || len(strict) != len(usual) || !sameReading(query, strict[index]) {
+			query.Ambiguous = true
+			usual[index] = query
+		}
+	}
+	return usual
+}
+
+// sameReading reports whether another command is the same statement as the query.
+func sameReading(query Query, other Command) bool {
+	otherQuery, isQuery := other.(Query)
+	return isQuery && otherQuery.Text() == query.Text()
 }
 
 // read returns a Query for each statement that sql holds.

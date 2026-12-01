@@ -173,12 +173,12 @@ func (s *Session) Execute(command normaliser.Command, run func(statement Stateme
 }
 
 // ParserMode returns the SQL mode that the connection's next statement is read under. While sql_mode is
-// unknown, it is the default's, which reads statements as most modes do.
+// unknown, it is normaliser.UnknownMode.
 func (s *Session) ParserMode() parsermysql.SQLMode {
 	mode := parsermysql.SQLMode(parsermysql.ModeNone)
 	setting, known := s.settings[sqlMode].(knownSetting)
 	if !known {
-		return mode
+		return normaliser.UnknownMode
 	}
 	modes, _ := setting.Value.(Modes)
 	for _, name := range modes {

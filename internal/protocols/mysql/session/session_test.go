@@ -307,6 +307,37 @@ func TestOnlyDataStatementsHaveAContext(t *testing.T) {
 	}
 }
 
+// While sql_mode is unknown, a statement that reads differently under other modes cannot be followed.
+func TestStatementsThatReadDifferentlyWhileSQLModeIsUnknownAreUnsupported(t *testing.T) {
+	const reason = "the statement reads differently under SQL modes, and sql_mode is unknown"
+	for name, test := range map[string]struct {
+		statement string
+		expected  session.Statement
+	}{
+		"SameInEveryMode":         {statement: "SET @mark = 'a'", expected: session.Statement{Kind: session.Setting}},
+		"DoubleQuoted":            {statement: `SET @mark = "a"`, expected: session.Statement{Kind: session.Unsupported, Unsupported: reason}},
+		"Concatenation":           {statement: "SET @mark = 'a' || 'b'", expected: session.Statement{Kind: session.Unsupported, Unsupported: reason}},
+		"SettingsRead":            {statement: "SELECT @@time_zone", expected: session.Statement{Kind: session.SettingsRead}},
+		"SettingsReadWithAString": {statement: `SELECT @@time_zone, "a"`, expected: session.Statement{Kind: session.Unsupported, Unsupported: reason}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
+			execute(t, state, "SET sql_mode = UPPER('ansi_quotes')", normaliser.OK{})
+			assert.Equal(t, normaliser.UnknownMode, state.ParserMode())
+			commands := normaliser.NewParser().ParseInMode(test.statement, state.ParserMode())
+			assert.Equal(t, 1, len(commands))
+
+			var ran session.Statement
+			_, err := state.Execute(commands[0], func(statement session.Statement) (normaliser.Reply, error) {
+				ran = statement
+				return normaliser.OK{}, nil
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, test.expected, session.Statement{Kind: ran.Kind, Unsupported: ran.Unsupported})
+		})
+	}
+}
+
 // Statements read under the session's SQL mode, as far as it changes parsing.
 func TestStatementsReadUnderTheSessionsSQLMode(t *testing.T) {
 	for name, test := range map[string]struct {
@@ -326,7 +357,7 @@ func TestStatementsReadUnderTheSessionsSQLMode(t *testing.T) {
 			expected: parsermysql.ModeANSI | parsermysql.ModeRealAsFloat | parsermysql.ModePipesAsConcat | parsermysql.ModeANSIQuotes |
 				parsermysql.ModeIgnoreSpace | parsermysql.ModeOnlyFullGroupBy,
 		},
-		"Unknown": {statements: []string{"SET sql_mode = UPPER('ansi_quotes')"}},
+		"Unknown": {statements: []string{"SET sql_mode = UPPER('ansi_quotes')"}, expected: normaliser.UnknownMode},
 	} {
 		t.Run(name, func(t *testing.T) {
 			state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())

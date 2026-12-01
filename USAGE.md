@@ -489,7 +489,10 @@ The proxy reads each statement under the SQL mode of its connection when it
 runs, as the server does, so `ANSI_QUOTES`, `PIPES_AS_CONCAT`,
 `NO_BACKSLASH_ESCAPES` and `HIGH_NOT_PRECEDENCE` change how it reads. A
 statement that changes `sql_mode` changes how the rest of its command reads.
-While `sql_mode` is unknown, statements read as in the default mode.
+While `sql_mode` is unknown, the proxy reads each command in the default mode
+and in all four modes together. A statement that reads differently in the two
+cannot be followed, so it quarantines the candidate as `unable`, whichever side
+sends it.
 
 The candidate can send only text statements, ping, select a database, reset
 the connection, and turn multiple statements on or off. A reset gets an OK, and
