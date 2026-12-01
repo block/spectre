@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/alecthomas/assert/v2"
 	"github.com/alecthomas/errors"
@@ -170,6 +171,53 @@ func TestMySQLCandidateStatementUnderOtherSettingsDiverges(t *testing.T) {
 		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
 		Differences: []model.Difference{{Path: "$.context.settings.time_zone.minutes", Change: model.ChangeChanged, Count: 1}},
 	})
+}
+
+// A candidate whose session differs from the reference's in a compared setting diverges, naming it.
+func TestMySQLCandidateUnderAnotherSessionDiverges(t *testing.T) {
+	for name, test := range map[string]struct {
+		reference, candidate string
+		differences          []model.Difference
+	}{
+		"SQLMode": {
+			reference: "SET sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES')", candidate: "SET sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')",
+			differences: []model.Difference{{Path: "$.context.settings.sql_mode[*]", Change: model.ChangeChanged, Count: 3}},
+		},
+		"ResultsCharacterSet": {
+			reference: "SET NAMES utf8mb4", candidate: "SET character_set_results = NULL",
+			differences: []model.Difference{{
+				Path: "$.context.settings.character_set_results", Change: model.ChangeRetyped, Count: 1,
+				Retype: Some(model.Retype{Reference: "string", Candidate: "null"}),
+			}},
+		},
+		"Isolation": {
+			reference: "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED", candidate: "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+			differences: []model.Difference{{Path: "$.context.characteristics.isolation", Change: model.ChangeChanged, Count: 1}},
+		},
+		"UserVariable": {
+			reference: "SET @limit = 3", candidate: "SET @limit = '3'",
+			differences: []model.Difference{
+				{Path: "$.context.variables[*].type", Change: model.ChangeChanged, Count: 1},
+				{Path: "$.context.variables[*].value", Change: model.ChangeRetyped, Count: 1, Retype: Some(model.Retype{Reference: "number", Candidate: "string"})},
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t)
+			reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+			executed(t, reference, test.reference)
+			executed(t, candidate, test.candidate)
+
+			executed(t, reference, it.InTestRequest(selectMerchantOneOrders))
+			_, err := candidate.Execute(it.InTestRequest(selectMerchantOneOrders))
+			assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+			m.ExpectQuarantine(model.QuarantineReason{
+				Kind:        model.QuarantineDivergent,
+				Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+				Differences: test.differences,
+			})
+		})
+	}
 }
 
 func TestMySQLScriptsNormaliseTheSessionStatementsRunUnder(t *testing.T) {
@@ -520,31 +568,74 @@ func settingsReplyOf(t *testing.T, result *gomysql.Result) settingsReply {
 }
 
 func TestMySQLUnsupportedStatementsQuarantine(t *testing.T) {
+	const (
+		prepared = "prepared statements are not supported"
+		chained  = "AND CHAIN and RELEASE are not supported"
+	)
 	for name, test := range map[string]struct {
 		reference bool
+		// setUp runs on the same connection before the statement.
+		setUp     []string
 		statement string
 		detail    string
 	}{
-		"CandidateShowVariables": {statement: "SHOW VARIABLES LIKE 'sql_mode'", detail: "SHOW VARIABLES is not supported"},
-		"CandidatePrepare":       {statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: "prepared statements are not supported"},
-		"ReferencePrepare":       {reference: true, statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: "prepared statements are not supported"},
-		"ReferenceCommitAndChain": {
-			reference: true, statement: "COMMIT AND CHAIN", detail: "AND CHAIN and RELEASE are not supported",
+		"CandidateShowVariables":   {statement: "SHOW VARIABLES LIKE 'sql_mode'", detail: "SHOW VARIABLES is not supported"},
+		"CandidatePrepare":         {statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: prepared},
+		"CandidateExecute":         {statement: "EXECUTE items", detail: prepared},
+		"CandidateDeallocate":      {statement: "DEALLOCATE PREPARE items", detail: prepared},
+		"ReferencePrepare":         {reference: true, statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: prepared},
+		"CandidateCommitAndChain":  {setUp: []string{"BEGIN"}, statement: "COMMIT AND CHAIN", detail: chained},
+		"CandidateRollbackRelease": {setUp: []string{"BEGIN"}, statement: "ROLLBACK RELEASE", detail: chained},
+		"ReferenceCommitAndChain":  {reference: true, statement: "COMMIT AND CHAIN", detail: chained},
+		"CandidateCompletionType": {
+			setUp: []string{"SET completion_type = CHAIN", "BEGIN"}, statement: "COMMIT",
+			detail: "completion_type other than NO_CHAIN is not supported",
+		},
+		"ReferenceCompletionType": {
+			reference: true, setUp: []string{"SET completion_type = 'CHAIN'"}, statement: "ROLLBACK",
+			detail: "completion_type other than NO_CHAIN is not supported",
+		},
+		"CandidateSavepointBeforeTheFirstStatement": {
+			setUp: []string{"SET autocommit = 0"}, statement: "SAVEPOINT early",
+			detail: "savepoints before a transaction's first statement are not supported",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			m := startOrdersMirror(t)
-
-			database := m.MySQL().Candidate
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			conn := m.MySQL().ConnectCandidate()
 			if test.reference {
-				database = m.MySQL().Reference
+				conn = m.MySQL().ConnectReference()
 			}
-			_, err := database.ExecContext(t.Context(), test.statement)
+			for _, statement := range test.setUp {
+				executed(t, conn, statement)
+			}
+			_, err := conn.Execute(test.statement)
 			if test.reference {
 				assert.NoError(t, err)
 			} else {
 				assert.Contains(t, err.Error(), "SPECTRE: "+test.detail)
 			}
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "command", test.detail))
+		})
+	}
+}
+
+// The candidate can send text statements, ping, select a database and turn several statements on or off.
+// Any other command gets an error, because the proxy cannot answer it.
+func TestMySQLCandidateCommandsOtherThanStatementsQuarantine(t *testing.T) {
+	for name, test := range map[string]struct {
+		code      byte
+		arguments string
+		detail    string
+	}{
+		"FieldList":         {code: gomysql.COM_FIELD_LIST, arguments: "orders\x00", detail: "column listings are not supported"},
+		"PreparedStatement": {code: gomysql.COM_STMT_PREPARE, arguments: "SELECT sku FROM items", detail: "prepared statements are not supported"},
+		"Statistics":        {code: gomysql.COM_STATISTICS, detail: "command is not supported"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+
+			assert.Equal(t, gomysql.ERR_HEADER, command(t, m.MySQL().ConnectCandidate(), test.code, []byte(test.arguments)...))
 			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "command", test.detail))
 		})
 	}
@@ -627,6 +718,69 @@ func TestMySQLStatementsReadUnderTheirConnectionsSQLMode(t *testing.T) {
 	}
 }
 
+// Statements that read only under their connection's SQL mode pair with others that mean the same under it.
+func TestMySQLStatementsUnderOtherSQLModesPair(t *testing.T) {
+	for name, test := range map[string]struct{ mode, reference, candidate string }{
+		// A backslash is only a character, so '\' is a whole string.
+		"NoBackslashEscapes": {
+			mode:      "NO_BACKSLASH_ESCAPES",
+			reference: `SELECT id, label FROM orders WHERE merchant_id = 1 AND label <> '\' ORDER BY id`,
+			candidate: `SELECT id, label FROM orders WHERE merchant_id = 1 AND label <> "\" ORDER BY id`,
+		},
+		// NOT binds as tightly as !, so both negate 1 rather than the BETWEEN.
+		"HighNotPrecedence": {
+			mode:      "HIGH_NOT_PRECEDENCE",
+			reference: "SELECT id, label FROM orders WHERE merchant_id = 1 AND NOT 1 BETWEEN -5 AND 5 ORDER BY id",
+			candidate: "SELECT id, label FROM orders WHERE merchant_id = 1 AND !1 BETWEEN -5 AND 5 ORDER BY id",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+			for _, conn := range []*client.Conn{reference, candidate} {
+				executed(t, conn, "SET sql_mode = CONCAT(@@sql_mode, ',"+test.mode+"')")
+			}
+
+			expected := rowsOf(t, executed(t, reference, it.InTestRequest(test.reference)))
+			assert.Equal(t, [][]Option[string]{{Some("7"), Some("A")}, {Some("8"), Some("B")}, {Some("9"), Some("C")}}, expected)
+			assert.Equal(t, expected, rowsOf(t, executed(t, candidate, it.InTestRequest(test.candidate))))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// A SET GLOBAL changes the server, not the session, so the candidate's pairs like a data statement.
+func TestMySQLCandidateGlobalSetIsPaired(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+
+	_, err := m.MySQL().ConnectCandidate().Execute(it.InTestRequest("SET GLOBAL innodb_print_all_deadlocks = OFF"))
+	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SET", "no matching reference request within 500ms"))
+}
+
+// Settings that the session cannot follow quarantine the candidate once a statement runs under them.
+func TestMySQLSettingsTheSessionCannotFollowQuarantine(t *testing.T) {
+	for name, test := range map[string]struct{ set, detail string }{
+		"CharacterSet": {
+			set:    "SET CHARACTER SET utf8mb4",
+			detail: "character_set_connection is unknown: SET CHARACTER SET uses the default database's character set",
+		},
+		// The proxy does not refuse it as the server would, but nothing under it pairs.
+		"MissingSetting": {set: "SET no_such_setting = 1", detail: "no_such_setting is unknown: no_such_setting is not a setting SPECTRE compares"},
+		"SQLMode":        {set: "SET sql_mode = UPPER('ansi_quotes')", detail: "sql_mode is unknown: UPPER is not evaluated"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			candidate := m.MySQL().ConnectCandidate()
+			executed(t, candidate, test.set)
+
+			_, err := candidate.Execute(it.InTestRequest(selectMerchantOneOrders))
+			assert.Contains(t, err.Error(), "SPECTRE: "+test.detail)
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "SELECT", test.detail))
+		})
+	}
+}
+
 // The database runs no statement of a command after one that fails, and neither does the candidate.
 func TestMySQLStatementsAfterAFailedStatementDoNotRun(t *testing.T) {
 	const statements = "SELECT sku FROM items WHERE id = 3; SELECT id FROM missing; UPDATE items SET quantity = 9 WHERE id = 3"
@@ -683,6 +837,111 @@ func TestMySQLTransactionsPairHoweverTheyStart(t *testing.T) {
 	}
 }
 
+// ping is a step of a client stack's session that pings the server instead of sending a statement.
+const ping = "ping"
+
+// Each client stack's session, as it sets it up and changes it around its statements, pairs with
+// itself: every statement is followed, and each data statement pairs with the reference's.
+func TestMySQLClientStacksSessionsPair(t *testing.T) {
+	selectOrders, selectSKU := it.InTestRequest(selectMerchantOneOrders), it.InTestRequest("SELECT sku FROM items WHERE id = 3")
+	for name, steps := range map[string][]string{
+		"RailsConnect": {
+			"SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, @@SESSION.sql_mode = CONCAT(CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), " +
+				"',NO_AUTO_VALUE_ON_ZERO'), @@SESSION.wait_timeout = 2147483",
+			it.InTestRequest("SHOW FULL FIELDS FROM `orders`"), selectOrders,
+		},
+		"RailsForeignKeyChecks": {"SELECT @@FOREIGN_KEY_CHECKS", "SET FOREIGN_KEY_CHECKS = 0", selectSKU, "SET FOREIGN_KEY_CHECKS = 1", selectOrders},
+		"ConnectorJConnect": {
+			connectorJConnect, "SET character_set_results = NULL", "SET autocommit=1",
+			"SET max_execution_time=1000, innodb_lock_wait_timeout=5, sql_mode='STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION', " +
+				"explicit_defaults_for_timestamp=1, transaction_read_only=0",
+			selectOrders,
+		},
+		"HikariCP": {
+			"SET time_zone = '+00:00'", "SELECT @@session.transaction_read_only", "SELECT @@session.transaction_isolation", ping,
+			selectOrders, "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ", selectSKU,
+		},
+		"Hibernate": {"SELECT @@character_set_database, @@sql_mode", "SET autocommit=0", selectOrders, selectSKU, "COMMIT", "SET autocommit=1"},
+		"SpringReadOnly": {
+			"SET SESSION TRANSACTION READ ONLY", "SET autocommit=0", selectOrders, "COMMIT", "SET autocommit=1",
+			"SET SESSION TRANSACTION READ WRITE", selectSKU,
+		},
+		"ConnectorJMaxRows": {"SET sql_select_limit=2", selectOrders, "SET sql_select_limit=DEFAULT", selectOrders},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			sides := [][][][]Option[string]{}
+			for _, conn := range []*client.Conn{m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()} {
+				replies := [][][]Option[string]{}
+				for _, step := range steps {
+					if step == ping {
+						assert.NoError(t, conn.Ping())
+						continue
+					}
+					replies = append(replies, rowsOf(t, executed(t, conn, step)))
+				}
+				sides = append(sides, replies)
+			}
+			assert.Equal(t, sides[0], sides[1])
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// Different statements that reach the same session pair, however each stack writes them.
+func TestMySQLSessionsReachedOtherwisePair(t *testing.T) {
+	for name, test := range map[string]struct {
+		// collation is the one that the candidate's handshake names, if not the client's default.
+		collation            string
+		reference, candidate []string
+	}{
+		"NamesOrHandshake": {
+			reference: []string{"SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci"}, collation: "utf8mb4_unicode_ci",
+		},
+		"SQLModeWrittenOtherwise": {
+			reference: []string{"SET @@SESSION.sql_mode = CONCAT(CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), ',NO_AUTO_VALUE_ON_ZERO')"},
+			candidate: []string{"SET sql_mode = 'no_auto_value_on_zero,STRICT_ALL_TABLES,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES," +
+				"NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,STRICT_ALL_TABLES'"},
+		},
+		"BooleansWrittenOtherwise": {
+			reference: []string{"SET FOREIGN_KEY_CHECKS = 0, sql_safe_updates = ON"},
+			candidate: []string{"SET @@foreign_key_checks = FALSE", "SET SESSION sql_safe_updates = 'on'"},
+		},
+		"SetAndSetBack": {
+			candidate: []string{"SET time_zone = '+05:00', sql_select_limit = 5", "SET time_zone = DEFAULT, sql_select_limit = DEFAULT"},
+		},
+		"ThroughAVariable": {
+			reference: []string{"SET @zone = '+02:00'", "SET time_zone = '+02:00'"},
+			candidate: []string{"SET @zone = '+02:00'", "SET time_zone = @zone"},
+		},
+		"IgnoredSettingsDiffer": {
+			reference: []string{"SET wait_timeout = 100, max_execution_time = 1000"},
+			candidate: []string{"SET optimizer_switch = 'index_merge=off', innodb_lock_wait_timeout = 5"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			reference := m.MySQL().ConnectReference()
+			candidate := m.MySQL().ConnectCandidate(func(c *client.Conn) error {
+				if test.collation == "" {
+					return nil
+				}
+				return c.SetCollation(test.collation)
+			})
+			for _, statement := range test.reference {
+				executed(t, reference, statement)
+			}
+			for _, statement := range test.candidate {
+				executed(t, candidate, statement)
+			}
+
+			expected := rowsOf(t, executed(t, reference, it.InTestRequest(selectMerchantOneOrders)))
+			assert.Equal(t, expected, rowsOf(t, executed(t, candidate, it.InTestRequest(selectMerchantOneOrders))))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
 // railsOrders reads merchant one's orders in a READ COMMITTED transaction, as Rails starts one.
 func railsOrders(t *testing.T, conn *client.Conn, combined bool) [][]Option[string] {
 	t.Helper()
@@ -719,7 +978,7 @@ func springOrders(t *testing.T, conn *client.Conn) [][]Option[string] {
 	return rowsOf(t, orders)
 }
 
-// The candidate refuses several statements in one command unless it asked to send them, as the database does.
+// The candidate refuses several statements in one command unless it turned them on, as the database does.
 func TestMySQLCandidateSendsSeveralStatementsOnlyOnceTurnedOn(t *testing.T) {
 	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
 	candidate := m.MySQL().ConnectCandidate()
@@ -734,6 +993,9 @@ func TestMySQLCandidateSendsSeveralStatementsOnlyOnceTurnedOn(t *testing.T) {
 	})
 	assert.NoError(t, err)
 	assert.Equal(t, 2, results)
+	assert.Equal(t, gomysql.EOF_HEADER, command(t, candidate, gomysql.COM_SET_OPTION, gomysql.MYSQL_OPTION_MULTI_STATEMENTS_OFF, 0))
+	_, err = candidate.Execute("SET @a = 1; SET @b = 2")
+	assert.Contains(t, err.Error(), "ERROR 1064")
 	m.ExpectCalls(it.Calls{})
 }
 
@@ -809,6 +1071,31 @@ func TestMySQLCandidateTransactionsReadTheirOwnReferenceTransaction(t *testing.T
 	assert.Equal(t, secondOrders, candidateSecondOrders)
 	assert.Equal(t, firstOrders, candidateFirstOrders)
 	m.ExpectCalls(it.Calls{})
+}
+
+// Settings reads pair with nothing, so a transaction that reads settings pairs with one that does not.
+func TestMySQLSettingsReadsInTransactionsPairNothing(t *testing.T) {
+	for name, candidateReads := range map[string]bool{"ReferenceReads": false, "CandidateReads": true} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			inTransaction := func(conn *client.Conn, reads bool) [][]Option[string] {
+				executed(t, conn, "BEGIN")
+				if reads {
+					executed(t, conn, "SELECT @@session.transaction_read_only")
+				}
+				orders := rowsOf(t, executed(t, conn, it.InTestRequest(selectMerchantOneOrders)))
+				if reads {
+					executed(t, conn, "SELECT @@session.transaction_isolation, 1")
+				}
+				executed(t, conn, "COMMIT")
+				return orders
+			}
+
+			expected := inTransaction(m.MySQL().ConnectReference(), !candidateReads)
+			assert.Equal(t, expected, inTransaction(m.MySQL().ConnectCandidate(), candidateReads))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
 }
 
 // A SET statement pairs with nothing, so when it starts a transaction's work, the transaction's
@@ -917,8 +1204,10 @@ func TestMySQLStatementsOfARunPairByItsRequestID(t *testing.T) {
 func TestMySQLReferenceConnectionResetEndsItsTransaction(t *testing.T) {
 	const selectOrders = "SELECT id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
 	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	// The reset also returns the session's settings and user variables to a fresh connection's.
+	const setUp = "SET autocommit = 0, time_zone = '+05:00', @mark = 1"
 	reference := m.MySQL().ConnectReference()
-	_, err := reference.Execute("SET autocommit = 0")
+	_, err := reference.Execute(setUp)
 	assert.NoError(t, err)
 	_, err = reference.Execute(it.InTestRequest(selectOrders))
 	assert.NoError(t, err)
@@ -928,20 +1217,65 @@ func TestMySQLReferenceConnectionResetEndsItsTransaction(t *testing.T) {
 
 	// Both sides connect with go-mysql, so their sessions start with the same character set.
 	transaction := m.MySQL().ConnectCandidate()
-	executed(t, transaction, "SET autocommit = 0")
+	executed(t, transaction, setUp)
 	executed(t, transaction, it.InTestRequest(selectOrders))
 	executed(t, m.MySQL().ConnectCandidate(), it.InTestRequest(selectOrders))
 	m.ExpectCalls(it.Calls{})
 }
 
-// Turning autocommit back on commits the open transaction, so it pairs with a COMMIT.
+// A statement that commits the open transaction pairs with a COMMIT.
 func TestMySQLImplicitCommitsPairWithCommits(t *testing.T) {
+	selectOrders := it.InTestRequest(selectMerchantOneOrders)
+	for name, test := range map[string]struct{ reference, candidate []string }{
+		"Autocommit": {
+			reference: []string{"SET autocommit = 0", selectOrders, "SET autocommit = 1"},
+			candidate: []string{"SET autocommit = 0", selectOrders, "COMMIT"},
+		},
+		"Begin": {
+			reference: []string{"BEGIN", selectOrders, "BEGIN", selectOrders, "COMMIT"},
+			candidate: []string{"BEGIN", selectOrders, "COMMIT", "START TRANSACTION", selectOrders, "COMMIT"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+			for _, statement := range test.reference {
+				executed(t, reference, statement)
+			}
+			for _, statement := range test.candidate {
+				executed(t, candidate, statement)
+			}
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// A transaction's ending pairs by whether it commits or rolls back, so a COMMIT never pairs with a ROLLBACK.
+func TestMySQLCandidateTransactionWithAnotherEndingDoesNotPair(t *testing.T) {
 	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
 	reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
-	for _, statement := range []string{"SET autocommit = 0", it.InTestRequest(selectMerchantOneOrders), "SET autocommit = 1"} {
-		executed(t, reference, statement)
+	for _, conn := range []*client.Conn{reference, candidate} {
+		executed(t, conn, "BEGIN")
+		executed(t, conn, it.InTestRequest(selectMerchantOneOrders))
 	}
-	for _, statement := range []string{"SET autocommit = 0", it.InTestRequest(selectMerchantOneOrders), "COMMIT"} {
+	failed := make(chan error, 1)
+	go func() {
+		_, err := candidate.Execute("COMMIT")
+		failed <- err
+	}()
+	// The candidate waits for its match window first, so it gives up before the reference's ending does.
+	time.Sleep(100 * time.Millisecond)
+	executed(t, reference, "ROLLBACK")
+
+	assert.Contains(t, (<-failed).Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "COMMIT", "no matching reference request within 500ms"))
+}
+
+// Transaction endings and savepoints outside any transaction do nothing, so they pair with nothing.
+func TestMySQLEndingsOutsideTransactionsPairNothing(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	candidate := m.MySQL().ConnectCandidate()
+	for _, statement := range []string{"COMMIT", "ROLLBACK", "SAVEPOINT outside", it.InTestRequest("COMMIT")} {
 		executed(t, candidate, statement)
 	}
 	m.ExpectCalls(it.Calls{})
@@ -963,20 +1297,67 @@ func TestMySQLSavepointsPairByDepth(t *testing.T) {
 	m.ExpectCalls(it.Calls{})
 }
 
+// A candidate transaction started with other characteristics diverges, naming the characteristic.
 func TestMySQLCandidateTransactionWithOtherCharacteristicsDiverges(t *testing.T) {
-	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
-	reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
-	executed(t, reference, "START TRANSACTION READ ONLY")
-	executed(t, reference, it.InTestRequest(selectMerchantOneOrders))
-	executed(t, candidate, "BEGIN")
+	for name, test := range map[string]struct {
+		reference []string
+		path      string
+	}{
+		"ReadOnly":           {reference: []string{"START TRANSACTION READ ONLY"}, path: "$.context.characteristics.readOnly"},
+		"ConsistentSnapshot": {reference: []string{"START TRANSACTION WITH CONSISTENT SNAPSHOT"}, path: "$.context.characteristics.consistentSnapshot"},
+		"NextIsolation": {
+			reference: []string{"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "BEGIN"}, path: "$.context.characteristics.isolation",
+		},
+		"NextReadOnly": {reference: []string{"SET @@transaction_read_only = ON", "BEGIN"}, path: "$.context.characteristics.readOnly"},
+		// Without @@, the setting is the session's, so it holds for every later transaction.
+		"SessionIsolation": {
+			reference: []string{"SET transaction_isolation = 'SERIALIZABLE'", "BEGIN", "COMMIT", "BEGIN"}, path: "$.context.characteristics.isolation",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+			for _, statement := range test.reference {
+				executed(t, reference, statement)
+			}
+			executed(t, reference, it.InTestRequest(selectMerchantOneOrders))
+			executed(t, candidate, "BEGIN")
 
-	_, err := candidate.Execute(it.InTestRequest(selectMerchantOneOrders))
-	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
-	m.ExpectQuarantine(model.QuarantineReason{
-		Kind:        model.QuarantineDivergent,
-		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
-		Differences: []model.Difference{{Path: "$.context.characteristics.readOnly", Change: model.ChangeChanged, Count: 1}},
-	})
+			_, err := candidate.Execute(it.InTestRequest(selectMerchantOneOrders))
+			assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+			m.ExpectQuarantine(model.QuarantineReason{
+				Kind:        model.QuarantineDivergent,
+				Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+				Differences: []model.Difference{{Path: test.path, Change: model.ChangeChanged, Count: 1}},
+			})
+		})
+	}
+}
+
+// A SET TRANSACTION, or a transaction setting written with @@ and no scope, holds for the next transaction
+// only, so the transaction after it pairs with one that never set it.
+func TestMySQLNextTransactionSettingsHoldForOneTransaction(t *testing.T) {
+	for name, set := range map[string]string{
+		"SetTransaction":   "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY",
+		"UnscopedSettings": "SET @@transaction_isolation = 'SERIALIZABLE', @@transaction_read_only = ON",
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			inTransaction := func(conn *client.Conn) [][]Option[string] {
+				executed(t, conn, "BEGIN")
+				orders := rowsOf(t, executed(t, conn, it.InTestRequest(selectMerchantOneOrders)))
+				executed(t, conn, "COMMIT")
+				return orders
+			}
+			reference := m.MySQL().ConnectReference()
+			for _, statement := range []string{set, "BEGIN", "COMMIT"} {
+				executed(t, reference, statement)
+			}
+
+			assert.Equal(t, inTransaction(reference), inTransaction(m.MySQL().ConnectCandidate()))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
 }
 
 // DDL commits the open transaction, which the session does not follow, so the server's report of no
@@ -1031,6 +1412,163 @@ func TestMySQLStatementsPairWhateverTheirCommentsAndSpacing(t *testing.T) {
 	assert.NoError(t, m.MySQL().Candidate.QueryRowContext(t.Context(), it.InTestRequest("select sku\n  from items where id=3 -- candidate")).Scan(&sku))
 	assert.Equal(t, "pear", sku)
 	m.MySQL().ExpectStatements(map[string]uint64{"SELECT `sku` FROM `items` WHERE `id` = ?": 1})
+}
+
+// Statements pair whatever optional syntax each side writes them with, but not with another optimiser hint.
+func TestMySQLStatementsPairByWhatTheyMean(t *testing.T) {
+	const (
+		aliased     = "SELECT o.id, o.label FROM orders o WHERE o.merchant_id = 1 ORDER BY o.id"
+		unknownHint = "SELECT /*+ NO_INDEX(orders) */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
+	)
+	for name, test := range map[string]struct {
+		reference, candidate string
+		differs              bool
+	}{
+		"KeywordCase":       {reference: selectMerchantOneOrders, candidate: "select id, label from orders where merchant_id = 1 order by id"},
+		"QuotedNames":       {reference: selectMerchantOneOrders, candidate: "SELECT `id`, `label` FROM `orders` WHERE `merchant_id` = 1 ORDER BY `id`"},
+		"OptionalAS":        {reference: aliased, candidate: "SELECT o.id, o.label FROM orders AS o WHERE o.merchant_id = 1 ORDER BY o.id"},
+		"ExecutableComment": {reference: selectMerchantOneOrders, candidate: "SELECT id, label FROM orders WHERE merchant_id = 1 /*!80000 ORDER BY id */"},
+		"OptimiserHint": {
+			reference: selectMerchantOneOrders, candidate: "SELECT /*+ MAX_EXECUTION_TIME(1000) */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id",
+			differs: true,
+		},
+		// The parser does not know this hint, so the statement pairs only with the same text.
+		"UnknownHint":     {reference: selectMerchantOneOrders, candidate: unknownHint, differs: true},
+		"SameUnknownHint": {reference: unknownHint, candidate: unknownHint},
+		"ExecutableHint": {
+			reference: selectMerchantOneOrders, candidate: "SELECT /*!80000 SQL_NO_CACHE */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id", differs: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			expected := rowsOf(t, executed(t, m.MySQL().ConnectReference(), it.InTestRequest(test.reference)))
+
+			result, err := m.MySQL().ConnectCandidate().Execute(it.InTestRequest(test.candidate))
+			if test.differs {
+				assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+				m.ExpectQuarantine(model.QuarantineReason{
+					Kind:        model.QuarantineDivergent,
+					Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+					Differences: []model.Difference{{Path: "$.key.statement", Change: model.ChangeChanged, Count: 1}},
+				})
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, expected, rowsOf(t, result))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// The request ID may be written in any comment, anywhere in the statement, alone or as a tag's value.
+func TestMySQLRequestIDsPairWhereverTheyAreWritten(t *testing.T) {
+	id := it.TestRequestID().String()
+	for name, statement := range map[string]string{
+		"Sqlcommenter":  selectMerchantOneOrders + " /*spectre_request_id='" + id + "',traceparent='00-abc-def-01'*/",
+		"TraceTag":      "-- speleo-trace-id=1234 spectre_request_id=" + id + "\n" + selectMerchantOneOrders,
+		"HashComment":   selectMerchantOneOrders + " # " + id,
+		"InTheMiddle":   "SELECT id, label /* " + id + " */ FROM orders WHERE merchant_id = 1 ORDER BY id",
+		"RepeatedAlike": "/* " + id + " */ " + selectMerchantOneOrders + " /* request=" + id + " */",
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			expected := rowsOf(t, executed(t, m.MySQL().ConnectReference(), it.InTestRequest(selectMerchantOneOrders)))
+
+			assert.Equal(t, expected, rowsOf(t, executed(t, m.MySQL().ConnectCandidate(), statement)))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// A request ID that cannot be read quarantines the candidate as pairing, whichever side sends it,
+// even on a statement that is not paired.
+func TestMySQLRequestIDsThatCannotBeReadQuarantine(t *testing.T) {
+	const (
+		noID      = "candidate request carries no SPECTRE request ID"
+		malformed = "statement carries a malformed SPECTRE request ID"
+	)
+	id, other := it.TestRequestID().String(), typeid.Must(typeid.New[engine.RequestID]())
+	for name, test := range map[string]struct {
+		reference bool
+		statement string
+		// failure is how the candidate's statement fails, if it does.
+		failure string
+		route   string
+		detail  string
+	}{
+		"InAString": {
+			statement: "SELECT id FROM orders WHERE label = '/* " + id + " */'", failure: "no matching reference reply", route: "SELECT", detail: noID,
+		},
+		"InAQuotedName": {
+			statement: "SELECT id AS `/* " + id + " */` FROM orders", failure: "no matching reference reply", route: "SELECT", detail: noID,
+		},
+		"InAnExecutableComment": {
+			statement: "SELECT id FROM orders /*! WHERE 1 = 1 -- " + id + "\n */", failure: "no matching reference reply", route: "SELECT", detail: noID,
+		},
+		"Conflicting": {
+			statement: it.InRequest(other, it.InTestRequest(selectMerchantOneOrders)),
+			failure:   "request ID is invalid", route: "SELECT", detail: "statement carries conflicting SPECTRE request IDs",
+		},
+		"MalformedOnASet":          {statement: "SET @mark = 1 /* srid_nonsense */", failure: "request ID is invalid", route: "SET", detail: malformed},
+		"MalformedOnASettingsRead": {statement: "SELECT @@time_zone /* srid_nonsense */", failure: "request ID is invalid", route: "SELECT", detail: malformed},
+		"MalformedOnASelection":    {statement: "USE information_schema /* srid_nonsense */", failure: "request ID is invalid", route: "command", detail: malformed},
+		"ReferenceMalformedOnASelection": {
+			reference: true, statement: "USE information_schema /* srid_nonsense */", route: "command", detail: malformed,
+		},
+		"ReferenceMalformed":       {reference: true, statement: selectMerchantOneOrders + " /* srid_nonsense */", route: "SELECT", detail: malformed},
+		"ReferenceMalformedOnASet": {reference: true, statement: "SET @mark = 1 /* srid_nonsense */", route: "SET", detail: malformed},
+		"ReferenceConflicting": {
+			reference: true, statement: "/* " + other.String() + " */ " + it.InTestRequest(selectMerchantOneOrders),
+			route: "SELECT", detail: "statement carries conflicting SPECTRE request IDs",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			conn := m.MySQL().ConnectCandidate()
+			if test.reference {
+				conn = m.MySQL().ConnectReference()
+			}
+
+			_, err := conn.Execute(test.statement)
+			if test.reference {
+				assert.NoError(t, err)
+			} else {
+				assert.Contains(t, err.Error(), "SPECTRE: "+test.failure)
+			}
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, test.route, test.detail))
+		})
+	}
+}
+
+// A candidate statement never pairs with the same statement of another request.
+func TestMySQLStatementsOfDifferentRequestsDoNotPair(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	failed := make(chan error, 1)
+	go func() {
+		_, err := m.MySQL().Candidate.ExecContext(t.Context(), it.InRequest(typeid.Must(typeid.New[engine.RequestID]()), selectMerchantOneOrders))
+		failed <- err
+	}()
+	// The candidate waits for its match window first, so it gives up before the reference's statement does.
+	time.Sleep(100 * time.Millisecond)
+	executed(t, m.MySQL().ConnectReference(), it.InTestRequest(selectMerchantOneOrders))
+
+	assert.Contains(t, (<-failed).Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT", "no matching reference request within 500ms"))
+}
+
+// A candidate statement is compared with the only unclaimed reference statement of its request and route.
+// With several, none is the one it should have been, so it goes unmatched.
+func TestMySQLCandidateStatementWithSeveralCandidatesGoesUnmatched(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+
+	for _, order := range []int64{7, 8} {
+		_, err := selectItemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest, order)
+		assert.NoError(t, err)
+	}
+	_, err := selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 9)
+	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT",
+		"no matching reference request within 500ms: 2 unclaimed reference requests on the route, so none is compared"))
 }
 
 // unusedJoinScript declares that a JOIN replaces the orders service's statements, though
@@ -1382,21 +1920,30 @@ func TestMySQLCandidateStatementsGetTheRepliesTheDatabaseWouldSendFromASelfJoin(
 	})
 }
 
+// The candidate pairs with the reference only once it selected the same database, however each side selects it.
 func TestMySQLCandidateUsesTheDatabaseItSelected(t *testing.T) {
-	m := startOrdersMirror(t)
-	reference := m.MySQL().ConnectReference()
-	_, err := reference.Execute("USE information_schema")
-	assert.NoError(t, err)
-	selected, err := reference.Execute(it.InTestRequest("SELECT DATABASE()"))
-	assert.NoError(t, err)
-	database, err := selected.GetString(0, 0)
-	assert.NoError(t, err)
-	assert.Equal(t, "information_schema", database)
+	byStatement := func(conn *client.Conn) error {
+		_, err := conn.Execute("USE `information_schema`")
+		return err //nolint:wrapcheck // The test compares the client's error.
+	}
+	byCommand := func(conn *client.Conn) error { return conn.UseDB("information_schema") }
+	for name, test := range map[string]struct{ reference, candidate func(conn *client.Conn) error }{
+		"Statements":          {reference: byStatement, candidate: byStatement},
+		"Commands":            {reference: byCommand, candidate: byCommand},
+		"StatementAndCommand": {reference: byStatement, candidate: byCommand},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+			assert.NoError(t, test.reference(reference))
+			selected := executed(t, reference, it.InTestRequest("SELECT DATABASE()"))
+			assert.Equal(t, [][]Option[string]{{Some("information_schema")}}, rowsOf(t, selected))
 
-	// The candidate pairs with the reference only once it selected the same database.
-	candidate := m.MySQL().ConnectCandidate()
-	executed(t, candidate, "USE `information_schema`")
-	assert.Equal(t, rowsOf(t, selected), rowsOf(t, executed(t, candidate, it.InTestRequest("SELECT DATABASE()"))))
+			assert.NoError(t, test.candidate(candidate))
+			assert.Equal(t, rowsOf(t, selected), rowsOf(t, executed(t, candidate, it.InTestRequest("SELECT DATABASE()"))))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
 }
 
 func TestMySQLCandidateStatementInAnotherDatabaseIsNotPaired(t *testing.T) {
