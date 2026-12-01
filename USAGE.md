@@ -497,11 +497,14 @@ returns the candidate's session to a fresh one's, as a reference's does. A
 prepared statement, a column listing, or any
 other command gets an error and quarantines the candidate as `unable`, with the
 route `command`. So do the statements the proxy cannot follow: `PREPARE`,
-`EXECUTE` and `DEALLOCATE`, `SHOW VARIABLES`, `COMMIT` or `ROLLBACK` with
-`AND CHAIN` or `RELEASE`, any `COMMIT` or `ROLLBACK` while `completion_type` is
-not `NO_CHAIN`, and a savepoint statement with autocommit turned off before the
+`EXECUTE` and `DEALLOCATE`, `COMMIT` or `ROLLBACK` with `AND CHAIN` or
+`RELEASE`, any `COMMIT` or `ROLLBACK` while `completion_type` is not
+`NO_CHAIN`, and a savepoint statement with autocommit turned off before the
 transaction's first statement. The reference's reach the server, and quarantine
 the candidate the same way, because no candidate statement can match them.
+The candidate's `SHOW VARIABLES` is refused and quarantines it as `unable` too,
+because the proxy cannot answer it. The reference's is only forwarded, as its
+settings reads are, because the proxy never pairs them.
 The proxy refuses a candidate's `SET TRANSACTION` inside a transaction, and a
 savepoint statement that names no savepoint of the transaction, with the
 server's errors 1568 and 1305.

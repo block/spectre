@@ -176,7 +176,7 @@ func (c *candidateConn) run(command normaliser.Command, statement session.Statem
 	malformed Option[error],
 ) (normaliser.Reply, error) {
 	switch statement.Kind {
-	case session.Unsupported:
+	case session.Unsupported, session.Unanswerable:
 		return nil, c.unsupported(statement.Unsupported)
 	case session.Data, session.Setting, session.SettingsRead, session.Begin, session.End, session.Savepoint:
 	}

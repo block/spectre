@@ -720,7 +720,9 @@ func TestMySQLUnsupportedStatementsQuarantine(t *testing.T) {
 		statement string
 		detail    string
 	}{
-		"CandidateShowVariables":   {statement: "SHOW VARIABLES LIKE 'sql_mode'", detail: "SHOW VARIABLES is not supported"},
+		"CandidateShowVariables": {statement: "SHOW VARIABLES LIKE 'sql_mode'", detail: "SHOW VARIABLES is not supported"},
+		// The proxy follows it, but a reference's reads are never paired, so the candidate has nothing to match.
+		"ReferenceShowVariables":   {reference: true, statement: "SHOW VARIABLES LIKE 'sql_mode'"},
 		"CandidatePrepare":         {statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: prepared},
 		"CandidateExecute":         {statement: "EXECUTE items", detail: prepared},
 		"CandidateDeallocate":      {statement: "DEALLOCATE PREPARE items", detail: prepared},
@@ -755,6 +757,13 @@ func TestMySQLUnsupportedStatementsQuarantine(t *testing.T) {
 				assert.NoError(t, err)
 			} else {
 				assert.Contains(t, err.Error(), "SPECTRE: "+test.detail)
+			}
+			if test.detail == "" {
+				// The reference's statement is only forwarded, so the candidate still pairs the statements after it.
+				expected := rowsOf(t, executed(t, conn, it.InTestRequest(selectMerchantOneOrders)))
+				assert.Equal(t, expected, rowsOf(t, executed(t, m.MySQL().ConnectCandidate(), it.InTestRequest(selectMerchantOneOrders))))
+				m.ExpectCalls(it.Calls{})
+				return
 			}
 			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "command", test.detail))
 		})

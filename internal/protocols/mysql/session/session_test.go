@@ -300,7 +300,7 @@ func TestOnlyDataStatementsHaveAContext(t *testing.T) {
 	for statement, expected := range map[string]session.Statement{
 		"SET time_zone = '+01:00'": {Kind: session.Setting},
 		"BEGIN":                    {Kind: session.Begin, After: Some(session.Transaction(1))},
-		"SHOW VARIABLES":           {Kind: session.Unsupported, Unsupported: "SHOW VARIABLES is not supported"},
+		"SHOW VARIABLES":           {Kind: session.Unanswerable, Unsupported: "SHOW VARIABLES is not supported"},
 	} {
 		state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
 		assert.Equal(t, expected, execute(t, state, statement, normaliser.OK{}), statement)

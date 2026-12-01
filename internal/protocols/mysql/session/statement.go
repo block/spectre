@@ -27,14 +27,18 @@ const (
 	End
 	// Savepoint sets, releases or rolls back to a savepoint, and is paired by the savepoint's depth.
 	Savepoint
-	// Unsupported quarantines the candidate.
+	// Unsupported changes the session in ways the proxy cannot follow, so it quarantines the candidate
+	// whichever side sends it.
 	Unsupported
+	// Unanswerable changes nothing, but the proxy cannot answer it for the candidate. The candidate's is
+	// refused and quarantines it. The reference's is only forwarded, as a settings read is, and is never paired.
+	Unanswerable
 )
 
 // classified is what a statement does to its connection, before the session's state is known.
 type classified struct {
 	kind Kind
-	// unsupported is why the proxy cannot follow an Unsupported statement.
+	// unsupported is why the proxy cannot follow an Unsupported statement, or answer an Unanswerable one.
 	unsupported string
 	control     Option[control]
 	// changesDefaults is whether it may change the defaults that the server gives new sessions.
@@ -83,7 +87,7 @@ func classifyStatement(query normaliser.Query) classified {
 		}
 	case *ast.ShowStmt:
 		if statement.Tp == ast.ShowVariables {
-			return classified{kind: Unsupported, unsupported: "SHOW VARIABLES is not supported"}
+			return classified{kind: Unanswerable, unsupported: "SHOW VARIABLES is not supported"}
 		}
 	case *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SavepointStmt, *ast.ReleaseSavepointStmt:
 		if read, ok := readControl(query.SQL); ok {

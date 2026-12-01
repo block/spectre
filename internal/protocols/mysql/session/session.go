@@ -82,7 +82,7 @@ type Span struct { //nolint:singleusestruct // The proxy follows transactions fr
 // Statement is what the session knows of a statement before it runs.
 type Statement struct {
 	Kind Kind
-	// Unsupported is why the proxy cannot follow an Unsupported statement.
+	// Unsupported is why the proxy cannot follow an Unsupported statement, or answer an Unanswerable one.
 	Unsupported string
 	// Context is the session a Data statement runs under.
 	Context Option[Context]
@@ -105,7 +105,7 @@ type Statement struct {
 // themselves, so an end of a transaction in which no statement named a request is not paired.
 func (s Statement) Paired(requestID Option[engine.RequestID]) bool {
 	switch {
-	case s.Kind == Unsupported || s.Fails.Ok():
+	case s.Kind == Unsupported || s.Kind == Unanswerable || s.Fails.Ok():
 		return false
 	case s.Kind == Data:
 		return true
@@ -237,7 +237,7 @@ func (s *Session) prepare(command normaliser.Command) prepared {
 		}
 	case SettingsRead:
 		return s.prepareRead(command, statement)
-	case Unsupported:
+	case Unsupported, Unanswerable:
 	}
 	return prepared{statement: statement, apply: func() {}}
 }

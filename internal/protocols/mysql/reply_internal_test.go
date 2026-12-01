@@ -188,10 +188,7 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 			command: mysql.COM_QUERY, text: "PREPARE items FROM 'SELECT sku FROM items'", results: []normaliser.Reply{normaliser.OK{}},
 			expected: Some(egressReason(model.QuarantineUnable, "command", "prepared statements are not supported")),
 		},
-		"ShowVariables": {
-			command: mysql.COM_QUERY, text: "SHOW VARIABLES LIKE 'sql_mode'",
-			expected: Some(egressReason(model.QuarantineUnable, "command", "SHOW VARIABLES is not supported")),
-		},
+		"ShowVariables": {command: mysql.COM_QUERY, text: "SHOW VARIABLES LIKE 'sql_mode'", expected: None[model.QuarantineReason]()},
 		"Set": {
 			command: mysql.COM_QUERY, text: "SET time_zone = '+00:00'; SET @mark = 1",
 			results: []normaliser.Reply{normaliser.OK{}, normaliser.OK{}}, expected: None[model.QuarantineReason](),

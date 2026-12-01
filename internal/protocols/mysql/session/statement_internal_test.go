@@ -56,7 +56,7 @@ func TestStatementsAreClassifiedByWhatTheyDoToTheConnection(t *testing.T) {
 		"ReadSettingWhere":         {statement: "SELECT @@sql_mode WHERE 1 = 1", kind: Data},
 		"ReadSettingsInUnion":      {statement: "SELECT @@sql_mode UNION SELECT @@time_zone", kind: Data},
 		"ReadSubquery":             {statement: "SELECT (SELECT 1)", kind: Data},
-		"ShowVariables":            {statement: "SHOW VARIABLES LIKE 'sql_mode'", kind: Unsupported, unsupported: "SHOW VARIABLES is not supported"},
+		"ShowVariables":            {statement: "SHOW VARIABLES LIKE 'sql_mode'", kind: Unanswerable, unsupported: "SHOW VARIABLES is not supported"},
 		"Begin":                    {statement: "BEGIN", kind: Begin},
 		"StartTransaction":         {statement: "START TRANSACTION READ ONLY", kind: Begin},
 		"Commit":                   {statement: "COMMIT", kind: End},
@@ -110,6 +110,7 @@ func TestStatementsArePairedByWhatTheyDo(t *testing.T) {
 		"SavepointOutside":          {statement: Statement{Kind: Savepoint}, requestID: requestID},
 		"SavepointTheServerRefuses": {statement: Statement{Kind: Savepoint, Fails: Some(normaliser.Error{Code: 1305})}, requestID: requestID},
 		"Unsupported":               {statement: Statement{Kind: Unsupported}, requestID: requestID},
+		"Unanswerable":              {statement: Statement{Kind: Unanswerable}, requestID: requestID},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, test.paired, test.statement.Paired(test.requestID))
