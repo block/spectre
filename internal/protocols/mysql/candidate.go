@@ -134,9 +134,15 @@ func (c *candidateConn) HandleStmtClose(_ any) error {
 	return nil
 }
 
-// HandleOtherCommand turns sending several statements in one command on or off, as Rails does
-// around a transaction's isolation, and refuses every other command.
+// HandleOtherCommand resets the connection, and turns sending several statements in one command on or off,
+// as Rails does around a transaction's isolation. It refuses every other command.
 func (c *candidateConn) HandleOtherCommand(code byte, data []byte) error {
+	if code == mysql.COM_RESET_CONNECTION {
+		// The reference's reset ends its transaction and returns its session to a fresh one's, as this does.
+		c.state.Reset()
+		c.transactions = newCandidateTransactions()
+		return nil
+	}
 	if code != mysql.COM_SET_OPTION || len(data) != 2 {
 		return c.unsupported("command is not supported")
 	}

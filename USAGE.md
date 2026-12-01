@@ -491,8 +491,10 @@ runs, as the server does, so `ANSI_QUOTES`, `PIPES_AS_CONCAT`,
 statement that changes `sql_mode` changes how the rest of its command reads.
 While `sql_mode` is unknown, statements read as in the default mode.
 
-The candidate can send only text statements, ping, select a database, and turn
-multiple statements on or off. A prepared statement, a column listing, or any
+The candidate can send only text statements, ping, select a database, reset
+the connection, and turn multiple statements on or off. A reset gets an OK, and
+returns the candidate's session to a fresh one's, as a reference's does. A
+prepared statement, a column listing, or any
 other command gets an error and quarantines the candidate as `unable`, with the
 route `command`. So do the statements the proxy cannot follow: `PREPARE`,
 `EXECUTE` and `DEALLOCATE`, `SHOW VARIABLES`, `COMMIT` or `ROLLBACK` with

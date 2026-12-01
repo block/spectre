@@ -1381,6 +1381,23 @@ func TestMySQLReferenceConnectionResetEndsItsTransaction(t *testing.T) {
 	m.ExpectCalls(it.Calls{})
 }
 
+// A candidate that resets its connection, as the reference did, is answered with an OK, and its session and
+// transaction start afresh, so the statement after the reset pairs outside any transaction.
+func TestMySQLCandidateConnectionResetPairsWithTheReferences(t *testing.T) {
+	const (
+		selectOrders = "SELECT id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
+		setUp        = "SET autocommit = 0, time_zone = '+05:00', @mark = 1"
+	)
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	for _, connection := range []*client.Conn{m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()} {
+		executed(t, connection, setUp)
+		executed(t, connection, it.InTestRequest(selectOrders))
+		assert.Equal(t, gomysql.OK_HEADER, command(t, connection, gomysql.COM_RESET_CONNECTION))
+		executed(t, connection, it.InTestRequest(selectOrders))
+	}
+	m.ExpectCalls(it.Calls{})
+}
+
 // A statement that commits the open transaction pairs with a COMMIT.
 func TestMySQLImplicitCommitsPairWithCommits(t *testing.T) {
 	selectOrders := it.InTestRequest(selectMerchantOneOrders)
