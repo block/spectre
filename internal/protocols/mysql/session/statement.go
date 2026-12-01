@@ -65,13 +65,13 @@ func classify(command normaliser.Command) classified {
 			// What it does depends on the SQL mode, so the session cannot tell whether it is a setting or a read.
 			return classified{kind: Unsupported, unsupported: "the statement reads differently under SQL modes, and sql_mode is unknown"}
 		}
-		return classifyStatement(command)
+		return classifyStatement(command.Statement, command.SQL)
 	}
 	return classified{kind: Data}
 }
 
-func classifyStatement(query normaliser.Query) classified {
-	switch statement := query.Statement.(type) {
+func classifyStatement(node ast.StmtNode, sql string) classified {
+	switch statement := node.(type) {
 	case *ast.UseStmt:
 		return classified{kind: Setting}
 	case *ast.SetStmt:
@@ -94,7 +94,7 @@ func classifyStatement(query normaliser.Query) classified {
 			return classified{kind: Unanswerable, unsupported: "SHOW VARIABLES is not supported"}
 		}
 	case *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SavepointStmt, *ast.ReleaseSavepointStmt:
-		if read, ok := readControl(query.SQL); ok {
+		if read, ok := readControl(sql); ok {
 			return controlled(read)
 		}
 		return classified{kind: Unsupported, unsupported: "the transaction statement is not supported"}

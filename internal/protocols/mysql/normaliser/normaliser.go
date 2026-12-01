@@ -207,9 +207,8 @@ const UnknownMode mysql.SQLMode = 1 << 62
 // strictestMode changes how quotes, backslashes, || and NOT read, which are the readings that modes change.
 const strictestMode = mysql.ModeANSIQuotes | mysql.ModePipesAsConcat | mysql.ModeNoBackslashEscapes | mysql.ModeHighNotPrecedence
 
-// ParseInMode returns the commands that sql holds, read under an SQL mode, which changes how quotes,
-// backslashes, || and NOT read. Under UnknownMode, it marks each statement that reads differently
-// under the default mode and under the strictest as Ambiguous.
+// ParseInMode returns the commands that sql holds, read under an SQL mode. Under UnknownMode, it marks as
+// Ambiguous each statement that reads differently under the default mode and under the strictest.
 func (p *Parser) ParseInMode(sql string, mode mysql.SQLMode) []Command {
 	if mode == UnknownMode {
 		return p.parseUnderUnknownMode(sql)
@@ -224,9 +223,8 @@ func (p *Parser) ParseInMode(sql string, mode mysql.SQLMode) []Command {
 	return commands
 }
 
-// parseUnderUnknownMode returns the commands of sql read under the default mode, and marks as ambiguous
-// each statement that restores differently under the strictest. When the readings do not hold the same
-// number of statements, no statement can be matched to its other reading, so every one is ambiguous.
+// parseUnderUnknownMode reads sql under the default mode and the strictest. A statement that restores
+// differently is ambiguous, and so is every one if the readings hold different numbers of statements.
 func (p *Parser) parseUnderUnknownMode(sql string) []Command {
 	usual, strict := p.ParseInMode(sql, mysql.ModeNone), p.ParseInMode(sql, strictestMode)
 	for index, command := range usual {
@@ -234,7 +232,7 @@ func (p *Parser) parseUnderUnknownMode(sql string) []Command {
 		if !isQuery {
 			continue
 		}
-		if index >= len(strict) || len(strict) != len(usual) || !sameReading(query, strict[index]) {
+		if len(strict) != len(usual) || !sameReading(query.Text(), strict[index]) {
 			query.Ambiguous = true
 			usual[index] = query
 		}
@@ -242,10 +240,10 @@ func (p *Parser) parseUnderUnknownMode(sql string) []Command {
 	return usual
 }
 
-// sameReading reports whether another command is the same statement as the query.
-func sameReading(query Query, other Command) bool {
-	otherQuery, isQuery := other.(Query)
-	return isQuery && otherQuery.Text() == query.Text()
+// sameReading reports whether a command is a statement that restores to text.
+func sameReading(text string, command Command) bool {
+	query, isQuery := command.(Query)
+	return isQuery && query.Text() == text
 }
 
 // read returns a Query for each statement that sql holds.
@@ -315,9 +313,8 @@ func spaceBefore(space bool) string {
 	return ""
 }
 
-// parseApart reads each statement before the first that does not parse on its own, as MySQL runs them before
-// it fails. That statement and those after it are one UnparsedQuery, because where they end is not known.
-// A statement before it may change the SQL mode, so that the rest parse once read again.
+// parseApart reads each statement before the first that does not parse on its own, as MySQL runs them.
+// That one and those after it are one UnparsedQuery, as an earlier statement may change how they read.
 func (p *Parser) parseApart(sql string, mode mysql.SQLMode) []Command {
 	commands := []Command{}
 	start := 0
@@ -356,9 +353,8 @@ func (p *Parser) statements(sql string, mode mysql.SQLMode) (statements []ast.St
 	return statements, slices.ContainsFunc(warnings, dropsHint), nil
 }
 
-// dropsHint reports whether a parser warning means that it left an optimiser hint out of a statement's tree.
-// MySQL may follow a hint that the parser leaves out, so the tree is not all of what runs. A hint with a
-// syntax error is reported as a parse error, which no other warning is.
+// dropsHint reports whether a parser warning means it left a hint out of a statement's tree, which MySQL
+// may follow. A hint with a syntax error is reported as a parse error, as no other warning is.
 func dropsHint(warning error) bool {
 	for _, dropped := range []*terror.Error{
 		parser.ErrParse, parser.ErrWarnOptimizerHintUnsupportedHint, parser.ErrWarnOptimizerHintInvalidToken, parser.ErrWarnOptimizerHintParseError,

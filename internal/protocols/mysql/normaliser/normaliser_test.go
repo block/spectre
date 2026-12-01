@@ -102,6 +102,7 @@ func TestStatementsAreAmbiguousWhenTheyReadDifferentlyWhileTheSQLModeIsUnknown(t
 					actual = append(actual, read{text: command.SQL, ambiguous: command.Ambiguous})
 				case normaliser.UnparsedQuery:
 					actual = append(actual, read{text: "unparsed " + command.SQL})
+				case normaliser.UseDatabase:
 				}
 			}
 			assert.Equal(t, test.expected, actual)
@@ -264,6 +265,7 @@ func TestStatementsKeepHintsThatTheParserLeavesOut(t *testing.T) {
 					actual = append(actual, read{text: command.SQL, hints: command.Hints})
 				case normaliser.UnparsedQuery:
 					actual = append(actual, read{text: "unparsed " + command.SQL})
+				case normaliser.UseDatabase:
 				}
 			}
 			assert.Equal(t, test.expected, actual)

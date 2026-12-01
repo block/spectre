@@ -94,8 +94,8 @@ func (s *session) Reference(ctx context.Context, command normaliser.Command, rep
 			if !rule.replacement.Combines() && rule.sources[0].matches(matched.digest) {
 				return s.split(ctx, rule, matched.values, reply)
 			}
-			if _, named := patternOf(rule, matched.digest); named {
-				return []normaliser.Unit{{Route: route, Key: matched.key(s.database), Reply: reply}}, nil
+			if namesPattern(rule, matched.digest) {
+				return []normaliser.Unit{{Route: route, Key: keyOf(s.database, matched), Reply: reply}}, nil
 			}
 		}
 	}
@@ -141,8 +141,8 @@ func (s *session) Candidate(ctx context.Context, command normaliser.Command, cla
 			if rule.replacement.Combines() && rule.statements[0].matches(matched.digest) {
 				return s.combine(ctx, rule, matched.values, claim)
 			}
-			if _, named := patternOf(rule, matched.digest); named {
-				return errors.WithStack2(claim(ctx, route, matched.key(s.database)))
+			if namesPattern(rule, matched.digest) {
+				return errors.WithStack2(claim(ctx, route, keyOf(s.database, matched)))
 			}
 		}
 	}
@@ -191,14 +191,11 @@ func (s *session) combine(ctx context.Context, rule rule, values []normaliser.Va
 	return nil, normaliser.UnsupportedError{Route: route, Reason: err.Error()}
 }
 
-// patternOf returns the pattern of a rule, on either side, that a statement with the digest matches.
-func patternOf(rule rule, digest string) (pattern, bool) {
-	for _, named := range slices.Concat(rule.statements, rule.sources) {
-		if named.matches(digest) {
-			return named, true
-		}
-	}
-	return pattern{}, false
+// namesPattern reports whether a pattern of a rule, on either side, matches a statement with the digest.
+func namesPattern(rule rule, digest string) bool {
+	return slices.ContainsFunc(slices.Concat(rule.statements, rule.sources), func(named pattern) bool {
+		return named.matches(digest)
+	})
 }
 
 // matched is a single statement's pattern digest and its values. The digest ignores optimiser hints, so
@@ -209,9 +206,9 @@ type matched struct {
 	values   []normaliser.Value
 }
 
-// key pairs the statement with the same statements of its pattern, in the same default database.
-func (m matched) key(database string) normaliser.Key {
-	return normaliser.Key{Database: database, Pattern: m.pairedBy, Values: m.values}
+// keyOf pairs a statement with the same statements of its pattern, in the same default database.
+func keyOf(database string, statement matched) normaliser.Key {
+	return normaliser.Key{Database: database, Pattern: statement.pairedBy, Values: statement.values}
 }
 
 // match reads a command that is a SELECT statement, which may match a pattern.
