@@ -176,12 +176,21 @@ func (p *Parser) Parse(sql string) []Command {
 // ParseInMode returns the commands that sql holds, read under an SQL mode, which changes how quotes,
 // backslashes, || and NOT read.
 func (p *Parser) ParseInMode(sql string, mode mysql.SQLMode) []Command {
-	statements, err := p.statements(sql, mode)
+	commands, err := p.read(sql, mode)
 	switch {
 	case err != nil:
-		return p.parseApart(sql, mode, err)
-	case len(statements) == 0:
+		return p.parseApart(sql, mode)
+	case len(commands) == 0:
 		return []Command{UnparsedQuery{SQL: sql, Reason: "no statement"}}
+	}
+	return commands
+}
+
+// read returns a Query for each statement that sql holds.
+func (p *Parser) read(sql string, mode mysql.SQLMode) ([]Command, error) {
+	statements, err := p.statements(sql, mode)
+	if err != nil {
+		return nil, err
 	}
 	commands := make([]Command, 0, len(statements))
 	for _, statement := range statements {
@@ -189,38 +198,33 @@ func (p *Parser) ParseInMode(sql string, mode mysql.SQLMode) []Command {
 		text := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(statement.Text()), ";"))
 		commands = append(commands, Query{SQL: text, Statement: statement})
 	}
-	return commands
+	return commands, nil
 }
 
 // parseApart reads each statement before the first that does not parse on its own, as MySQL runs them before
-// it fails. A statement before it may change the SQL mode, so that the rest parse once read again.
-func (p *Parser) parseApart(sql string, mode mysql.SQLMode, failed error) []Command {
-	end, separated := p.firstStatementEnd(sql, mode)
-	if !separated {
-		return []Command{UnparsedQuery{SQL: strings.TrimSpace(sql), Reason: failed.Error()}}
-	}
-	return append(p.ParseInMode(sql[:end], mode), p.ParseInMode(sql[end:], mode)...)
-}
-
-// firstStatementEnd returns where the first of several statements ends, after its separator, if it parses.
-// A separator in a string or a comment ends nothing.
-func (p *Parser) firstStatementEnd(sql string, mode mysql.SQLMode) (end int, separated bool) {
-	for end < len(sql) {
-		next := strings.IndexByte(sql[end:], ';')
-		if next < 0 {
-			return 0, false
-		}
-		end += next + 1
-		statements, err := p.statements(sql[:end], mode)
-		if err != nil || len(statements) != 1 {
+// it fails. That statement and those after it are one UnparsedQuery, because where they end is not known.
+// A statement before it may change the SQL mode, so that the rest parse once read again.
+func (p *Parser) parseApart(sql string, mode mysql.SQLMode) []Command {
+	commands := []Command{}
+	start := 0
+	// The last piece ends with the text, where no separator follows.
+	for _, end := range append(separatorEnds(sql, mode), len(sql)) {
+		if end <= start {
 			continue
 		}
-		// A separator in a line comment leaves the statement after it in the comment.
-		if after, err := p.statements(sql[:end]+" SELECT 1", mode); err == nil && len(after) == 2 {
-			return end, true
+		piece, err := p.read(sql[start:end], mode)
+		if err != nil {
+			return append(commands, UnparsedQuery{SQL: strings.TrimSpace(sql[start:]), Reason: err.Error()})
+		}
+		// A piece with no statement, such as a lone separator, joins the one after it.
+		if len(piece) > 0 {
+			commands, start = append(commands, piece...), end
 		}
 	}
-	return 0, false
+	if len(commands) == 0 {
+		return []Command{UnparsedQuery{SQL: strings.TrimSpace(sql), Reason: "no statement"}}
+	}
+	return commands
 }
 
 // statements parses sql under an SQL mode.

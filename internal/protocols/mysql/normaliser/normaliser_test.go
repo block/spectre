@@ -98,6 +98,9 @@ func TestStatementsBeforeOneThatDoesNotParseReadApart(t *testing.T) {
 		"SeparatorInAString":     {sql: "SELECT 'a;b'; SELEKT", expected: []string{"SELECT 'a;b'", "unparsed SELEKT"}},
 		"SeparatorInAComment":    {sql: "SELECT 1 /* ; */; SELEKT", expected: []string{"SELECT 1 /* ; */", "unparsed SELEKT"}},
 		"SeparatorInLineComment": {sql: "SELECT 1 -- ;\n+ 2; SELEKT", expected: []string{"SELECT 1 -- ;\n+ 2", "unparsed SELEKT"}},
+		"SeparatorInQuotedName":  {sql: "SELECT 1 AS `a;b`; SELEKT", expected: []string{"SELECT 1 AS `a;b`", "unparsed SELEKT"}},
+		"SeparatorInHashComment": {sql: "SELECT 1 # ;\n+ 2; SELEKT", expected: []string{"SELECT 1 # ;\n+ 2", "unparsed SELEKT"}},
+		"FailingBetweenOthers":   {sql: "SELECT 1; SELEKT 2; SELECT 3", expected: []string{"SELECT 1", "unparsed SELEKT 2; SELECT 3"}},
 		"First":                  {sql: "SELEKT 1; SELECT 2", expected: []string{"unparsed SELEKT 1; SELECT 2"}},
 		"UnknownHint": {
 			sql: "SELECT 1; SELECT /*+ NO_INDEX(t) */ 2", expected: []string{"SELECT 1", "unparsed SELECT /*+ NO_INDEX(t) */ 2"},
@@ -105,6 +108,62 @@ func TestStatementsBeforeOneThatDoesNotParseReadApart(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, test.expected, commandTexts(normaliser.NewParser().Parse(test.sql)))
+		})
+	}
+}
+
+// A script of many statements is read in one pass over its text, whatever it ends with.
+func TestManyStatementsBeforeOneThatDoesNotParseReadApart(t *testing.T) {
+	const count = 5000
+	commands := normaliser.NewParser().Parse(strings.Repeat("SELECT 1;\n", count) + "SELEKT 1; SELECT 2")
+	assert.Equal(t, count+1, len(commands))
+	assert.Equal(t, "unparsed SELEKT 1; SELECT 2", commandTexts(commands)[count])
+}
+
+func TestFragmentsSplitTextByWhatMySQLReadsItAs(t *testing.T) {
+	type fragments = []normaliser.Fragment
+	for name, test := range map[string]struct {
+		sql      string
+		mode     mysql.SQLMode
+		expected fragments
+	}{
+		"Code": {sql: "SELECT 1", expected: fragments{{Kind: normaliser.Code, Text: "SELECT 1"}}},
+		"StringsAndNames": {
+			sql: "a 'b;' \"c\" `d`", expected: fragments{
+				{Kind: normaliser.Code, Text: "a "}, {Kind: normaliser.Quoted, Text: "'b;'"}, {Kind: normaliser.Code, Text: " "},
+				{Kind: normaliser.Quoted, Text: `"c"`}, {Kind: normaliser.Code, Text: " "}, {Kind: normaliser.Quoted, Text: "`d`"},
+			},
+		},
+		"EscapedQuote": {sql: `'a\'b'`, expected: fragments{{Kind: normaliser.Quoted, Text: `'a\'b'`}}},
+		"NoBackslashEscapes": {
+			sql: `'a\'b'`, mode: mysql.ModeNoBackslashEscapes,
+			expected: fragments{{Kind: normaliser.Quoted, Text: `'a\'`}, {Kind: normaliser.Code, Text: "b"}, {Kind: normaliser.Quoted, Text: "'"}},
+		},
+		"AnsiQuotes": {
+			sql: `"a\"b"`, mode: mysql.ModeANSIQuotes,
+			expected: fragments{{Kind: normaliser.Quoted, Text: `"a\"`}, {Kind: normaliser.Code, Text: "b"}, {Kind: normaliser.Quoted, Text: `"`}},
+		},
+		"DoubledQuote": {sql: "'a''b'", expected: fragments{{Kind: normaliser.Quoted, Text: "'a''b'"}}},
+		"LineComments": {
+			sql: "1 # a\n2 -- b\n3 --c", expected: fragments{
+				{Kind: normaliser.Code, Text: "1 "}, {Kind: normaliser.PlainComment, Text: "# a"}, {Kind: normaliser.Code, Text: "\n2 "},
+				{Kind: normaliser.PlainComment, Text: "-- b"}, {Kind: normaliser.Code, Text: "\n3 --c"},
+			},
+		},
+		"BlockComments": {
+			sql: "/* a */ /*! b */ /*+ c */ /* d", expected: fragments{
+				{Kind: normaliser.PlainComment, Text: "/* a */"}, {Kind: normaliser.Code, Text: " "},
+				{Kind: normaliser.ExecutableComment, Text: "/*! b */"}, {Kind: normaliser.Code, Text: " "},
+				{Kind: normaliser.HintComment, Text: "/*+ c */"}, {Kind: normaliser.Code, Text: " "},
+				{Kind: normaliser.PlainComment, Text: "/* d"},
+			},
+		},
+		"QuoteInComment": {
+			sql: "/* ' */ 1", expected: fragments{{Kind: normaliser.PlainComment, Text: "/* ' */"}, {Kind: normaliser.Code, Text: " 1"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, test.expected, normaliser.Fragments(test.sql, test.mode))
 		})
 	}
 }
