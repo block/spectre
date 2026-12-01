@@ -438,9 +438,11 @@ literals, `DEFAULT`, reads of settings and user variables, and `CONCAT`, so
 given any other value, such as a function call, becomes unknown on that
 connection. `SET CHARACTER SET` gives the connection the default database's
 character set and collation, as the proxy last read them. For a database
-created since then, they become unknown. A candidate `SET` of a variable that
-the server does not have gets the server's error, `Unknown system variable`, and
-assigns nothing. A later statement
+created since then, they become unknown. `SET NAMES DEFAULT` and
+`SET CHARACTER SET DEFAULT` use the server's global `character_set_client`. A
+candidate `SET` of a variable that the server does not have gets the server's
+error, `Unknown system variable`, and assigns nothing. A component's variable,
+such as `validate_password.length`, is never treated as missing. A later statement
 whose context holds an unknown setting quarantines the candidate as `unable`,
 naming the setting. If the proxy cannot read the server's settings, every
 setting is unknown.
@@ -463,6 +465,7 @@ the server's error, `Unknown system variable`.
 These candidate reads quarantine the candidate as `unable`, naming the setting:
 
 - A read of a global value, such as `@@GLOBAL.time_zone`.
+- A read of a component's variable, such as `@@validate_password.length`.
 - A read of a setting whose value comes from the statements run or the time,
   such as `@@timestamp` or `@@identity`.
 - A read of a named time zone that the candidate set, unless it is the server's

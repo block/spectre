@@ -72,6 +72,14 @@ func TestStatementsRunUnderTheSettingsThatSucceededBeforeThem(t *testing.T) {
 				"default_collation_for_utf8mb4": session.Text("utf8mb4_general_ci"), "collation_connection": session.Text("utf8mb4_general_ci"),
 			},
 		},
+		"NamesDefault": {
+			statements: []string{"SET NAMES latin1", "SET NAMES DEFAULT"},
+			settings:   map[string]session.SettingValue{"collation_connection": session.Text("utf8mb4_0900_ai_ci")},
+		},
+		"CharacterSetDefault": {
+			statements: []string{"SET CHARACTER SET latin1", "SET CHARACTER SET DEFAULT"},
+			settings:   map[string]session.SettingValue{"collation_connection": session.Text("utf8mb4_0900_ai_ci")},
+		},
 		"CharacterSetKeepsItsCollationInStep": {
 			statements: []string{"SET character_set_connection = latin1, collation_server = utf8mb3_bin"},
 			settings: map[string]session.SettingValue{
@@ -260,6 +268,7 @@ func TestSetsOfMissingSettingsFail(t *testing.T) {
 		"SessionTransaction": {statement: "SET SESSION TRANSACTION READ ONLY"},
 		"Names":              {statement: "SET NAMES latin1"},
 		"UserVariable":       {statement: "SET @no_such_setting = 1"},
+		"ComponentSetting":   {statement: "SET @@validate_password.length = 10"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
@@ -492,6 +501,10 @@ func TestSettingsReadsAreAnsweredFromTheSession(t *testing.T) {
 			expected: ran{Kind: session.SettingsRead, Fails: Some(normaliser.Error{
 				Code: 1193, State: "HY000", Message: "Unknown system variable 'No_Such_Setting'",
 			})},
+		},
+		"ComponentSetting": {
+			read:     "SELECT @@validate_password.length",
+			expected: unknownAs("validate_password.length", "a component's settings are not read"),
 		},
 		"Global":   {read: "SELECT @@GLOBAL.time_zone", expected: unknownAs("time_zone", "global values are not read")},
 		"Volatile": {read: "SELECT @@timestamp", expected: unknownAs("timestamp", "its value depends on the statements run or the time")},

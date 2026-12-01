@@ -550,6 +550,8 @@ func (s *Session) answerSetting(expression *ast.VariableExpr, written string, co
 	}
 	variable, has := s.defaults.variable(name)
 	switch {
+	case !has && !isSettingName(name):
+		return unknownAs("a component's settings are not read")
 	case !has:
 		return Variable{}, Some(unknownSettingError(written)), None[UnknownSetting]()
 	case expression.IsGlobal:
@@ -709,7 +711,9 @@ func (s *Session) missingSetting(statement *ast.SetStmt, transaction bool) Optio
 		if !variable.IsSystem || variable.Name == ast.SetNames || variable.Name == ast.SetCharset {
 			continue
 		}
-		if _, has := s.defaults.variable(strings.ToLower(variable.Name)); !has {
+		// Defaults leave out components' settings, whose names have a dot.
+		name := strings.ToLower(variable.Name)
+		if _, has := s.defaults.variable(name); !has && isSettingName(name) {
 			return Some(variable.Name)
 		}
 	}
@@ -796,10 +800,8 @@ func (s *Session) pin(name string, resets bool) {
 }
 
 // characterSetOf returns the character set that SET NAMES or SET CHARACTER SET names.
+// DEFAULT names the global character_set_client, which the defaults hold.
 func (s *Session) characterSetOf(expression ast.ExprNode) settingState {
-	if _, ok := expression.(*ast.DefaultExpr); ok {
-		return unknown{Reason: "the default character set is not evaluated"}
-	}
 	return s.assigned(characterSetClient, expression)
 }
 
