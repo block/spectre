@@ -86,7 +86,7 @@ func (c *candidateConn) HandleQuery(query string) (*mysql.Result, error) {
 		// The database reads several statements only from a client that asked to send them.
 		return nil, mysql.NewError(mysql.ER_PARSE_ERROR, "You have an error in your SQL syntax")
 	}
-	named, err := statementRequestID(query)
+	named, err := statementRequestID(query, c.state.ParserMode())
 	malformed := None[error]()
 	if err != nil {
 		malformed = Some(err)
@@ -189,6 +189,13 @@ func (c *candidateConn) run(command normaliser.Command, statement session.Statem
 	}()
 	if conflict := c.transactions.next(statement.Span, named); conflict != nil {
 		malformed = Some(conflict)
+	}
+	if invalid, ok := malformed.Get(); ok {
+		if _, selects := normaliser.SelectedDatabase(command); selects {
+			// A selection claims no reply, so the claim below never sees its ID. The reference's has no route either.
+			c.server.unpaired(ctx, unsupportedRoute, invalid)
+			return nil, refusal("request ID is invalid")
+		}
 	}
 	refused := None[error]()
 	reply, err := c.session.Candidate(ctx, command, func(ctx context.Context, route model.Route, key normaliser.Key) (normaliser.Reply, error) {

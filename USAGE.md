@@ -372,8 +372,8 @@ quoting and optional keywords such as `AS` do not matter, so request tags such
 as `-- speleo-trace-id=...` or sqlcommenter comments do not stop statements from
 pairing. Every value matters, and so do optimiser hints (`/*+ ... */`). The text
 in executable comments (`/*! ... */`) is part of the statement whatever version
-it names. A statement the parser does not understand pairs only with the same
-text. Double-quoted text is read as a string, as it is unless `ANSI_QUOTES` is
+it names. A statement the parser does not understand, or with an optimiser hint
+that it does not know, pairs only with the same text. Double-quoted text is read as a string, as it is unless `ANSI_QUOTES` is
 set.
 
 A connection's default database is the one it connected with, or the last one
@@ -405,8 +405,9 @@ read only, and whether it started `WITH CONSISTENT SNAPSHOT`. They come from
 `START TRANSACTION`, `SET TRANSACTION`, and the `transaction_isolation` and
 `transaction_read_only` settings, with or without a scope, so a candidate that
 starts its transactions with other options than the reference does not match.
-A `SET TRANSACTION`, or one of those settings set without a scope, holds only
-for the next transaction.
+A `SET TRANSACTION`, or one of those settings written as `@@transaction_isolation`
+with no scope, holds only for the next transaction. Written without `@@`, it
+changes the session.
 
 Each setting holds the type of its values: a boolean, an integer, one of its
 names, a list of SQL modes, or a time zone, which is the system's, an
@@ -465,7 +466,7 @@ runs, as the server does, so `ANSI_QUOTES`, `PIPES_AS_CONCAT`,
 statement that changes `sql_mode` changes how the rest of its command reads.
 While `sql_mode` is unknown, statements read as in the default mode.
 
-The candidate can send only text statements, select a database, and turn
+The candidate can send only text statements, ping, select a database, and turn
 multiple statements on or off. A prepared statement, a column listing, or any
 other command gets an error and quarantines the candidate as `unable`, with the
 route `command`. So do the statements the proxy cannot follow: `PREPARE`,

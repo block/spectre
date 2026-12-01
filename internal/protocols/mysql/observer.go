@@ -327,7 +327,7 @@ func (o *observer) requestID(sent sentCommand) (named Option[engine.RequestID], 
 	if sent.code != mysql.COM_QUERY {
 		return None[engine.RequestID](), None[error]()
 	}
-	named, err := statementRequestID(sent.text)
+	named, err := statementRequestID(sent.text, o.state.ParserMode())
 	if err != nil {
 		return named, Some(err)
 	}

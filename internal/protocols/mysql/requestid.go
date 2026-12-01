@@ -5,16 +5,17 @@ import (
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
+	parsermysql "github.com/pingcap/tidb/pkg/parser/mysql"
 	"go.jetify.com/typeid"
 
 	"github.com/block/spectre/internal/engine"
 )
 
-// statementRequestID returns the request ID a command's comments carry, which its statements share as one
-// client call. Errors never quote the value, because quarantine reasons are reported outside the mirror.
-func statementRequestID(sql string) (Option[engine.RequestID], error) {
+// statementRequestID returns the request ID a command's comments carry, read under the connection's SQL mode,
+// which its statements share as one client call. Errors never quote the value, as quarantine reasons leave the mirror.
+func statementRequestID(sql string, mode parsermysql.SQLMode) (Option[engine.RequestID], error) {
 	values := []string{}
-	for _, comment := range comments(sql) {
+	for _, comment := range comments(sql, mode) {
 		values = append(values, commentRequestIDs(comment)...)
 	}
 	if len(values) == 0 {
@@ -34,13 +35,13 @@ func statementRequestID(sql string) (Option[engine.RequestID], error) {
 
 // comments returns the text of a statement's comments, skipping its strings and quoted names, so a
 // value never poses as a comment. Executable comments and optimiser hints are SQL, not comments.
-func comments(sql string) []string {
+func comments(sql string, mode parsermysql.SQLMode) []string {
 	found := []string{}
 	for at := 0; at < len(sql); {
 		rest := sql[at:]
 		switch {
 		case rest[0] == '\'' || rest[0] == '"' || rest[0] == '`':
-			at += quotedLength(rest)
+			at += quotedLength(rest, mode)
 		case rest[0] == '#':
 			comment, _, _ := strings.Cut(rest[1:], "\n")
 			found = append(found, comment)
@@ -66,13 +67,14 @@ func comments(sql string) []string {
 	return found
 }
 
-// quotedLength returns the length of the string or quoted name that text starts with,
-// as MySQL reads it without ANSI_QUOTES or NO_BACKSLASH_ESCAPES.
-func quotedLength(text string) int {
+// quotedLength returns the length of the string or quoted name that text starts with, as MySQL reads it
+// under mode. A backslash escapes only in strings, and not under NO_BACKSLASH_ESCAPES.
+func quotedLength(text string, mode parsermysql.SQLMode) int {
 	quote := text[0]
+	escapes := !mode.HasNoBackslashEscapesMode() && (quote == '\'' || quote == '"' && !mode.HasANSIQuotesMode())
 	for at := 1; at < len(text); at++ {
 		switch {
-		case text[at] == '\\' && quote != '`':
+		case text[at] == '\\' && escapes:
 			at++
 		case text[at] == quote && at+1 < len(text) && text[at+1] == quote:
 			at++

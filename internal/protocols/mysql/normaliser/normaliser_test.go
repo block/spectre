@@ -99,6 +99,9 @@ func TestStatementsBeforeOneThatDoesNotParseReadApart(t *testing.T) {
 		"SeparatorInAComment":    {sql: "SELECT 1 /* ; */; SELEKT", expected: []string{"SELECT 1 /* ; */", "unparsed SELEKT"}},
 		"SeparatorInLineComment": {sql: "SELECT 1 -- ;\n+ 2; SELEKT", expected: []string{"SELECT 1 -- ;\n+ 2", "unparsed SELEKT"}},
 		"First":                  {sql: "SELEKT 1; SELECT 2", expected: []string{"unparsed SELEKT 1; SELECT 2"}},
+		"UnknownHint": {
+			sql: "SELECT 1; SELECT /*+ NO_INDEX(t) */ 2", expected: []string{"SELECT 1", "unparsed SELECT /*+ NO_INDEX(t) */ 2"},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, test.expected, commandTexts(normaliser.NewParser().Parse(test.sql)))
@@ -139,6 +142,8 @@ func TestStatementsThatDoNotParseAreUnparsed(t *testing.T) {
 	}{
 		{name: "Syntax", sql: "SELEKT 1", reason: "line 1 column 6 near \"SELEKT 1\" "},
 		{name: "Empty", sql: " ", reason: "no statement"},
+		{name: "UnknownHint", sql: "SELECT /*+ NO_INDEX(orders) */ id FROM orders", reason: "the parser leaves out an optimiser hint"},
+		{name: "MalformedHint", sql: "SELECT /*+ MAX_EXECUTION_TIME(1.5) */ id FROM orders", reason: "the parser leaves out an optimiser hint"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			assert.Equal(t, []normaliser.Command{normaliser.UnparsedQuery{SQL: test.sql, Reason: test.reason}}, normaliser.NewParser().Parse(test.sql))

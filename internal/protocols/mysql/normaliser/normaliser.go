@@ -15,6 +15,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	_ "github.com/pingcap/tidb/pkg/parser/test_driver" // Literal values for the parser, without the rest of TiDB.
 
 	"github.com/block/spectre/internal/model"
@@ -230,8 +231,30 @@ func (p *Parser) statements(sql string, mode mysql.SQLMode) ([]ast.StmtNode, err
 	}
 	defer p.parsers.Put(sqlParser)
 	sqlParser.SetSQLMode(mode)
-	statements, _, err := sqlParser.Parse(sql, "", "")
-	return statements, errors.WithStack(err)
+	statements, warnings, err := sqlParser.Parse(sql, "", "")
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	for _, warning := range warnings {
+		if dropsHint(warning) {
+			// MySQL may follow a hint that the parser leaves out, so the statement's tree is not what runs.
+			return nil, errors.New("the parser leaves out an optimiser hint")
+		}
+	}
+	return statements, nil
+}
+
+// dropsHint reports whether a parser warning means that it left an optimiser hint out of a statement's tree.
+func dropsHint(warning error) bool {
+	for _, dropped := range []*terror.Error{
+		parser.ErrWarnOptimizerHintUnsupportedHint, parser.ErrWarnOptimizerHintInvalidToken, parser.ErrWarnOptimizerHintParseError,
+		parser.ErrWarnOptimizerHintInvalidInteger, parser.ErrWarnOptimizerHintWrongPos,
+	} {
+		if dropped.Equal(warning) {
+			return true
+		}
+	}
+	return false
 }
 
 // Remaining returns the statements of sql after the first ran of commands, which parsing sql returned, read
