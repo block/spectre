@@ -12,6 +12,7 @@ import (
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
+	"github.com/block/spectre/internal/httpservice/authz"
 	"github.com/block/spectre/internal/httpservice/endearly"
 	"github.com/block/spectre/internal/httpservice/health"
 	"github.com/block/spectre/internal/httpservice/logging"
@@ -42,7 +43,7 @@ func (s *Service) Handler() http.Handler {
 	server := connect.NewServer()
 	spectrepbconnect.RegisterSpectreServiceHandler(server, s)
 	connecthttp.Mount(mux, server)
-	return endearly.New(mux)
+	return mux
 }
 
 // Update keeps the state a mirror streams. Every message stores the whole state,
@@ -106,8 +107,8 @@ func (s *Service) ClearDivergences(ctx context.Context, request *pb.ClearDiverge
 	return &pb.ClearDivergencesResponse{}, nil
 }
 
-// Serve runs a SPECTRE server until ctx is cancelled. Mesh mTLS secures
-// it, so it serves plaintext HTTP/1 and unencrypted HTTP/2.
+// Serve runs a SPECTRE server until ctx is cancelled. Mesh mTLS secures it, so it serves
+// plaintext HTTP/1 and unencrypted HTTP/2; an optional policy authorizes each API request.
 func Serve(ctx context.Context, config ServeConfig) error {
 	listener, err := netaddr.ParseListen(config.Listen).Listen(ctx)
 	if err != nil {
@@ -124,7 +125,13 @@ func ServeListener(ctx context.Context, config ServeConfig, listener net.Listene
 		return errors.Join(errors.Wrap(err, "open state storage"), listener.Close())
 	}
 	defer store.Close()
-	handler := health.New(logging.New(NewService(store, config).Handler(), logger.EventReceived))
+	api, err := authz.New(ctx, config.Authz, NewService(store, config).Handler())
+	if err != nil {
+		return errors.Join(err, listener.Close())
+	}
+	// Health endpoints answer before the policy runs, so probes need no authorization. Ending
+	// streams early also covers requests the policy denies, so it wraps the policy too.
+	handler := health.New(logging.New(endearly.New(api), logger.EventReceived))
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetHTTP2(true)

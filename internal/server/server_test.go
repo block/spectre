@@ -1,8 +1,13 @@
 package server_test
 
 import (
+	"context"
 	"io"
+	"net"
+	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,6 +19,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/block/spectre/internal/httpservice/endearly"
 	"github.com/block/spectre/internal/server"
 	"github.com/block/spectre/internal/server/storage"
 	pb "github.com/block/spectre/spectrepb"
@@ -22,7 +28,8 @@ import (
 
 func newRPC(t *testing.T) spectrepbconnect.SpectreServiceClient {
 	t.Helper()
-	httpServer := httptest.NewServer(server.NewService(storage.NewMemory(), server.ServeConfig{StateTTL: time.Hour, CallsTTL: 7 * 24 * time.Hour}).Handler())
+	// ServeListener lets the server end streams early, which the stream tests rely on.
+	httpServer := httptest.NewServer(endearly.New(server.NewService(storage.NewMemory(), server.ServeConfig{StateTTL: time.Hour, CallsTTL: 7 * 24 * time.Hour}).Handler()))
 	t.Cleanup(httpServer.Close)
 	return spectrepbconnect.NewSpectreServiceClient(connect.NewClient(connecthttp.NewTransport(httpServer.Client(), httpServer.URL)))
 }
@@ -236,4 +243,66 @@ func TestCallTotalsSurviveRedeploysAndClearThroughAPI(t *testing.T) {
 	a.Calls.Other = 4
 	assert.NoError(t, update(t, rpc, whole(a)))
 	check(2, 1, pb.CallTotal_START_CLEAR)
+}
+
+// serveDenyingAll runs a SPECTRE server whose policy denies every request, and returns its base URL.
+func serveDenyingAll(t *testing.T) string {
+	t.Helper()
+	config := server.NewServeConfig()
+	config.Authz.Policy = filepath.Join(t.TempDir(), "deny.ts")
+	assert.NoError(t, os.WriteFile(config.Authz.Policy, []byte(`export default (): boolean => false;`), 0o600))
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	assert.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+	go func() { served <- server.ServeListener(ctx, config, listener) }()
+	t.Cleanup(func() {
+		cancel()
+		assert.NoError(t, <-served)
+	})
+	return "http://" + listener.Addr().String()
+}
+
+func TestHealthEndpointsSkipAuthorizationPolicy(t *testing.T) {
+	base := serveDenyingAll(t)
+	for _, test := range []struct {
+		method string
+		path   string
+		status int
+	}{
+		{method: http.MethodGet, path: "/livez", status: http.StatusNoContent},
+		{method: http.MethodGet, path: "/readyz", status: http.StatusNoContent},
+		{method: http.MethodPost, path: spectrepbconnect.SpectreServiceListDivergencesProcedure, status: http.StatusForbidden},
+	} {
+		request, err := http.NewRequestWithContext(t.Context(), test.method, base+test.path, nil)
+		assert.NoError(t, err)
+		response, err := http.DefaultClient.Do(request)
+		assert.NoError(t, err)
+		assert.NoError(t, response.Body.Close())
+		assert.Equal(t, test.status, response.StatusCode, test.path)
+	}
+}
+
+func TestDeniedOpenStreamIsAnsweredAndEnded(t *testing.T) {
+	base := serveDenyingAll(t)
+	body, stream := io.Pipe()
+	t.Cleanup(func() { assert.NoError(t, stream.Close()) })
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, base+spectrepbconnect.SpectreServiceUpdateProcedure, body)
+	assert.NoError(t, err)
+	request.Header.Set("Content-Type", "application/connect+proto")
+	// The client sends nothing and never ends the stream, as a quiet mirror's update stream does not.
+	// Ending the stream after a while makes a server that never answers fail the test.
+	timeout := time.AfterFunc(10*time.Second, func() { assert.NoError(t, stream.CloseWithError(errors.New("no response"))) })
+	t.Cleanup(func() { timeout.Stop() })
+	response, err := (&http.Client{Transport: &http.Transport{}}).Do(request)
+	assert.NoError(t, err)
+	assert.NoError(t, response.Body.Close())
+	assert.Equal(t, http.StatusForbidden, response.StatusCode)
+	// The client only learns that the server ended its stream when a write fails.
+	deadline := time.Now().Add(10 * time.Second)
+	for err == nil && time.Now().Before(deadline) {
+		_, err = stream.Write([]byte{0})
+		time.Sleep(time.Millisecond)
+	}
+	assert.Error(t, err)
 }

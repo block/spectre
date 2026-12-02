@@ -1172,6 +1172,69 @@ fails, the mirror logs it and reconnects with backoff, from 1s up to 1m. It also
 replaces the stream after `--server-stream-max-age` (10m by default, with
 jitter), so streams spread across server replicas.
 
+### Authorization
+
+By default the server allows every request that reaches it, so access control
+is left to the service mesh. To decide which callers may use the API, pass a
+TypeScript policy module to `--authz-policy` (`SPECTRE_AUTHZ_POLICY`).
+
+The module's default export must be a function that takes a `Request` and
+returns a `boolean`. The server calls it for every API request, and lets the
+request through only when it returns `true`. The server answers
+`403 Forbidden`, and logs a warning, when the policy:
+
+- returns anything other than `true`
+- throws
+- runs for longer than `--authz-timeout` (100ms by default)
+
+The liveness and readiness endpoints, `/livez` and `/readyz`, skip the policy,
+so probes need no authorization.
+
+The policy can import the `Request` type from the `spectre.authz` module:
+
+```ts
+declare module "spectre.authz" {
+  export interface Request {
+    /** HTTP method, such as "POST". */
+    readonly method: string;
+    /** URL path, such as "/spectre.v1.SpectreService/ClearDivergences". */
+    readonly path: string;
+    /** Headers keyed by lowercase name, each with its values in the order sent. */
+    readonly headers: { readonly [name: string]: readonly string[] | undefined };
+  }
+}
+```
+
+Each API method has the path `/spectre.v1.SpectreService/<Method>`, such as
+`ListDivergences`, `ClearDivergences`, or `Update`. The `Host` header is not
+among the headers.
+
+The server type-checks the policy, and runs its top-level code once, when it
+starts. A policy that is missing, fails to type-check, has no suitable
+default export, or throws while loading stops the server from starting. A
+policy can import types only. It cannot import other modules. The server reuses
+each loaded copy of the policy for many requests, so do not keep state between
+calls.
+
+This policy lets Istio callers from the `spectre` namespace use the whole API,
+and every other caller only list divergences:
+
+```ts
+import type { Request } from "spectre.authz";
+
+export default function authorize(request: Request): boolean {
+  const certificate = request.headers["x-forwarded-client-cert"]?.[0] ?? "";
+  if (certificate.includes("URI=spiffe://cluster.local/ns/spectre/")) {
+    return true;
+  }
+  return request.path === "/spectre.v1.SpectreService/ListDivergences";
+}
+```
+
+Trust a header only if the mesh sets it and removes any value the client sent.
+Check how your mesh handles it. Envoy, for one, can be configured to append to
+an incoming `X-Forwarded-Client-Cert` instead of replacing it.
+
 ### Status
 
 List the reporting mirrors and recorded divergences with
