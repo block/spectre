@@ -35,8 +35,12 @@ type DecimalValue string
 // DoubleValue is a floating-point number.
 type DoubleValue float64
 
-// StringValue is a string.
-type StringValue string
+// StringValue is a string in the collation it was given. MySQL compares a user variable's string in the
+// collation it was assigned in, so equal text in two collations is two values.
+type StringValue struct {
+	Value     string
+	Collation string
+}
 
 func (NullValue) sqlValue()     {}
 func (SignedValue) sqlValue()   {}
@@ -63,7 +67,7 @@ func (v DoubleValue) Text() Option[string] {
 }
 
 // Text returns the string.
-func (v StringValue) Text() Option[string] { return Some(string(v)) }
+func (v StringValue) Text() Option[string] { return Some(v.Value) }
 
 // MarshalJSON encodes null.
 func (NullValue) MarshalJSON() ([]byte, error) { return []byte("null"), nil }
@@ -90,7 +94,10 @@ func (v DoubleValue) MarshalJSON() ([]byte, error) {
 
 // MarshalJSON encodes a StringValue.
 func (v StringValue) MarshalJSON() ([]byte, error) {
-	return errors.WithStack2(json.Marshal(typedString{Type: "string", Value: string(v)}))
+	return errors.WithStack2(json.Marshal(struct {
+		typedString
+		Collation string `json:"collation"`
+	}{typedString: typedString{Type: "string", Value: v.Value}, Collation: v.Collation}))
 }
 
 type typedString struct {

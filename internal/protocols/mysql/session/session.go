@@ -528,6 +528,9 @@ func (s *Session) prepareRead(command normaliser.Command, statement Statement) p
 		}
 		answer.Columns, answer.Rows[0] = append(answer.Columns, column), append(answer.Rows[0], value)
 	}
+	if !unknown.Ok() {
+		answer, unknown = s.limited(answer)
+	}
 	if unknown.Ok() {
 		statement.Unknown = unknown
 	} else {
@@ -535,6 +538,19 @@ func (s *Session) prepareRead(command normaliser.Command, statement Statement) p
 	}
 	nothing.statement = statement
 	return nothing
+}
+
+// limited applies sql_select_limit to a settings read's row, which the server limits as it does any SELECT's.
+func (s *Session) limited(answer normaliser.Rows) (normaliser.Rows, Option[UnknownSetting]) {
+	state := s.setting(sqlSelectLimit)
+	limit, known := knownInteger(state)
+	if !known {
+		return answer, Some(UnknownSetting{Name: sqlSelectLimit, Reason: reasonOf(state)})
+	}
+	if limit == 0 {
+		answer.Rows = nil
+	}
+	return answer, None[UnknownSetting]()
 }
 
 // answerSetting returns the column and value that a read of a setting gives, or the error that the server gives
@@ -783,8 +799,8 @@ func (s *Session) assignment(variable *ast.VariableAssignment, oneShot, scoped, 
 // The parser writes them as the strings 1 and 0, which a client's SET of the setting could not use.
 func (s *Session) parsedReadOnly(expression ast.ExprNode) settingState {
 	value, err := s.evaluate(expression)
-	if written, isString := value.(StringValue); err == nil && isString && (written == "0" || written == "1") {
-		return knownSetting{Value: Flag(written == "1")}
+	if written, isString := value.(StringValue); err == nil && isString && (written.Value == "0" || written.Value == "1") {
+		return knownSetting{Value: Flag(written.Value == "1")}
 	}
 	return unknown{Reason: "the transaction's access mode is not evaluated"}
 }
@@ -974,6 +990,16 @@ func knownFlag(state settingState) (value, ok bool) {
 	return bool(flag), isFlag
 }
 
+// knownInteger returns the value that a known integer setting holds.
+func knownInteger(state settingState) (value uint64, ok bool) {
+	known, isKnown := state.(knownSetting)
+	if !isKnown {
+		return 0, false
+	}
+	integer, isInteger := known.Value.(Integer)
+	return uint64(integer), isInteger
+}
+
 // reasonOf returns why a setting is not known.
 func reasonOf(state settingState) string {
 	if state, isUnknown := state.(unknown); isUnknown {
@@ -996,11 +1022,11 @@ func (s *Session) evaluated(expression ast.ExprNode) variableState {
 func (s *Session) evaluate(expression ast.ExprNode) (Value, error) {
 	switch expression := expression.(type) {
 	case *test_driver.ValueExpr:
-		return literal(expression)
+		return s.literal(expression)
 	case *ast.ColumnNameExpr:
 		// A bare word is a string, as in SET time_zone = SYSTEM.
 		if expression.Name.Schema.L == "" && expression.Name.Table.L == "" {
-			return StringValue(expression.Name.Name.O), nil
+			return s.connectionString(expression.Name.Name.O)
 		}
 	case *ast.VariableExpr:
 		return s.read(expression)
@@ -1016,7 +1042,8 @@ func (s *Session) evaluate(expression ast.ExprNode) (Value, error) {
 		}
 	case *ast.FuncCallExpr:
 		if expression.FnName.L == ast.Concat {
-			return s.concatenated(expression.Args)
+			value, _, err := s.concatenated(expression.Args)
+			return value, err
 		}
 		return nil, errors.Errorf("%s is not evaluated", strings.ToUpper(expression.FnName.L))
 	}
@@ -1041,12 +1068,19 @@ func (s *Session) read(variable *ast.VariableExpr) (Value, error) {
 		return nil, errors.Errorf("@%s is unknown: %s", name, state.Reason)
 	case nil:
 	}
-	return NullValue{}, nil
+	return nil, errors.Errorf("@%s is unset: %s", name, stringNull)
 }
+
+// stringNull is why a NULL that MySQL types as a string is not evaluated. Unlike the NULL literal, it has a
+// collation, which decides how functions such as COALESCE compare it, and which the session does not follow.
+const stringNull = "a NULL string's collation is not followed"
 
 func (s *Session) readSetting(name string) (Value, error) {
 	switch state := s.settings[name].(type) {
 	case knownSetting:
+		if _, null := state.Value.(NullSetting); null {
+			return nil, errors.Errorf("@@%s is NULL: %s", name, stringNull)
+		}
 		value, err := s.readable(name, state.Value)
 		if err != nil {
 			return nil, errors.Errorf("@@%s is unknown: %s", name, err)
@@ -1059,25 +1093,83 @@ func (s *Session) readSetting(name string) (Value, error) {
 	return nil, errors.Errorf("@@%s is not followed", name)
 }
 
-// concatenated joins its arguments' text, and is NULL if any argument is.
-func (s *Session) concatenated(arguments []ast.ExprNode) (Value, error) {
+// derivation is how strongly a string's collation holds where strings of different collations meet, as MySQL
+// ranks it. The lowest wins.
+type derivation int
+
+const (
+	implicitDerivation derivation = iota
+	systemDerivation
+	coercibleDerivation
+)
+
+// concatenated joins its arguments' text. It takes the collation of its strings
+// that hold theirs most strongly; MySQL also settles ties between collations, which the session does not follow.
+func (s *Session) concatenated(arguments []ast.ExprNode) (Value, derivation, error) {
 	var joined strings.Builder
+	collation, strongest := None[string](), coercibleDerivation
 	for _, argument := range arguments {
-		value, err := s.evaluate(argument)
+		value, derived, err := s.derived(argument)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		part, ok := value.Text().Get()
 		if !ok {
-			return NullValue{}, nil
+			return nil, 0, errors.Errorf("CONCAT is NULL: %s", stringNull)
 		}
 		joined.WriteString(part)
+		text, isString := value.(StringValue)
+		if !isString {
+			continue
+		}
+		earlier, given := collation.Get()
+		switch {
+		case !given || derived < strongest:
+			collation, strongest = Some(text.Collation), derived
+		case derived == strongest && earlier != text.Collation:
+			return nil, 0, errors.New("CONCAT of strings in different collations is not evaluated")
+		}
 	}
-	return StringValue(joined.String()), nil
+	if given, ok := collation.Get(); ok {
+		return StringValue{Value: joined.String(), Collation: given}, strongest, nil
+	}
+	value, err := s.connectionString(joined.String())
+	return value, coercibleDerivation, err
 }
 
-// literal returns a literal's value, typed as MySQL types it.
-func literal(expression *test_driver.ValueExpr) (Value, error) {
+// derived evaluates an argument of CONCAT, with how strongly a string's collation holds. A user variable holds
+// its string's most strongly, then a setting, then a literal or another CONCAT of those.
+func (s *Session) derived(expression ast.ExprNode) (Value, derivation, error) {
+	switch expression := expression.(type) {
+	case *ast.ParenthesesExpr:
+		return s.derived(expression.Expr)
+	case *ast.FuncCallExpr:
+		if expression.FnName.L == ast.Concat {
+			return s.concatenated(expression.Args)
+		}
+	case *ast.VariableExpr:
+		value, err := s.read(expression)
+		if expression.IsSystem {
+			return value, systemDerivation, err
+		}
+		return value, implicitDerivation, err
+	}
+	value, err := s.evaluate(expression)
+	return value, coercibleDerivation, err
+}
+
+// connectionString returns text in the connection's collation, as MySQL gives a literal or a number's text.
+func (s *Session) connectionString(text string) (Value, error) {
+	collation, known := knownText(s.settings[collationConnection])
+	if !known {
+		return nil, errors.Errorf("collation_connection is unknown: %s", reasonOf(s.settings[collationConnection]))
+	}
+	return StringValue{Value: text, Collation: collation}, nil
+}
+
+// literal returns a literal's value, typed as MySQL types it. A string with a character set introducer, such
+// as _latin1'x', is in that set's default collation.
+func (s *Session) literal(expression *test_driver.ValueExpr) (Value, error) {
 	switch value := expression.GetValue().(type) {
 	case nil:
 		return NullValue{}, nil
@@ -1086,7 +1178,14 @@ func literal(expression *test_driver.ValueExpr) (Value, error) {
 	case uint64:
 		return UnsignedValue(value), nil
 	case string:
-		return StringValue(value), nil
+		if expression.Type.GetFlag()&parsermysql.UnderScoreCharsetFlag == 0 {
+			return s.connectionString(value)
+		}
+		collation, known := s.defaults.characterSets().characterSetCollation(writtenCharacterSet(expression.Type.GetCharset()))
+		if !known {
+			return nil, errors.New("the literal's character set is unknown")
+		}
+		return StringValue{Value: value, Collation: collation}, nil
 	case *test_driver.MyDecimal:
 		return DecimalValue(value.String()), nil
 	case float64:

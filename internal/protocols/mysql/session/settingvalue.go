@@ -68,7 +68,7 @@ func (v Flag) Read() Value {
 func (v Integer) Read() Value { return UnsignedValue(v) }
 
 // Read returns the text.
-func (v Text) Read() Value { return StringValue(v) }
+func (v Text) Read() Value { return settingText(string(v)) }
 
 // Read returns the modes separated by commas.
 func (v Modes) Read() Value {
@@ -76,11 +76,11 @@ func (v Modes) Read() Value {
 	for index, mode := range v {
 		names[index] = string(mode)
 	}
-	return StringValue(strings.Join(names, ","))
+	return settingText(strings.Join(names, ","))
 }
 
 // Read returns SYSTEM.
-func (SystemTimeZone) Read() Value { return StringValue("SYSTEM") }
+func (SystemTimeZone) Read() Value { return settingText("SYSTEM") }
 
 // Read returns the offset with a sign and two-digit hours, such as +05:30.
 func (v TimeZoneOffset) Read() Value {
@@ -88,11 +88,16 @@ func (v TimeZoneOffset) Read() Value {
 	if minutes < 0 {
 		sign, minutes = '-', -minutes
 	}
-	return StringValue(fmt.Sprintf("%c%02d:%02d", sign, minutes/60, minutes%60))
+	return settingText(fmt.Sprintf("%c%02d:%02d", sign, minutes/60, minutes%60))
 }
 
 // Read returns the name.
-func (v NamedTimeZone) Read() Value { return StringValue(v) }
+func (v NamedTimeZone) Read() Value { return settingText(string(v)) }
+
+// settingText is text as @@ reads it, in the collation that settings hold their text in.
+func settingText(text string) StringValue {
+	return StringValue{Value: text, Collation: settingsCollation}
+}
 
 // Read returns NULL.
 func (NullSetting) Read() Value { return NullValue{} }

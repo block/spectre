@@ -21,6 +21,7 @@ const (
 	collationServer        = "collation_server"
 	sqlMode                = "sql_mode"
 	maxJoinSize            = "max_join_size"
+	sqlSelectLimit         = "sql_select_limit"
 	sqlBigSelects          = "sql_big_selects"
 )
 
@@ -297,7 +298,7 @@ func (t *table) shown(name string, value Option[string]) (SettingValue, error) {
 		}
 		return t.setting(name, UnsignedValue(number))
 	}
-	return t.setting(name, StringValue(listed))
+	return t.setting(name, settingText(listed))
 }
 
 // setting returns the value that a compared setting takes from an SQL value, as the server converts it.
@@ -332,7 +333,7 @@ func (t *table) converted(how setting, value Value) (SettingValue, error) {
 	if !ok {
 		return nil, errors.New("the value is not a string")
 	}
-	name := string(given)
+	name := given.Value
 	if how.kind != text && strings.TrimSpace(name) != name {
 		// The server rejects names with spaces around them.
 		return nil, errors.New("the value has spaces around it")
@@ -352,7 +353,7 @@ func (t *table) converted(how setting, value Value) (SettingValue, error) {
 		return localeOf(name)
 	case text, boolean, integer:
 	}
-	return Text(given), nil
+	return Text(given.Value), nil
 }
 
 func flagOf(value Value) (SettingValue, error) {
@@ -367,7 +368,7 @@ func flagOf(value Value) (SettingValue, error) {
 		}
 	case StringValue:
 		// The server reads only the names of the two values from a string.
-		switch strings.ToUpper(string(value)) {
+		switch strings.ToUpper(value.Value) {
 		case "ON":
 			return Flag(true), nil
 		case "OFF":

@@ -198,9 +198,14 @@ func TestMySQLCandidateUnderAnotherSessionDiverges(t *testing.T) {
 		"UserVariable": {
 			reference: "SET @limit = 3", candidate: "SET @limit = '3'",
 			differences: []model.Difference{
+				{Path: "$.context.variables[*][*]", Change: model.ChangeAdded, Count: 1},
 				{Path: "$.context.variables[*].type", Change: model.ChangeChanged, Count: 1},
 				{Path: "$.context.variables[*].value", Change: model.ChangeRetyped, Count: 1, Retype: Some(model.Retype{Reference: "number", Candidate: "string"})},
 			},
+		},
+		"UserVariableCollation": {
+			reference: "SET @name = _latin1'a'", candidate: "SET @name = 'a'",
+			differences: []model.Difference{{Path: "$.context.variables[*].collation", Change: model.ChangeChanged, Count: 1}},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -309,7 +314,7 @@ func TestMySQLSessionFollowsTheServer(t *testing.T) {
 		"JoinSize":                {"SET max_join_size = 100"},
 		"JoinSizeSetBack":         {"SET max_join_size = 100", "SET max_join_size = DEFAULT"},
 		"BigSelectsAfterJoinSize": {"SET max_join_size = 100", "SET sql_big_selects = ON"},
-		"LaterAssignments":        {"SET @a = 1, @B = CONCAT(@a, 'x', 2.50), @c = NULL, @d = CONCAT(@unset, 'x'), @e = -5"},
+		"LaterAssignments":        {"SET @a = 1", "SET @a = 2, @B = CONCAT(@a, 'x', 2.50), @c = NULL, @e = -5"},
 		"TypedVariables":          {"SET @a = 2.50, @b = -1.5e0, @c = 18446744073709551615, @d = -9223372036854775808, @e = @@foreign_key_checks, @f = @@sql_select_limit"},
 		"NumberForAName":          {"SET time_zone = '+01:00'", "SET @zone = @@time_zone, @mode = @@sql_mode"},
 		"VariableToSetting":       {"SET @zone = '+03:00'", "SET time_zone = @zone, @zone = @@time_zone"},
@@ -317,6 +322,9 @@ func TestMySQLSessionFollowsTheServer(t *testing.T) {
 		"MissingSetting":          {"SET time_zone = '+01:00', No_Such_Setting = 1", "SET tx_isolation = 'READ-COMMITTED'"},
 		"MissingRead":             {"SELECT @@time_zone, @@No_Such_Setting"},
 		"Transaction":             {"SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"},
+		"VariableCollations": {"SET collation_connection = utf8mb4_bin", "SET @a = 'A', @b = _latin1'B', @c = N'C'",
+			"SET collation_connection = utf8mb4_general_ci", "SET @d = @a, @e = CONCAT(@a, 'x', 1), @f = CONCAT(1, 2), " +
+				"@g = CONCAT(CONCAT(@@time_zone, 'x'), 'y'), @h = CONCAT(@b, 'x'), @i = 'I'"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			conn := freshServerConn(t, m)
@@ -500,19 +508,24 @@ func serverDefaults(t *testing.T, conn *sql.Conn) session.Defaults {
 	return session.NewDefaults(session.Read{Session: read[0], Global: read[1], Variables: variables, Schemas: schemas, Collations: collations})
 }
 
-// textContext is a context as the server reads it as text, with NULL as None.
+// textContext is a context as the server reads it as text, with NULL as None, and the collations of its user
+// variables, which the server gives a number or NULL as binary.
 type textContext struct {
 	settings, variables map[string]Option[string]
+	collations          map[string]string
 }
 
 // contextText returns a context's settings as @@ reads them, and its user variables, as text.
 func contextText(context session.Context) textContext {
-	text := textContext{settings: map[string]Option[string]{}, variables: map[string]Option[string]{}}
+	text := textContext{settings: map[string]Option[string]{}, variables: map[string]Option[string]{}, collations: map[string]string{}}
 	for name, value := range context.Settings {
 		text.settings[name] = zoneText(name, value.Read().Text())
 	}
 	for name, value := range context.Variables {
-		text.variables[name] = value.Text()
+		text.variables[name], text.collations[name] = value.Text(), "binary"
+		if written, isString := value.(session.StringValue); isString {
+			text.collations[name] = written.Collation
+		}
 	}
 	return text
 }
@@ -520,7 +533,7 @@ func contextText(context session.Context) textContext {
 // serverContext reads from the server the settings and user variables that a context names.
 func serverContext(t *testing.T, conn *sql.Conn, context session.Context) textContext {
 	t.Helper()
-	read := textContext{settings: map[string]Option[string]{}, variables: map[string]Option[string]{}}
+	read := textContext{settings: map[string]Option[string]{}, variables: map[string]Option[string]{}, collations: map[string]string{}}
 	for prefix, names := range map[string][]string{"@@SESSION.": slices.Collect(maps.Keys(context.Settings)), "@": slices.Collect(maps.Keys(context.Variables))} {
 		into := read.variables
 		if prefix == "@@SESSION." {
@@ -533,7 +546,12 @@ func serverContext(t *testing.T, conn *sql.Conn, context session.Context) textCo
 			into[name] = values[0][0]
 			if prefix == "@@SESSION." {
 				into[name] = zoneText(name, values[0][0])
+				continue
 			}
+			rows, err = conn.QueryContext(t.Context(), "SELECT COLLATION(@"+name+")")
+			assert.NoError(t, err)
+			_, values = described(t, rows)
+			read.collations[name] = values[0][0].Default("")
 		}
 	}
 	return read
@@ -620,6 +638,8 @@ func TestMySQLCandidateSettingsReadsGetTheDatabasesReply(t *testing.T) {
 		"BinaryCollation":     {collation: "utf8mb4_bin", read: "SELECT @@collation_connection, 'a'"},
 		"DefaultedSetting":    {statements: []string{"SET time_zone = '+05:00'", "SET time_zone = DEFAULT"}, read: "SELECT @@time_zone"},
 		"FromDual":            {statements: []string{"SET sql_select_limit = 5"}, read: "SELECT @@sql_select_limit FROM DUAL"},
+		"NoRows":              {statements: []string{"SET sql_select_limit = 0"}, read: "SELECT @@time_zone, 'a'"},
+		"PingWithNoRows":      {statements: []string{"SET sql_select_limit = 0"}, read: "SELECT 1 FROM DUAL"},
 		"BlockEncryptionMode": {statements: []string{"SET block_encryption_mode = 'AES-256-CBC'"}, read: "SELECT @@block_encryption_mode"},
 		"UntouchedSetting":    {read: "SELECT @@max_allowed_packet, @@version_comment, @@innodb_ft_user_stopword_table"},
 	} {

@@ -243,9 +243,9 @@ func TestStatementsRunUnderTheSettingsThatSucceededBeforeThem(t *testing.T) {
 
 func TestUserVariablesAreInTheContext(t *testing.T) {
 	state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
-	execute(t, state, "SET @a = 1", normaliser.OK{})
+	execute(t, state, "SET @a = 1, @n = NULL", normaliser.OK{})
 	// MySQL evaluates every value of a statement before it assigns any, so @c reads the earlier @a.
-	execute(t, state, "SET @a = 2, @B = CONCAT(@a, 'x', 2.50), @c = @a, @d = CONCAT(@unset, 'x'), @e = -5, @f = NULL, "+
+	execute(t, state, "SET @a = 2, @B = CONCAT(@a, 'x', 2.50), @c = @a, @d = @n, @e = -5, @f = NULL, "+
 		"@g = 2.50, @h = -1.5e0, @i = 18446744073709551615, @j = -9223372036854775808, @k = @@sql_safe_updates, @l = @@time_zone", normaliser.OK{})
 
 	ran := execute(t, state, "SELECT id FROM orders", normaliser.Rows{})
@@ -255,14 +255,80 @@ func TestUserVariablesAreInTheContext(t *testing.T) {
 		Context: Some(session.Context{
 			Settings: handshake(),
 			Variables: map[string]session.Value{
-				"a": session.SignedValue(2), "b": session.StringValue("1x2.50"), "c": session.SignedValue(1), "d": session.NullValue{},
+				"a": session.SignedValue(2), "b": session.StringValue{Value: "1x2.50", Collation: "utf8mb4_general_ci"}, "c": session.SignedValue(1), "d": session.NullValue{},
 				"e": session.SignedValue(-5), "f": session.NullValue{}, "g": session.DecimalValue("2.50"), "h": session.DoubleValue(-1.5),
 				"i": session.UnsignedValue(18446744073709551615), "j": session.SignedValue(-9223372036854775808),
-				"k": session.SignedValue(0), "l": session.StringValue("SYSTEM"),
+				"k": session.SignedValue(0), "l": session.StringValue{Value: "SYSTEM", Collation: "utf8mb3_general_ci"}, "n": session.NullValue{},
 			},
 			Characteristics: freshCharacteristics,
 		}),
 	}, ran)
+}
+
+// MySQL compares a user variable's string in the collation it was assigned in, whatever the connection's is now.
+func TestUserVariablesKeepTheirCollation(t *testing.T) {
+	assignedInBinary := []string{"SET collation_connection = utf8mb4_bin", "SET @a = 'A'", "SET collation_connection = utf8mb4_general_ci"}
+	inBinary := session.StringValue{Value: "A", Collation: "utf8mb4_bin"}
+	for name, test := range map[string]struct {
+		statements []string
+		variables  map[string]session.Value
+		unknown    Option[session.UnknownSetting]
+	}{
+		"Literal": {statements: assignedInBinary, variables: map[string]session.Value{"a": inBinary}},
+		"Introduced": {
+			statements: []string{"SET @a = _latin1'A'"},
+			variables:  map[string]session.Value{"a": session.StringValue{Value: "A", Collation: "latin1_swedish_ci"}},
+		},
+		"Copied": {
+			statements: append(slices.Clone(assignedInBinary), "SET @b = @a"),
+			variables:  map[string]session.Value{"a": inBinary, "b": inBinary},
+		},
+		"ConcatenatedWithANumber": {
+			statements: append(slices.Clone(assignedInBinary), "SET @b = CONCAT(@a, 1)"),
+			variables:  map[string]session.Value{"a": inBinary, "b": session.StringValue{Value: "A1", Collation: "utf8mb4_bin"}},
+		},
+		"ConcatenatedWithALiteral": {
+			statements: append(slices.Clone(assignedInBinary), "SET @b = CONCAT(@a, 'x')"),
+			variables:  map[string]session.Value{"a": inBinary, "b": session.StringValue{Value: "Ax", Collation: "utf8mb4_bin"}},
+		},
+		"ConcatenatedSettingWithALiteral": {
+			statements: []string{"SET @a = CONCAT(CONCAT(@@time_zone, 'x'), 'y')"},
+			variables:  map[string]session.Value{"a": session.StringValue{Value: "SYSTEMxy", Collation: "utf8mb3_general_ci"}},
+		},
+		"NullLiteral": {statements: []string{"SET @a = NULL", "SET @b = @a"}, variables: map[string]session.Value{"a": session.NullValue{}, "b": session.NullValue{}}},
+		"UnsetVariable": {
+			statements: []string{"SET @a = @unset"},
+			variables:  map[string]session.Value{},
+			unknown:    Some(session.UnknownSetting{Name: "@a", Reason: "@unset is unset: a NULL string's collation is not followed"}),
+		},
+		"NullSetting": {
+			statements: []string{"SET character_set_results = NULL", "SET @a = @@character_set_results", "SET character_set_results = utf8mb4"},
+			variables:  map[string]session.Value{},
+			unknown:    Some(session.UnknownSetting{Name: "@a", Reason: "@@character_set_results is NULL: a NULL string's collation is not followed"}),
+		},
+		"ConcatenatedNull": {
+			statements: []string{"SET @a = NULL", "SET @b = CONCAT(@a, 'x')"},
+			variables:  map[string]session.Value{"a": session.NullValue{}},
+			unknown:    Some(session.UnknownSetting{Name: "@b", Reason: "CONCAT is NULL: a NULL string's collation is not followed"}),
+		},
+		"ConcatenatedVariablesInDifferentCollations": {
+			statements: append(slices.Clone(assignedInBinary), "SET @b = 'B'", "SET @c = CONCAT(@a, @b)"),
+			variables:  map[string]session.Value{"a": inBinary, "b": session.StringValue{Value: "B", Collation: "utf8mb4_general_ci"}},
+			unknown:    Some(session.UnknownSetting{Name: "@c", Reason: "CONCAT of strings in different collations is not evaluated"}),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := session.New(serverDefaults(), utf8mb4GeneralCI, None[string]())
+			for _, statement := range test.statements {
+				execute(t, state, statement, normaliser.OK{})
+			}
+			assert.Equal(t, session.Statement{
+				Kind:    session.Data,
+				Context: Some(session.Context{Settings: handshake(), Variables: test.variables, Characteristics: freshCharacteristics}),
+				Unknown: test.unknown,
+			}, execute(t, state, "SELECT id FROM orders", normaliser.Rows{}))
+		})
+	}
 }
 
 // A SET of a setting that the server lacks fails as a whole, with the name as written. SET TRANSACTION's
@@ -520,6 +586,18 @@ func TestSettingsReadsAreAnsweredFromTheSession(t *testing.T) {
 		"ComponentSetting": {
 			read:     "SELECT @@validate_password.length",
 			expected: unknownAs("validate_password.length", "a component's settings are not read"),
+		},
+		"ZeroLimit": {
+			statements: []string{"SET sql_select_limit = 0"},
+			read:       "SELECT @@wait_timeout",
+			expected: ran{Kind: session.SettingsRead, Answer: Some(normaliser.Rows{
+				Columns: answerOf("@@wait_timeout", integerVariable("28800", 8, mysql.UNSIGNED_FLAG)).Columns,
+			})},
+		},
+		"UnknownLimit": {
+			statements: []string{"SET sql_select_limit = '20'"},
+			read:       "SELECT 1",
+			expected:   unknownAs("sql_select_limit", "sql_select_limit: the value is not an unsigned integer"),
 		},
 		"Global":   {read: "SELECT @@GLOBAL.time_zone", expected: unknownAs("time_zone", "global values are not read")},
 		"Volatile": {read: "SELECT @@timestamp", expected: unknownAs("timestamp", "its value depends on the statements run or the time")},

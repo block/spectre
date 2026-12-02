@@ -182,6 +182,8 @@ declare module "spectre.mysql" {
   interface StringValue {
     type: "string";
     value: string;
+    /** The collation it was given in, which MySQL compares it in. */
+    collation: string;
   }
 
   /** A statement's database, and its text or the pattern it matched with the values. */

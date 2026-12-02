@@ -418,7 +418,9 @@ changes the session.
 Each setting holds the type of its values: a boolean, an integer, one of its
 names, a list of SQL modes, or a time zone, which is the system's, an
 offset in minutes or a name. A user variable holds an integer, a decimal, a
-double or a string, tagged with its type, or null. A value that the server would
+double or a string, tagged with its type, or null. A string also holds the
+collation it was assigned in, which the server compares it in after the
+connection's collation changes. A value that the server would
 reject makes the setting unknown, such as an integer or boolean written as a
 string other than `'ON'` or `'OFF'`, a name with spaces around it, an offset
 beyond `-13:59` or `+14:00`, or a character set or collation that the server
@@ -436,8 +438,11 @@ changes the session only if the server accepts it, and every value of a `SET`
 is worked out before any is assigned, as the server does. The proxy works out
 literals, `DEFAULT`, reads of settings and user variables, and `CONCAT`, so
 `SET sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES')` is followed. A setting
-given any other value, such as a function call, becomes unknown on that
-connection. An integer setting given a value outside its range takes the
+or user variable given any other value, such as a function call, becomes unknown
+on that connection. So does a user variable given a NULL that the server types as
+a string, such as an unset variable, a `NULL` setting or a `CONCAT` of `NULL`,
+and a `CONCAT` of strings that two user variables, or two settings, hold in
+different collations. An integer setting given a value outside its range takes the
 nearest value in range, rounded as the server rounds it. `SET max_join_size`
 turns `sql_big_selects` off, unless it sets the largest size. `SET CHARACTER SET` gives the connection the default database's
 character set and collation, as the proxy last read them. For a database
@@ -462,7 +467,8 @@ settings, the proxy reads every system variable as a client reads it, each
 database's character set, and the server's character sets and collations. A
 setting that the session does not follow reads as the server's value from that
 time. `character_set_database` and `collation_database` follow
-the default database. A read of a variable that the server does not have gets
+the default database. A read under `sql_select_limit = 0` returns no rows, as
+the server's does. A read of a variable that the server does not have gets
 the server's error, `Unknown system variable`.
 
 These candidate reads quarantine the candidate as `unable`, naming the setting:
@@ -483,7 +489,7 @@ These candidate reads quarantine the candidate as `unable`, naming the setting:
 - A read of an ignored setting after the candidate set it, such as
   `@@wait_timeout` after `SET wait_timeout = 10`.
 - A read of an unknown setting, or any read while the connection's character
-  set settings are unknown.
+  set settings or `sql_select_limit` are unknown.
 - Any read when the proxy could not read the server's settings.
 
 A command may hold several statements, separated by `;`. Each statement pairs
