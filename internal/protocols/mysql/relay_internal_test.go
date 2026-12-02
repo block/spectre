@@ -59,7 +59,7 @@ func TestRepliesReachTheReferenceWhileEarlierOnesAreOffered(t *testing.T) {
 	relayed := make(chan struct{})
 	go func() {
 		defer close(relayed)
-		observer := newObserver(t.Context(), server, session, mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+		observer := newObserver(t.Context(), server, session, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 		relay(t.Context(), newThreads(normaliser.NewParser()), observer, referenceSide, referenceSide, upstream)
 	}()
 	// A broken relay fails the test instead of hanging it.

@@ -79,8 +79,9 @@ type Database struct {
 	Candidate *sql.DB
 	t         *testing.T
 	address   string
-	// referenceListen is where the reference reaches the proxy.
+	// referenceListen and candidateListen are where each service reaches the proxy.
 	referenceListen string
+	candidateListen string
 	// user is the test's own database user, which the proxy connects as with the
 	// password in passwordFile.
 	user         string
@@ -139,9 +140,9 @@ func authorities(t *testing.T) string {
 
 // connect opens the handles that reach the database through the proxy's listeners.
 func (d *Database) connect(reference, candidate net.Listener) []string {
-	d.referenceListen = reference.Addr().String()
+	d.referenceListen, d.candidateListen = reference.Addr().String(), candidate.Addr().String()
 	d.Reference = openMySQL(d.t, d.referenceListen, d.Name)
-	d.Candidate = openMySQL(d.t, candidate.Addr().String(), d.Name)
+	d.Candidate = openMySQL(d.t, d.candidateListen, d.Name)
 	d.SetProxyPassword(mysqlPassword)
 	return []string{
 		"--mysql-upstream=" + d.address,
@@ -245,6 +246,15 @@ func (d *Database) ConnectReference(options ...client.Option) *client.Conn {
 	return conn
 }
 
+// ConnectCandidate opens a protocol connection to the proxy as the candidate. It is closed when the test ends.
+func (d *Database) ConnectCandidate(options ...client.Option) *client.Conn {
+	d.t.Helper()
+	conn, err := client.ConnectWithContext(d.t.Context(), d.candidateListen, "anyone", "anything", d.Name, waitTimeout, options...)
+	assert.NoError(d.t, err)
+	d.t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
 // Server is a handle to the server itself, bypassing the proxy.
 func (d *Database) Server() *sql.DB {
 	return d.server
@@ -274,6 +284,8 @@ func openMySQLAs(t *testing.T, address, database, user, password string) *sql.DB
 	config := mysql.NewConfig()
 	config.User, config.Passwd, config.Net, config.Addr, config.DBName = user, password, "tcp", address, database
 	config.InterpolateParams = true
+	// Services may send several statements in one command.
+	config.MultiStatements = true
 	// The server requires TLS, which the proxy's local listeners do not offer.
 	config.TLSConfig = "preferred"
 	// The driver logs every failed attempt while the server starts.

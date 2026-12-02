@@ -373,7 +373,9 @@ as `-- speleo-trace-id=...` or sqlcommenter comments do not stop statements from
 pairing. Every value matters, and so do optimiser hints (`/*+ ... */`). The text
 in executable comments (`/*! ... */`) is part of the statement whatever version
 it names. A statement the parser does not understand pairs only with the same
-text. Double-quoted text is read as a string, as it is unless `ANSI_QUOTES` is
+text. An optimiser hint that the parser does not know, such as `INDEX(t i)` or
+`NO_ICP`, still counts, but only as written: statements pair when their unknown
+hints are the same words, whatever the spacing between them. Double-quoted text is read as a string, as it is unless `ANSI_QUOTES` is
 set.
 
 A connection's default database is the one it connected with, or the last one
@@ -384,21 +386,156 @@ accepts them. Selections are not paired.
 `SET` statements only change session state, so they are not paired either, and
 need no request ID. Neither are transaction starts, `BEGIN` and `START
 TRANSACTION`, which drivers send themselves. The proxy accepts the candidate's
-itself, and forwards the reference's. Neither side's settings are compared yet,
-so a candidate that sets up its session differently, such as with another
-`time_zone` or `sql_mode`, or that starts transactions with other options, such
-as `READ ONLY`, is not detected. A query counts as one of these only when every
-statement in it is a `SET` statement or a transaction start.
+itself, and forwards the reference's. A `SET` that changes a global setting,
+such as `SET GLOBAL` or `SET PERSIST`, quarantines the candidate as `unable`,
+because a service's own account rarely may change the server's settings.
 
-The candidate can send only text statements and select a database. A prepared
-statement, a column listing, or any other command gets an error and quarantines
-the candidate as `unable`, with the route `command`. A reference prepared
-statement reaches the server, and quarantines the candidate the same way,
-because no candidate statement can match it. Reference pings and other commands
-are only forwarded. So are reference statements with several results, such as multiple statements or stored
-procedure calls, and `LOAD DATA LOCAL INFILE`, which offer the candidate
-nothing to match. A statement that fails part way through its rows offers its
-error.
+Instead, the proxy follows each connection's session, as the server would, and
+pairs statements by the session they run under as well as by their text. That
+context holds the connection's settings and the user variables it set. The two services may set up their sessions with different
+statements, in different commands, as long as they reach the same settings. A
+candidate that runs a statement under another `time_zone` or `sql_mode`, for
+example, does not match the reference's. Only settings that change what a
+statement does or returns are compared. Settings that change how the connection
+is run, how the server plans a statement, when it times out, or what `SHOW` and
+`EXPLAIN` print are not, such as `wait_timeout`, `optimizer_switch`,
+`max_execution_time` or `explain_format`. A `SET` of a setting that is neither
+compared nor ignored makes that setting unknown. So does a `SET` of a setting
+whose value otherwise comes from the statements run or the time, such as
+`timestamp` or `insert_id`, until it is set back to `DEFAULT`.
+
+The context also holds the characteristics of the transaction a statement runs
+in, or of the next transaction outside one: its isolation level, whether it is
+read only, and whether it started `WITH CONSISTENT SNAPSHOT` under `REPEATABLE
+READ`, the only level at which the server takes a snapshot. They come from
+`START TRANSACTION`, `SET TRANSACTION`, and the `transaction_isolation` and
+`transaction_read_only` settings, with or without a scope, so a candidate that
+starts its transactions with other options than the reference does not match.
+A `SET TRANSACTION`, or one of those settings written as `@@transaction_isolation`
+with no scope, holds only for the next transaction. Written without `@@`, it
+changes the session.
+
+Each setting holds the type of its values: a boolean, an integer, one of its
+names, a list of SQL modes, or a time zone, which is the system's, an
+offset in minutes or a name. A user variable holds an integer, a decimal, a
+double or a string, tagged with its type, or null. A string also holds the
+collation it was assigned in, which the server compares it in after the
+connection's collation changes. A value that the server would
+reject makes the setting unknown, such as an integer or boolean written as a
+string other than `'ON'` or `'OFF'`, a name with spaces around it, an offset
+beyond `-13:59` or `+14:00`, or a character set or collation that the server
+does not have. The server finds named time zones without regard to case, so
+names that differ only in case match.
+
+A session starts from the server's own settings and the character set and
+collation that the client named when it connected. The proxy reads the server's
+settings with `SHOW SESSION VARIABLES` when a connection starts, unless it read
+them less than a minute before, and again once a reference changes a global
+setting or creates, alters or drops a database. A session keeps the settings it
+started from. A session reset returns it to the server's settings, whose
+character sets are the server's global ones rather than the client's. A reference `SET`
+changes the session only if the server accepts it, and every value of a `SET`
+is worked out before any is assigned, as the server does. The proxy works out
+literals, `DEFAULT`, reads of settings and user variables, and `CONCAT`, so
+`SET sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES')` is followed. A setting
+or user variable given any other value, such as a function call, becomes unknown
+on that connection. So does a user variable given a NULL that the server types as
+a string, such as an unset variable, a `NULL` setting or a `CONCAT` of `NULL`,
+and a `CONCAT` of strings that two user variables, or two settings, hold in
+different collations. An integer setting given a value outside its range takes the
+nearest value in range, rounded as the server rounds it. `SET max_join_size`
+turns `sql_big_selects` off, unless it sets the largest size. `SET CHARACTER SET` gives the connection the default database's
+character set and collation, as the proxy last read them. For a database
+created since then, they become unknown. `SET NAMES DEFAULT` and
+`SET CHARACTER SET DEFAULT` use the server's global `character_set_client`. A
+candidate `SET` of a variable that the server does not have gets the server's
+error, `Unknown system variable`, and assigns nothing. A component's variable,
+such as `validate_password.length`, is never treated as missing. A later statement
+whose context holds an unknown setting quarantines the candidate as `unable`,
+naming the setting. If the proxy cannot read the server's settings, every
+setting is unknown.
+
+A settings read selects only system variables and constants from no table, such
+as `SELECT @@session.transaction_isolation` or a pool's `SELECT 1`. The
+constants may be integers, `NULL`, or quoted ASCII strings. Each client stack
+reads its own settings, so settings reads are not paired and need no request
+ID. A reference settings read is only forwarded.
+
+The proxy answers a candidate settings read from the candidate's session, with
+the values and column descriptions that the server would give. With the server's
+settings, the proxy reads every system variable as a client reads it, each
+database's character set, and the server's character sets and collations. A
+setting that the session does not follow reads as the server's value from that
+time. `character_set_database` and `collation_database` follow
+the default database. A read under `sql_select_limit = 0` returns no rows, as
+the server's does. A read of a variable that the server does not have gets
+the server's error, `Unknown system variable`.
+
+These candidate reads quarantine the candidate as `unable`, naming the setting:
+
+- A read of a global value, such as `@@GLOBAL.time_zone`.
+- A read of a component's variable, such as `@@validate_password.length`.
+- A read with an optimiser hint, such as `SET_VAR`, which changes settings for
+  that statement alone.
+- A read of a setting whose value comes from the statements run or the time,
+  such as `@@timestamp` or `@@identity`.
+- A read of a named time zone that the candidate set, unless it is the server's
+  default, because the server spells a zone as it first loaded it.
+- Any read while the results are in `ucs2`, `utf16`, `utf16le` or `utf32`, or
+  while `character_set_results` is `NULL` and the connection's character set is
+  one of them.
+- A read whose column name or value is not ASCII, or whose column name is longer
+  than 256 bytes.
+- A read of an ignored setting after the candidate set it, such as
+  `@@wait_timeout` after `SET wait_timeout = 10`.
+- A read of an unknown setting, or any read while the connection's character
+  set settings or `sql_select_limit` are unknown.
+- Any read when the proxy could not read the server's settings.
+
+A command may hold several statements, separated by `;`. Each statement pairs
+on its own, with the command's request ID, so one service may send together
+what the other sends apart, in any order. As with the server, the candidate may
+send several statements only once it has turned them on, when it connects or
+with the set option command. The server runs no statement after one that fails,
+and neither does the candidate: it gets the same error.
+
+The proxy reads each statement under the SQL mode of its connection when it
+runs, as the server does, so `ANSI_QUOTES`, `PIPES_AS_CONCAT`,
+`NO_BACKSLASH_ESCAPES` and `HIGH_NOT_PRECEDENCE` change how it reads. A
+statement that changes `sql_mode` changes how the rest of its command reads.
+While `sql_mode` is unknown, the proxy reads each command in the default mode
+and in all four modes together. A statement that reads differently in the two
+cannot be followed, so it quarantines the candidate as `unable`, whichever side
+sends it.
+
+The candidate can send only text statements, ping, select a database, reset
+the connection, and turn multiple statements on or off. A reset gets an OK, and
+returns the candidate's session to a fresh one's, as a reference's does. A
+prepared statement, a column listing, or any
+other command gets an error and quarantines the candidate as `unable`, with the
+route `command`. So do the statements the proxy cannot follow: `PREPARE`,
+`EXECUTE` and `DEALLOCATE`, `COMMIT` or `ROLLBACK` with `AND CHAIN` or
+`RELEASE`, any `COMMIT` or `ROLLBACK` while `completion_type` is not
+`NO_CHAIN`, a savepoint statement with autocommit turned off before the
+transaction's first statement, and a statement other than `SET` that assigns a
+user variable, such as `SELECT id INTO @n`, `SELECT @n := 1`, or a `CALL` that
+passes one. Stored functions and triggers can also assign user variables; the
+proxy cannot see those assignments. DDL, including temporary tables, and
+statements that need administrative privileges, such as `GRANT`, `CREATE USER`
+or `FLUSH`, quarantine too, because a service's own account rarely may run
+them. `KILL QUERY` and `LOCK TABLES` need no such privilege, so they pair as
+usual. The reference's reach the server, and quarantine
+the candidate the same way, because no candidate statement can match them.
+The candidate's `SHOW VARIABLES` is refused and quarantines it as `unable` too,
+because the proxy cannot answer it. The reference's is only forwarded, as its
+settings reads are, because the proxy never pairs them.
+The proxy refuses a candidate's `SET TRANSACTION` inside a transaction, and a
+savepoint statement that names no savepoint of the transaction, with the
+server's errors 1568 and 1305.
+Reference pings and other commands are only forwarded. So are stored procedure
+calls, whose results do not match their statements, and `LOAD DATA LOCAL
+INFILE`, which offer the candidate nothing to match. A statement that fails part
+way through its rows offers its error.
 
 Statements pair only with statements of the same mirrored request. Both
 services must copy the `spectre_request_id` from each request's `baggage` into a
@@ -415,25 +552,30 @@ A transaction belongs to one request. A statement without a request ID that runs
 inside a transaction belongs to the request that the transaction's other
 statements name, so a `COMMIT` or `ROLLBACK` that a driver sends itself still
 pairs. A `COMMIT` or `ROLLBACK` that ends a transaction in which no statement
-named a request, or that runs outside any transaction, is not paired and needs
-no ID, so a driver can end an empty transaction itself. Work in such a
-transaction on either side still goes unmatched. Whether statements run in a
-transaction is still compared, because the first paired statement of a
-transaction pairs only with the first of another. A statement that names
-another request than the rest of its transaction, as one left open on a pooled
-connection would, quarantines the candidate as `pairing`, even a `SET`
-statement.
-A connection reset, which a pool may send between requests, ends
-the connection's transaction and turns autocommit back on, so a statement after
-it never takes the ID of a statement before it.
+named a request is not paired and needs no ID, so a driver can end an empty
+transaction itself. Neither is a `COMMIT`, a `ROLLBACK` or a savepoint statement
+outside any transaction. A transaction's ending pairs by whether it commits or
+rolls back, whatever statement ends it, so a `SET autocommit = 1` or a `BEGIN`
+that commits the open transaction pairs with a `COMMIT`. A savepoint statement
+pairs by what it does and by the savepoint's depth in the transaction, so client
+stacks may name their savepoints differently. Work in a transaction of no request on either side
+still goes unmatched. Whether statements run in a transaction is still compared,
+because the first paired statement of a transaction pairs only with the first of
+another. A statement that names another request than the rest of its
+transaction, as one left open on a pooled connection would, quarantines the
+candidate as `pairing`, even a `SET` statement. A connection reset, which a pool
+may send between requests, ends the connection's transaction and turns
+autocommit back on, so a statement after it never takes the ID of a statement
+before it.
 
 A candidate statement without a request ID gets an error and quarantines the
 candidate as `pairing`, as does one whose ID is malformed or that names
 different IDs. A reference statement without a valid request ID still reaches
 the server, but no candidate statement can pair with it, so it quarantines the
-candidate as `pairing` too. Only `SET` statements, transaction starts, endings
-of transactions that belong to no request, and database selections need no ID.
-A malformed ID quarantines the candidate even on one of these.
+candidate as `pairing` too. Only statements that are not paired need no ID:
+`SET` statements, settings reads, transaction starts, endings of transactions
+that belong to no request, and database selections. A malformed ID quarantines
+the candidate even on one of these.
 
 Each reference statement answers one candidate statement of the same request.
 A candidate statement that no reference statement matches within
@@ -442,19 +584,37 @@ does a reference statement that no candidate statement claims. As for HTTP
 calls, a candidate statement with exactly one unclaimed reference statement of
 the same request and route is compared with it instead, and quarantines the
 candidate as `divergent`. The reason lists the paths where what the two
-statements pair by differs, such as `$.key.statement`, and never their values.
+statements pair by differs, such as `$.key.statement` or
+`$.context.settings.time_zone.minutes`, and never their values.
+
+Scripts normalise the context with the `Context` type of `spectre.mysql`. For
+example, to ignore the time zone:
+
+```ts
+import { field } from "spectre";
+import type { Context } from "spectre.mysql";
+
+field<Context, "settings">(({ time_zone, ...settings }) => settings);
+```
 
 A transaction's statements pair with one reference transaction's statements. A
 transaction runs from `BEGIN` or `START TRANSACTION` to `COMMIT` or `ROLLBACK`,
-or, with autocommit turned off, from any statement to the next commit or
-rollback. The first statement of a candidate transaction pairs only with the
+or, with autocommit turned off, from the first statement that reads or writes a
+table to the next commit or rollback. The first statement of a candidate transaction pairs only with the
 first statement of a reference transaction, never with one outside a
 transaction, and so chooses that transaction. Every later statement of the
 candidate transaction pairs only with the chosen transaction's statements. Two requests that run the same statement in their own
 transactions, such as a read of rows that only one of them has written, each get
 their own transaction's reply. A candidate transaction must therefore start with
-the same statement as the reference transaction it mirrors. Statements that
-commit implicitly, such as DDL, do not end a transaction for pairing.
+the same statement as the reference transaction it mirrors.
+
+The proxy checks its view of each reference connection against the server's.
+After each reference command, it compares whether a transaction is open,
+whether autocommit is on, and whether the transaction is read only with what
+the server reports. When they differ, the proxy takes the server's view, and
+quarantines the candidate as `unable` with `session model disagrees with the
+server`. Statements that commit implicitly, such as DDL inside a transaction,
+do this.
 
 When the candidate reads the same data with different statements, for example
 one JOIN where the reference ran a statement per row, a script can declare that

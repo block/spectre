@@ -70,11 +70,12 @@ func (t *threads) rewriteKill(statement []byte) (rewritten []byte, changed bool,
 	if !t.mentionsKill.Match(statement) {
 		return statement, false, nil
 	}
-	query, ok := t.parser.Parse(string(statement)).(normaliser.Query)
-	if !ok || len(query.Statements) != 1 {
+	commands := t.parser.Parse(string(statement))
+	query, ok := commands[0].(normaliser.Query)
+	if !ok || len(commands) != 1 {
 		return statement, false, nil
 	}
-	kill, ok := query.Statements[0].(*ast.KillStmt)
+	kill, ok := query.Statement.(*ast.KillStmt)
 	if !ok || kill.TiDBExtension || kill.Expr != nil || kill.ConnectionID < uint64(firstThread) || kill.ConnectionID > math.MaxUint32 {
 		// A thread the reference read from the database, such as with CONNECTION_ID(), or none.
 		return statement, false, nil
