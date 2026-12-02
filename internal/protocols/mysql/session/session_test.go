@@ -103,6 +103,21 @@ func TestStatementsRunUnderTheSettingsThatSucceededBeforeThem(t *testing.T) {
 			dropped:    []string{"character_set_server", "collation_server"},
 			unknown:    Some(session.UnknownSetting{Name: "character_set_server", Reason: "character_set_server: the value is not a string"}),
 		},
+		"IntegersWithinTheirBounds": {
+			statements: []string{"SET group_concat_max_len = 1, max_heap_table_size = 20000, default_week_format = 9"},
+			settings: map[string]session.SettingValue{
+				"group_concat_max_len": session.Integer(4), "max_heap_table_size": session.Integer(19456), "default_week_format": session.Integer(7),
+			},
+		},
+		"JoinSizeTurnsOffBigSelects": {
+			statements: []string{"SET max_join_size = 100"},
+			settings:   map[string]session.SettingValue{"max_join_size": session.Integer(100), "sql_big_selects": session.Flag(false)},
+		},
+		"JoinSizeSetBack": {statements: []string{"SET max_join_size = 100", "SET max_join_size = DEFAULT"}},
+		"BigSelectsAfterJoinSize": {
+			statements: []string{"SET max_join_size = 100", "SET sql_big_selects = ON"},
+			settings:   map[string]session.SettingValue{"max_join_size": session.Integer(100)},
+		},
 		"OffsetBeyondTheLimits": {
 			statements: []string{"SET time_zone = '+14:01'"},
 			dropped:    []string{"time_zone"},
@@ -859,6 +874,8 @@ func serverDefaults() session.Defaults {
 		"character_set_client":          Some("latin1"), "collation_connection": Some("latin1_swedish_ci"),
 		"wait_timeout": Some("28800"), "autocommit": Some("ON"), "completion_type": Some("NO_CHAIN"),
 		"transaction_isolation": Some("REPEATABLE-READ"), "transaction_read_only": Some("OFF"),
+		"max_join_size": Some("18446744073709551615"), "sql_big_selects": Some("ON"), "group_concat_max_len": Some("1024"),
+		"max_heap_table_size": Some("16777216"), "default_week_format": Some("0"),
 	}, Global: map[string]Option[string]{
 		"character_set_client": Some("utf8mb4"), "character_set_connection": Some("utf8mb4"),
 		"character_set_results": Some("utf8mb4"), "collation_connection": Some("utf8mb4_0900_ai_ci"),
@@ -924,5 +941,8 @@ func handshake() map[string]session.SettingValue {
 		"default_collation_for_utf8mb4": session.Text("utf8mb4_0900_ai_ci"),
 		"character_set_client":          session.Text("utf8mb4"), "character_set_connection": session.Text("utf8mb4"),
 		"character_set_results": session.Text("utf8mb4"), "collation_connection": session.Text("utf8mb4_general_ci"),
+		"max_join_size": session.Integer(18446744073709551615), "sql_big_selects": session.Flag(true),
+		"group_concat_max_len": session.Integer(1024), "max_heap_table_size": session.Integer(16777216),
+		"default_week_format": session.Integer(0),
 	}
 }

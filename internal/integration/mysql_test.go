@@ -299,14 +299,24 @@ func TestMySQLSessionFollowsTheServer(t *testing.T) {
 		"Integers":            {"SET sql_select_limit = 10, group_concat_max_len = 4096, div_precision_increment = 8"},
 		"Enums":               {"SET default_storage_engine = innodb, updatable_views_with_limit = no, use_secondary_engine = forced"},
 		"Locales":             {"SET lc_time_names = 'EN_us', lc_messages = 'fr_fr'"},
-		"LaterAssignments":    {"SET @a = 1, @B = CONCAT(@a, 'x', 2.50), @c = NULL, @d = CONCAT(@unset, 'x'), @e = -5"},
-		"TypedVariables":      {"SET @a = 2.50, @b = -1.5e0, @c = 18446744073709551615, @d = -9223372036854775808, @e = @@foreign_key_checks, @f = @@sql_select_limit"},
-		"NumberForAName":      {"SET time_zone = '+01:00'", "SET @zone = @@time_zone, @mode = @@sql_mode"},
-		"VariableToSetting":   {"SET @zone = '+03:00'", "SET time_zone = @zone, @zone = @@time_zone"},
-		"RejectedAssignment":  {"SET time_zone = '+01:00'", "SET time_zone = '+02:00', foreign_key_checks = 'sometimes'"},
-		"MissingSetting":      {"SET time_zone = '+01:00', No_Such_Setting = 1", "SET tx_isolation = 'READ-COMMITTED'"},
-		"MissingRead":         {"SELECT @@time_zone, @@No_Such_Setting"},
-		"Transaction":         {"SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"},
+		"IntegersBelowTheirBounds": {"SET auto_increment_increment = 0, auto_increment_offset = 0, generated_random_password_length = 0, " +
+			"group_concat_max_len = 1, max_heap_table_size = 1, max_join_size = 0, max_points_in_geometry = 0, max_sort_length = 0, " +
+			"parser_max_mem_size = 1"},
+		"IntegersAboveTheirBounds": {"SET auto_increment_increment = 70000, auto_increment_offset = 70000, cte_max_recursion_depth = 5000000000, " +
+			"default_week_format = 9, div_precision_increment = 40, generated_random_password_length = 300, max_points_in_geometry = 2000000, " +
+			"max_sort_length = 9000000, max_sp_recursion_depth = 300, max_heap_table_size = 18446744073709551615"},
+		"IntegerOffItsBlock":      {"SET max_heap_table_size = 20000"},
+		"JoinSize":                {"SET max_join_size = 100"},
+		"JoinSizeSetBack":         {"SET max_join_size = 100", "SET max_join_size = DEFAULT"},
+		"BigSelectsAfterJoinSize": {"SET max_join_size = 100", "SET sql_big_selects = ON"},
+		"LaterAssignments":        {"SET @a = 1, @B = CONCAT(@a, 'x', 2.50), @c = NULL, @d = CONCAT(@unset, 'x'), @e = -5"},
+		"TypedVariables":          {"SET @a = 2.50, @b = -1.5e0, @c = 18446744073709551615, @d = -9223372036854775808, @e = @@foreign_key_checks, @f = @@sql_select_limit"},
+		"NumberForAName":          {"SET time_zone = '+01:00'", "SET @zone = @@time_zone, @mode = @@sql_mode"},
+		"VariableToSetting":       {"SET @zone = '+03:00'", "SET time_zone = @zone, @zone = @@time_zone"},
+		"RejectedAssignment":      {"SET time_zone = '+01:00'", "SET time_zone = '+02:00', foreign_key_checks = 'sometimes'"},
+		"MissingSetting":          {"SET time_zone = '+01:00', No_Such_Setting = 1", "SET tx_isolation = 'READ-COMMITTED'"},
+		"MissingRead":             {"SELECT @@time_zone, @@No_Such_Setting"},
+		"Transaction":             {"SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			conn := freshServerConn(t, m)

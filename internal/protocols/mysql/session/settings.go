@@ -2,6 +2,7 @@ package session
 
 import (
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +20,8 @@ const (
 	collationConnection    = "collation_connection"
 	collationServer        = "collation_server"
 	sqlMode                = "sql_mode"
+	maxJoinSize            = "max_join_size"
+	sqlBigSelects          = "sql_big_selects"
 )
 
 // Combined SQL modes, which turn others on.
@@ -50,6 +53,34 @@ type setting struct {
 	values []string
 	// nullable settings accept NULL.
 	nullable bool
+	// bounds are the values that an integer setting takes.
+	bounds bounds
+}
+
+// bounds are the lowest and highest values of an integer setting, and the multiple that its values are rounded
+// down to, if any. The server brings a value outside them within them, with a warning.
+type bounds struct {
+	lowest, highest, block uint64
+}
+
+// within returns the value that the server gives an integer setting: lowered to the highest, rounded down to
+// the block, then raised to the lowest, in that order.
+func (b bounds) within(value uint64) uint64 {
+	value = min(value, b.highest)
+	if b.block > 1 {
+		value -= value % b.block
+	}
+	return max(value, b.lowest)
+}
+
+// integerSetting is an integer setting that takes values from lowest to highest.
+func integerSetting(lowest, highest uint64) setting {
+	return roundedSetting(lowest, highest, 1)
+}
+
+// roundedSetting is an integer setting that takes multiples of block from lowest to highest.
+func roundedSetting(lowest, highest, block uint64) setting {
+	return setting{kind: integer, bounds: bounds{lowest: lowest, highest: highest, block: block}}
 }
 
 // table is how the session follows each setting, from an audit of MySQL 8.4. It is built once and never
@@ -116,8 +147,8 @@ func comparedSettings() map[string]setting {
 		"InnoDB", "MyISAM", "MEMORY", "CSV", "ARCHIVE", "BLACKHOLE", "MRG_MYISAM", "FEDERATED", "PERFORMANCE_SCHEMA", "ndbcluster",
 	}
 	return map[string]setting{
-		"auto_increment_increment":         {kind: integer},
-		"auto_increment_offset":            {kind: integer},
+		"auto_increment_increment":         integerSetting(1, 65535),
+		"auto_increment_offset":            integerSetting(1, 65535),
 		"block_encryption_mode":            {kind: enum, values: blockEncryptionModes()},
 		"character_set_client":             {kind: characterSet},
 		"character_set_connection":         {kind: characterSet},
@@ -125,28 +156,28 @@ func comparedSettings() map[string]setting {
 		"character_set_server":             {kind: characterSet},
 		"collation_connection":             {kind: collation},
 		"collation_server":                 {kind: collation},
-		"cte_max_recursion_depth":          {kind: integer},
+		"cte_max_recursion_depth":          integerSetting(0, math.MaxUint32),
 		"default_collation_for_utf8mb4":    {kind: collation},
 		"default_storage_engine":           {kind: enum, values: storageEngines},
 		"default_table_encryption":         {kind: boolean},
 		"default_tmp_storage_engine":       {kind: enum, values: storageEngines},
-		"default_week_format":              {kind: integer},
-		"div_precision_increment":          {kind: integer},
+		"default_week_format":              integerSetting(0, 7),
+		"div_precision_increment":          integerSetting(0, 30),
 		"explicit_defaults_for_timestamp":  {kind: boolean},
 		"foreign_key_checks":               {kind: boolean},
-		"generated_random_password_length": {kind: integer},
-		"group_concat_max_len":             {kind: integer},
+		"generated_random_password_length": integerSetting(5, 255),
+		"group_concat_max_len":             integerSetting(4, math.MaxUint64),
 		"innodb_ft_enable_stopword":        {kind: boolean},
 		"innodb_ft_user_stopword_table":    {kind: text, nullable: true},
 		"lc_messages":                      {kind: locale},
 		"lc_time_names":                    {kind: locale},
-		"max_heap_table_size":              {kind: integer},
-		"max_join_size":                    {kind: integer},
-		"max_points_in_geometry":           {kind: integer},
-		"max_sort_length":                  {kind: integer},
-		"max_sp_recursion_depth":           {kind: integer},
+		"max_heap_table_size":              roundedSetting(16384, math.MaxUint64, 1024),
+		"max_join_size":                    integerSetting(1, math.MaxUint64),
+		"max_points_in_geometry":           integerSetting(3, 1048576),
+		"max_sort_length":                  integerSetting(4, 8388608),
+		"max_sp_recursion_depth":           integerSetting(0, 255),
 		"old_alter_table":                  {kind: boolean},
-		"parser_max_mem_size":              {kind: integer},
+		"parser_max_mem_size":              integerSetting(10000000, math.MaxUint64),
 		"require_row_format":               {kind: boolean},
 		"restrict_fk_on_non_standard_key":  {kind: boolean},
 		"resultset_metadata":               {kind: enum, values: []string{"NONE", "FULL"}},
@@ -155,7 +186,7 @@ func comparedSettings() map[string]setting {
 		"sql_mode":                         {kind: modes},
 		"sql_notes":                        {kind: boolean},
 		"sql_safe_updates":                 {kind: boolean},
-		"sql_select_limit":                 {kind: integer},
+		"sql_select_limit":                 integerSetting(0, math.MaxUint64),
 		"sql_warnings":                     {kind: boolean},
 		"time_zone":                        {kind: timeZone},
 		"unique_checks":                    {kind: boolean},
@@ -294,7 +325,7 @@ func (t *table) converted(how setting, value Value) (SettingValue, error) {
 	case boolean:
 		return flagOf(value)
 	case integer:
-		return integerOf(value)
+		return integerOf(value, how.bounds)
 	case text, enum, characterSet, collation, modes, timeZone, locale:
 	}
 	given, ok := value.(StringValue)
@@ -347,15 +378,15 @@ func flagOf(value Value) (SettingValue, error) {
 	return nil, errors.New("the value is not a boolean")
 }
 
-// integerOf rejects strings, as the server does.
-func integerOf(value Value) (SettingValue, error) {
+// integerOf rejects strings, as the server does, and brings the value within the setting's bounds.
+func integerOf(value Value, limits bounds) (SettingValue, error) {
 	switch value := value.(type) {
 	case SignedValue:
 		if value >= 0 {
-			return Integer(value), nil
+			return Integer(limits.within(uint64(value))), nil
 		}
 	case UnsignedValue:
-		return Integer(value), nil
+		return Integer(limits.within(uint64(value))), nil
 	case StringValue, NullValue, DecimalValue, DoubleValue:
 	}
 	return nil, errors.New("the value is not an unsigned integer")

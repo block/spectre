@@ -829,7 +829,19 @@ func (s *Session) assign(name string, value settingState) {
 		s.settings[characterSetConnection] = s.collationCharset(value)
 	case collationServer:
 		s.settings[characterSetServer] = s.collationCharset(value)
+	case maxJoinSize:
+		s.settings[sqlBigSelects] = bigSelects(value)
 	}
+}
+
+// bigSelects returns the value that a SET of max_join_size gives sql_big_selects: on only for the highest size.
+func bigSelects(joinSize settingState) settingState {
+	setting, known := joinSize.(knownSetting)
+	size, isInteger := setting.Value.(Integer)
+	if !known || !isInteger {
+		return unknown{Reason: "max_join_size is unknown"}
+	}
+	return knownSetting{Value: Flag(size == math.MaxUint64)}
 }
 
 // assigned returns the value a setting takes from an expression.

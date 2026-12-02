@@ -437,7 +437,9 @@ is worked out before any is assigned, as the server does. The proxy works out
 literals, `DEFAULT`, reads of settings and user variables, and `CONCAT`, so
 `SET sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES')` is followed. A setting
 given any other value, such as a function call, becomes unknown on that
-connection. `SET CHARACTER SET` gives the connection the default database's
+connection. An integer setting given a value outside its range takes the
+nearest value in range, rounded as the server rounds it. `SET max_join_size`
+turns `sql_big_selects` off, unless it sets the largest size. `SET CHARACTER SET` gives the connection the default database's
 character set and collation, as the proxy last read them. For a database
 created since then, they become unknown. `SET NAMES DEFAULT` and
 `SET CHARACTER SET DEFAULT` use the server's global `character_set_client`. A
