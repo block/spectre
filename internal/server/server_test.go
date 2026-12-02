@@ -1,8 +1,13 @@
 package server_test
 
 import (
+	"context"
 	"io"
+	"net"
+	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -236,4 +241,36 @@ func TestCallTotalsSurviveRedeploysAndClearThroughAPI(t *testing.T) {
 	a.Calls.Other = 4
 	assert.NoError(t, update(t, rpc, whole(a)))
 	check(2, 1, pb.CallTotal_START_CLEAR)
+}
+
+func TestHealthEndpointsSkipAuthorizationPolicy(t *testing.T) {
+	config := server.NewServeConfig()
+	config.Authz.Policy = filepath.Join(t.TempDir(), "deny.ts")
+	assert.NoError(t, os.WriteFile(config.Authz.Policy, []byte(`export default (): boolean => false;`), 0o600))
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	assert.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+	go func() { served <- server.ServeListener(ctx, config, listener) }()
+	t.Cleanup(func() {
+		cancel()
+		assert.NoError(t, <-served)
+	})
+	base := "http://" + listener.Addr().String()
+	for _, test := range []struct {
+		method string
+		path   string
+		status int
+	}{
+		{method: http.MethodGet, path: "/livez", status: http.StatusNoContent},
+		{method: http.MethodGet, path: "/readyz", status: http.StatusNoContent},
+		{method: http.MethodPost, path: spectrepbconnect.SpectreServiceListDivergencesProcedure, status: http.StatusForbidden},
+	} {
+		request, err := http.NewRequestWithContext(t.Context(), test.method, base+test.path, nil)
+		assert.NoError(t, err)
+		response, err := http.DefaultClient.Do(request)
+		assert.NoError(t, err)
+		assert.NoError(t, response.Body.Close())
+		assert.Equal(t, test.status, response.StatusCode, test.path)
+	}
 }

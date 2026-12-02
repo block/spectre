@@ -8,6 +8,7 @@ import (
 	"github.com/alecthomas/errors"
 	"github.com/alecthomas/kong"
 
+	"github.com/block/spectre/internal/httpservice/authz"
 	"github.com/block/spectre/internal/server/storage"
 )
 
@@ -15,6 +16,7 @@ import (
 type ServeConfig struct {
 	Listen   string         `default:"127.0.0.1:50070" help:"Address for the SPECTRE server: host:port, or unix:<path|@abstract>."`
 	Storage  storage.Config `embed:""`
+	Authz    authz.Config   `embed:"" prefix:"authz-"`
 	CallsTTL time.Duration  `default:"168h" help:"How long call totals are kept after a service environment stops reporting."`
 	StateTTL time.Duration  `default:"90s" help:"How long a mirror's state is listed after its last update. Keep it above the mirrors' keepalive interval."`
 }
