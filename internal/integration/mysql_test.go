@@ -901,13 +901,13 @@ func TestMySQLStatementsUnderOtherSQLModesPair(t *testing.T) {
 	}
 }
 
-// A SET GLOBAL changes the server, not the session, so the candidate's pairs like a data statement.
-func TestMySQLCandidateGlobalSetIsPaired(t *testing.T) {
+// A service's account rarely may change the server's settings, so a SET GLOBAL quarantines the candidate.
+func TestMySQLCandidateGlobalSetQuarantines(t *testing.T) {
 	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
 
 	_, err := m.MySQL().ConnectCandidate().Execute(it.InTestRequest("SET GLOBAL innodb_print_all_deadlocks = OFF"))
-	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SET", "no matching reference request within 500ms"))
+	assert.Contains(t, err.Error(), "SPECTRE: SET GLOBAL is not supported")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "command", "SET GLOBAL is not supported"))
 }
 
 // Settings that the session cannot follow quarantine the candidate once a statement runs under them.

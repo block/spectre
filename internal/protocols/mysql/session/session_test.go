@@ -603,7 +603,10 @@ func TestTransactionsFollowTheConnectionsStatements(t *testing.T) {
 		},
 		"GlobalAndUserVariablesAreNotTheSessions": {
 			statements: []string{"SET GLOBAL autocommit = 0", "SET @autocommit = 0", "SELECT id FROM orders"},
-			expected:   []ran{{Kind: session.Data, ChangesDefaults: true}, {Kind: session.Setting}, {Kind: session.Data}},
+			expected: []ran{
+				{Kind: session.Unsupported, Unsupported: "SET GLOBAL is not supported", ChangesDefaults: true},
+				{Kind: session.Setting}, {Kind: session.Data},
+			},
 		},
 		"FailedStatementStartsATransaction": {
 			statements: []string{"SET autocommit = 0", "INSERT INTO orders VALUES (1)", "SELECT id FROM orders"},

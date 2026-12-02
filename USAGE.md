@@ -386,8 +386,9 @@ accepts them. Selections are not paired.
 `SET` statements only change session state, so they are not paired either, and
 need no request ID. Neither are transaction starts, `BEGIN` and `START
 TRANSACTION`, which drivers send themselves. The proxy accepts the candidate's
-itself, and forwards the reference's. A `SET GLOBAL` or `SET PERSIST` changes
-the server rather than the session, so it pairs like any other statement.
+itself, and forwards the reference's. A `SET` that changes a global setting,
+such as `SET GLOBAL` or `SET PERSIST`, quarantines the candidate as `unable`,
+because a service's own account rarely may change the server's settings.
 
 Instead, the proxy follows each connection's session, as the server would, and
 pairs statements by the session they run under as well as by their text. That

@@ -76,9 +76,10 @@ func classifyStatement(node ast.StmtNode, sql string) classified {
 		return classified{kind: Setting}
 	case *ast.SetStmt:
 		for _, variable := range statement.Variables {
-			// A global setting changes the server, not the session, so it is paired as any other change.
+			// A service's own account rarely may change the server's settings, and the proxy cannot follow the
+			// session assignments beside a global one, as a GLOBAL keyword covers later unscoped assignments.
 			if variable.IsGlobal || variable.IsInstance {
-				return classified{kind: Data, changesDefaults: true}
+				return classified{kind: Unsupported, unsupported: "SET GLOBAL is not supported", changesDefaults: true}
 			}
 		}
 		return classified{kind: Setting}

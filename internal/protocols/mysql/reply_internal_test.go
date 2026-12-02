@@ -195,7 +195,7 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 		},
 		"SetGlobal": {
 			command: mysql.COM_QUERY, text: "SET GLOBAL max_connections = 10", results: []normaliser.Reply{normaliser.OK{}},
-			expected: Some(egressReason(model.QuarantinePairing, "SET", "reference statement carries no SPECTRE request ID")),
+			expected: Some(egressReason(model.QuarantineUnable, "command", "SET GLOBAL is not supported")),
 		},
 		"SettingsRead": {command: mysql.COM_QUERY, text: "SELECT @@session.transaction_isolation AS isolation, 1", expected: None[model.QuarantineReason]()},
 		"Begin":        {command: mysql.COM_QUERY, text: "BEGIN", results: []normaliser.Reply{normaliser.OK{}}, opens: true, expected: None[model.QuarantineReason]()},
