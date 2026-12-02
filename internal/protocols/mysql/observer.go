@@ -187,7 +187,7 @@ func (o *observer) units(sent sentCommand, results Option[[]normaliser.Reply], s
 }
 
 // check compares the session's transaction state with the server's, which the status flags of a reply
-// report. Statements that the session does not follow, such as DDL, change it unseen.
+// report. Statements that the session does not follow, such as LOCK TABLES, change it unseen.
 func (o *observer) check(status Option[uint16], route model.Route) {
 	flags, ok := status.Get()
 	if !ok || o.state.Agrees(flags) {

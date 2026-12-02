@@ -631,10 +631,11 @@ func TestTransactionsFollowTheConnectionsStatements(t *testing.T) {
 				{Kind: session.Data, Transaction: first, After: first},
 			},
 		},
-		"DDLStartsNone": {
+		"DDLIsUnsupported": {
 			statements: []string{"SET autocommit = 0", "CREATE TABLE items (id INT)", "SELECT id FROM orders"},
 			expected: []ran{
-				{Kind: session.Setting}, {Kind: session.Data}, {Kind: session.Data, Transaction: first, After: first},
+				{Kind: session.Setting}, {Kind: session.Unsupported, Unsupported: "DDL and administrative statements are not supported"},
+				{Kind: session.Data, Transaction: first, After: first},
 			},
 		},
 		"Savepoints": {

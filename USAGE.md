@@ -514,7 +514,11 @@ route `command`. So do the statements the proxy cannot follow: `PREPARE`,
 transaction's first statement, and a statement other than `SET` that assigns a
 user variable, such as `SELECT id INTO @n`, `SELECT @n := 1`, or a `CALL` that
 passes one. Stored functions and triggers can also assign user variables; the
-proxy cannot see those assignments. The reference's reach the server, and quarantine
+proxy cannot see those assignments. DDL, including temporary tables, and
+statements that need administrative privileges, such as `GRANT`, `CREATE USER`
+or `FLUSH`, quarantine too, because a service's own account rarely may run
+them. `KILL QUERY` and `LOCK TABLES` need no such privilege, so they pair as
+usual. The reference's reach the server, and quarantine
 the candidate the same way, because no candidate statement can match them.
 The candidate's `SHOW VARIABLES` is refused and quarantines it as `unable` too,
 because the proxy cannot answer it. The reference's is only forwarded, as its

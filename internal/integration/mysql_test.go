@@ -725,6 +725,7 @@ func TestMySQLUnsupportedStatementsQuarantine(t *testing.T) {
 		prepared = "prepared statements are not supported"
 		chained  = "AND CHAIN and RELEASE are not supported"
 		assigned = "assignments to user variables outside SET are not supported"
+		ddl      = "DDL and administrative statements are not supported"
 	)
 	for name, test := range map[string]struct {
 		reference bool
@@ -737,6 +738,9 @@ func TestMySQLUnsupportedStatementsQuarantine(t *testing.T) {
 		// The proxy follows it, but a reference's reads are never paired, so the candidate has nothing to match.
 		"ReferenceShowVariables":       {reference: true, statement: "SHOW VARIABLES LIKE 'sql_mode'"},
 		"CandidateAssignsVariable":     {statement: "SELECT @n := 1", detail: assigned},
+		"CandidateCreatesATable":       {statement: "CREATE TABLE scratch (id INT)", detail: ddl},
+		"ReferenceCreatesATable":       {reference: true, statement: "CREATE TEMPORARY TABLE scratch (id INT)", detail: ddl},
+		"CandidateGrants":              {statement: "GRANT SELECT ON orders TO root", detail: ddl},
 		"ReferenceSelectsIntoVariable": {reference: true, statement: "SELECT id INTO @n FROM orders LIMIT 1", detail: assigned},
 		"CandidateHintedSettingsRead": {
 			statement: "SELECT /*+ SET_VAR(time_zone='+01:00') */ @@session.time_zone", detail: "settings reads with optimiser hints are not supported",
@@ -1563,15 +1567,15 @@ func TestMySQLNextTransactionSettingsHoldForOneTransaction(t *testing.T) {
 	}
 }
 
-// DDL commits the open transaction, which the session does not follow, so the server's report of no
+// LOCK TABLES commits the open transaction, which the session does not follow, so the server's report of no
 // transaction quarantines the candidate.
 func TestMySQLSessionThatDisagreesWithTheServerQuarantines(t *testing.T) {
 	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
 	reference := m.MySQL().ConnectReference()
 	executed(t, reference, "BEGIN")
 	executed(t, reference, it.InTestRequest(selectMerchantOneOrders))
-	executed(t, reference, it.InTestRequest("CREATE TABLE scratch (id INT)"))
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "CREATE", "session model disagrees with the server"))
+	executed(t, reference, it.InTestRequest("LOCK TABLES orders READ"))
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "LOCK", "session model disagrees with the server"))
 }
 
 // The proxy refuses transaction statements that the database would refuse, with the database's error.
