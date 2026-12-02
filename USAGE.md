@@ -467,6 +467,8 @@ These candidate reads quarantine the candidate as `unable`, naming the setting:
 
 - A read of a global value, such as `@@GLOBAL.time_zone`.
 - A read of a component's variable, such as `@@validate_password.length`.
+- A read with an optimiser hint, such as `SET_VAR`, which changes settings for
+  that statement alone.
 - A read of a setting whose value comes from the statements run or the time,
   such as `@@timestamp` or `@@identity`.
 - A read of a named time zone that the candidate set, unless it is the server's
@@ -506,8 +508,11 @@ other command gets an error and quarantines the candidate as `unable`, with the
 route `command`. So do the statements the proxy cannot follow: `PREPARE`,
 `EXECUTE` and `DEALLOCATE`, `COMMIT` or `ROLLBACK` with `AND CHAIN` or
 `RELEASE`, any `COMMIT` or `ROLLBACK` while `completion_type` is not
-`NO_CHAIN`, and a savepoint statement with autocommit turned off before the
-transaction's first statement. The reference's reach the server, and quarantine
+`NO_CHAIN`, a savepoint statement with autocommit turned off before the
+transaction's first statement, and a statement other than `SET` that assigns a
+user variable, such as `SELECT id INTO @n`, `SELECT @n := 1`, or a `CALL` that
+passes one. Stored functions and triggers can also assign user variables; the
+proxy cannot see those assignments. The reference's reach the server, and quarantine
 the candidate the same way, because no candidate statement can match them.
 The candidate's `SHOW VARIABLES` is refused and quarantines it as `unable` too,
 because the proxy cannot answer it. The reference's is only forwarded, as its

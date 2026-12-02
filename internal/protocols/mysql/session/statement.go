@@ -1,6 +1,8 @@
 package session
 
 import (
+	"strings"
+
 	. "github.com/alecthomas/types/optional"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
@@ -55,9 +57,13 @@ func classify(command normaliser.Command) classified {
 		if read, ok := readControl(command.SQL); ok {
 			return controlled(read)
 		}
-		if words := statementWords(command.SQL); len(words) > 0 && words[0] == setWord {
+		words := statementWords(command.SQL)
+		switch {
+		case len(words) > 0 && words[0] == setWord:
 			// The parser rejects some that the server accepts, such as SET NAMES of a character set it lacks.
 			return classified{kind: Unsupported, unsupported: "the SET statement is not read"}
+		case writesVariables(words):
+			return classified{kind: Unsupported, unsupported: variablesAssigned}
 		}
 		return classified{kind: Data}
 	case normaliser.Query:
@@ -65,7 +71,15 @@ func classify(command normaliser.Command) classified {
 			// What it does depends on the SQL mode, so the session cannot tell whether it is a setting or a read.
 			return classified{kind: Unsupported, unsupported: "the statement reads differently under SQL modes, and sql_mode is unknown"}
 		}
-		return classifyStatement(command.Statement, command.SQL)
+		if newVariableAssignments().foundIn(command.Statement) {
+			return classified{kind: Unsupported, unsupported: variablesAssigned}
+		}
+		sorted := classifyStatement(command.Statement, command.SQL)
+		if sorted.kind == SettingsRead && hinted(command.Statement, command.Hints) {
+			// A hint such as SET_VAR changes settings for the statement alone, which the session does not follow.
+			return classified{kind: Unanswerable, unsupported: "settings reads with optimiser hints are not supported"}
+		}
+		return sorted
 	}
 	return classified{kind: Data}
 }
@@ -138,6 +152,64 @@ func touchesTables(command normaliser.Command) bool {
 		return false
 	}
 	return true
+}
+
+// variablesAssigned is why a statement that assigns user variables other than as SET does is unsupported. The
+// proxy cannot evaluate what it assigns, and would otherwise compare later statements under stale values.
+const variablesAssigned = "assignments to user variables outside SET are not supported"
+
+// variableAssignments finds whether a statement assigns a user variable with :=, or passes one to a procedure,
+// whose OUT parameters assign it.
+type variableAssignments struct {
+	found bool
+}
+
+func newVariableAssignments() *variableAssignments {
+	return &variableAssignments{}
+}
+
+// foundIn reports whether a statement assigns a user variable.
+func (v *variableAssignments) foundIn(statement ast.StmtNode) bool {
+	statement.Accept(v)
+	return v.found
+}
+
+func (v *variableAssignments) Enter(node ast.Node) (ast.Node, bool) {
+	switch node := node.(type) {
+	case *ast.VariableExpr:
+		v.found = v.found || !node.IsSystem && node.Value != nil
+	case *ast.CallStmt:
+		for _, argument := range node.Procedure.Args {
+			if variable, isVariable := argument.(*ast.VariableExpr); isVariable && !variable.IsSystem {
+				v.found = true
+			}
+		}
+	}
+	return node, v.found
+}
+
+func (v *variableAssignments) Leave(node ast.Node) (ast.Node, bool) {
+	return node, true
+}
+
+// writesVariables reports whether the words of a statement that the parser rejects assign a user variable with
+// := or INTO, which the parser does not read.
+func writesVariables(words []string) bool {
+	for index, word := range words {
+		if !strings.HasPrefix(word, "@") || strings.HasPrefix(word, "@@") {
+			continue
+		}
+		if (index > 0 && words[index-1] == "into") || (index+1 < len(words) && words[index+1] == ":=") {
+			return true
+		}
+	}
+	return false
+}
+
+// hinted reports whether a SELECT carries optimiser hints, given those the parser left out.
+func hinted(statement ast.StmtNode, dropped []string) bool {
+	selection, isSelect := statement.(*ast.SelectStmt)
+	return len(dropped) > 0 || isSelect && len(selection.TableHints) > 0
 }
 
 // readsSettings reports whether a SELECT reads only system variables and constants that the session can

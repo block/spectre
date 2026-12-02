@@ -714,6 +714,7 @@ func TestMySQLUnsupportedStatementsQuarantine(t *testing.T) {
 	const (
 		prepared = "prepared statements are not supported"
 		chained  = "AND CHAIN and RELEASE are not supported"
+		assigned = "assignments to user variables outside SET are not supported"
 	)
 	for name, test := range map[string]struct {
 		reference bool
@@ -724,14 +725,20 @@ func TestMySQLUnsupportedStatementsQuarantine(t *testing.T) {
 	}{
 		"CandidateShowVariables": {statement: "SHOW VARIABLES LIKE 'sql_mode'", detail: "SHOW VARIABLES is not supported"},
 		// The proxy follows it, but a reference's reads are never paired, so the candidate has nothing to match.
-		"ReferenceShowVariables":   {reference: true, statement: "SHOW VARIABLES LIKE 'sql_mode'"},
-		"CandidatePrepare":         {statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: prepared},
-		"CandidateExecute":         {statement: "EXECUTE items", detail: prepared},
-		"CandidateDeallocate":      {statement: "DEALLOCATE PREPARE items", detail: prepared},
-		"ReferencePrepare":         {reference: true, statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: prepared},
-		"CandidateCommitAndChain":  {setUp: []string{"BEGIN"}, statement: "COMMIT AND CHAIN", detail: chained},
-		"CandidateRollbackRelease": {setUp: []string{"BEGIN"}, statement: "ROLLBACK RELEASE", detail: chained},
-		"ReferenceCommitAndChain":  {reference: true, statement: "COMMIT AND CHAIN", detail: chained},
+		"ReferenceShowVariables":       {reference: true, statement: "SHOW VARIABLES LIKE 'sql_mode'"},
+		"CandidateAssignsVariable":     {statement: "SELECT @n := 1", detail: assigned},
+		"ReferenceSelectsIntoVariable": {reference: true, statement: "SELECT id INTO @n FROM orders LIMIT 1", detail: assigned},
+		"CandidateHintedSettingsRead": {
+			statement: "SELECT /*+ SET_VAR(time_zone='+01:00') */ @@session.time_zone", detail: "settings reads with optimiser hints are not supported",
+		},
+		"ReferenceHintedSettingsRead": {reference: true, statement: "SELECT /*+ SET_VAR(time_zone='+01:00') */ @@session.time_zone"},
+		"CandidatePrepare":            {statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: prepared},
+		"CandidateExecute":            {statement: "EXECUTE items", detail: prepared},
+		"CandidateDeallocate":         {statement: "DEALLOCATE PREPARE items", detail: prepared},
+		"ReferencePrepare":            {reference: true, statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: prepared},
+		"CandidateCommitAndChain":     {setUp: []string{"BEGIN"}, statement: "COMMIT AND CHAIN", detail: chained},
+		"CandidateRollbackRelease":    {setUp: []string{"BEGIN"}, statement: "ROLLBACK RELEASE", detail: chained},
+		"ReferenceCommitAndChain":     {reference: true, statement: "COMMIT AND CHAIN", detail: chained},
 		"CandidateCompletionType": {
 			setUp: []string{"SET completion_type = CHAIN", "BEGIN"}, statement: "COMMIT",
 			detail: "completion_type other than NO_CHAIN is not supported",
