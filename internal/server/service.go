@@ -43,7 +43,7 @@ func (s *Service) Handler() http.Handler {
 	server := connect.NewServer()
 	spectrepbconnect.RegisterSpectreServiceHandler(server, s)
 	connecthttp.Mount(mux, server)
-	return endearly.New(mux)
+	return mux
 }
 
 // Update keeps the state a mirror streams. Every message stores the whole state,
@@ -129,8 +129,9 @@ func ServeListener(ctx context.Context, config ServeConfig, listener net.Listene
 	if err != nil {
 		return errors.Join(err, listener.Close())
 	}
-	// Health endpoints answer before the policy runs, so probes need no authorization.
-	handler := health.New(logging.New(api, logger.EventReceived))
+	// Health endpoints answer before the policy runs, so probes need no authorization. Ending
+	// streams early also covers requests the policy denies, so it wraps the policy too.
+	handler := health.New(logging.New(endearly.New(api), logger.EventReceived))
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetHTTP2(true)
