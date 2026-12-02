@@ -15,6 +15,7 @@ import (
 
 	"github.com/block/spectre/internal/cli"
 	"github.com/block/spectre/internal/contain"
+	"github.com/block/spectre/internal/httpservice/authz"
 	httpprotocol "github.com/block/spectre/internal/protocols/http"
 	mysqlprotocol "github.com/block/spectre/internal/protocols/mysql"
 	"github.com/block/spectre/internal/proxies"
@@ -194,6 +195,7 @@ func TestServeCommandEmbedsConfig(t *testing.T) {
 	expected := server.ServeConfig{
 		Listen:   "127.0.0.1:50071",
 		Storage:  storage.Config{Storage: &url.URL{Scheme: "redis", Host: "localhost:6379", Path: "/0"}},
+		Authz:    authz.Config{Timeout: 100 * time.Millisecond},
 		StateTTL: 90 * time.Second,
 		CallsTTL: 7 * 24 * time.Hour,
 	}
