@@ -124,7 +124,7 @@ func ServeListener(ctx context.Context, config ServeConfig, listener net.Listene
 		return errors.Join(errors.Wrap(err, "open state storage"), listener.Close())
 	}
 	defer store.Close()
-	handler := health.New(logging.New(NewService(store, config).Handler(), logger.EventReceived))
+	handler := health.New(logging.New(NewService(store, config).Handler(), logger.EventReceived, logging.Path))
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetHTTP2(true)

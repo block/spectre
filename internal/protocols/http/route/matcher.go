@@ -70,6 +70,17 @@ func (m *Matcher) Request(requestMethod, requestHost, requestPath string) (reque
 	return m.requests.Match(requestMethod, requestHost, requestPath)
 }
 
+// Pattern returns the pattern of the first ingress rule that selects requests
+// by one and matches this request. requestPath must be escaped.
+func (m *Matcher) Pattern(requestMethod, requestPath string) (pattern string, matched bool) {
+	for _, declared := range m.rules {
+		if rulePattern, patterned := declared.pattern.Get(); patterned && rulePattern.Match(requestMethod, "", requestPath) {
+			return rulePattern.String(), true
+		}
+	}
+	return "", false
+}
+
 // Responses returns, in order, the rules that may select an inbound request's
 // responses, or why every response is ignored. requestPath must be escaped.
 func (m *Matcher) Responses(requestMethod, requestPath string, header http.Header) (rules []script.Rule, ignored Option[string]) {

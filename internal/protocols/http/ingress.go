@@ -142,7 +142,7 @@ func NewIngress(
 		health:           side.Health,
 		migration:        migrationRoutes,
 	}
-	requestHandler := logging.New(nethttp.HandlerFunc(ingress.serveProxy), logger.EventReceived)
+	requestHandler := logging.New(nethttp.HandlerFunc(ingress.serveProxy), logger.EventReceived, ingress.pattern)
 	ingress.requestHandler = side.Health.Wrap(requestHandler)
 	return ingress, nil
 }
@@ -182,6 +182,24 @@ func (i *Ingress) route(request *nethttp.Request) model.Route {
 		}
 	}
 	return model.Route(request.Method + " " + path)
+}
+
+// pattern is the migration state route a request matches, the first rule
+// pattern that matches it, or the path of a declared RPC method.
+func (i *Ingress) pattern(request *nethttp.Request) (pattern string, matched bool) {
+	path := request.URL.EscapedPath()
+	if routes, ok := i.migration.Get(); ok {
+		if listed, _, listedRoute := routes.Match(request.Method, request.Host, path); listedRoute {
+			return string(listed.pattern), true
+		}
+	}
+	if rulePattern, ruled := i.routes.Pattern(request.Method, path); ruled {
+		return rulePattern, true
+	}
+	i.mu.RLock()
+	decoder, ready := i.decoder.Get()
+	i.mu.RUnlock()
+	return path, ready && decoder.DeclaresMethod(path)
 }
 
 func (i *Ingress) reason(kind model.QuarantineKind, request *nethttp.Request, detail string) model.QuarantineReason {

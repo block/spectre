@@ -19,7 +19,7 @@ type Server struct {
 
 // NewServer constructs a sample server around a configured Connect handler.
 func NewServer(connectHandler http.Handler) *Server {
-	handler := logging.New(connectHandler, "request")
+	handler := logging.New(connectHandler, "request", logging.Path)
 	return &Server{health: health.New(handler)}
 }
 

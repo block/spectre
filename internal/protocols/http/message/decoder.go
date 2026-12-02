@@ -278,6 +278,17 @@ func rpcMethod(path string) (name string, ok bool) {
 	return parts[len(parts)-2] + "." + parts[len(parts)-1], true
 }
 
+// DeclaresMethod reports whether an escaped path names an RPC method the
+// comparison schema declares, so the path carries no request data.
+func (d *Decoder) DeclaresMethod(path string) (declared bool) {
+	name, ok := rpcMethod(path)
+	if !ok {
+		return false
+	}
+	_, err := d.operations.Operation(name)
+	return err == nil
+}
+
 func (d *Decoder) streamingMethod(path string) (name string, streaming bool) {
 	name, ok := rpcMethod(path)
 	return name, ok && d.codec.Streaming(name)

@@ -74,6 +74,20 @@ func TestClassifiesResponses(t *testing.T) {
 	}
 }
 
+func TestDeclaresMethods(t *testing.T) {
+	decoder := newDecoder(t, weatherScripts)
+	for path, declared := range map[string]bool{
+		"/test.v1.Service/Get":     true,
+		"/test.v1.Service/Missing": false,
+		"/v1/forecast":             false,
+		"/":                        false,
+	} {
+		t.Run(path, func(t *testing.T) {
+			assert.Equal(t, declared, decoder.DeclaresMethod(path))
+		})
+	}
+}
+
 func TestOnlyIgnoreRulesExemptStreamingRPCs(t *testing.T) {
 	unsupported := "streaming RPC comparison is not supported: test.v1.Service.Watch"
 	for name, test := range map[string]struct {

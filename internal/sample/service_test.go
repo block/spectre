@@ -99,7 +99,7 @@ func TestServerHealthAndGRPC(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("sample server did not stop after cancellation")
 	}
-	assert.True(t, strings.Contains(logs.String(), `"path":"/spectre.sample.v1.UserService/ListUsers"`))
+	assert.True(t, strings.Contains(logs.String(), `"pattern":"/spectre.sample.v1.UserService/ListUsers"`))
 	logged := logs.String()
 	assertHealthStatus(t, server, "/readyz", http.StatusServiceUnavailable)
 	assert.Equal(t, logged, logs.String())

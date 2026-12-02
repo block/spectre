@@ -35,6 +35,27 @@ func TestMatcherReadsDeclarationsFromScripts(t *testing.T) {
 	assert.Equal(t, None[string](), ignored)
 }
 
+func TestMatcherNamesRequestsByRulePattern(t *testing.T) {
+	matcher, err := newMatcher(t, `
+		spectre.ingress.http("GET /forecasts/{city}").match<test.Query>();
+		spectre.ingress.http("/forecasts/").ignore();
+	`)
+	assert.NoError(t, err)
+
+	for _, test := range []struct {
+		method, path, pattern string
+		matched               bool
+	}{
+		{method: "GET", path: "/forecasts/LONDON", pattern: "GET /forecasts/{city}", matched: true},
+		{method: "POST", path: "/forecasts/LONDON", pattern: "/forecasts/", matched: true},
+		{method: "GET", path: "/users/LONDON"},
+	} {
+		pattern, matched := matcher.Pattern(test.method, test.path)
+		assert.Equal(t, test.pattern, pattern)
+		assert.Equal(t, test.matched, matched)
+	}
+}
+
 func TestMatcherRejectsInvalidPatterns(t *testing.T) {
 	for name, test := range map[string]struct {
 		script   string

@@ -107,6 +107,11 @@ attributes go at the top level:
 SPECTRE's own lines carry `spectre.subsystem` set to `mirror`, `ingress`,
 `egress` or `health`.
 
+At debug level, ingress and egress log each HTTP request with the endpoint or rule
+pattern it matched, such as `pattern="GET forecasts.example/v1/forecasts/{location}"`,
+or the method path of a declared RPC. They never log the request's own path, which
+may carry identifiers, so a request that matches no pattern is logged without one.
+
 ## Setting a service up
 
 `spectre init --template=NAME [DIR]` renders a template into the `spectre`

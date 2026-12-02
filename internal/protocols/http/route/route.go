@@ -140,7 +140,8 @@ func Wildcards(pattern string) []string {
 // Pattern is one "[<METHOD> ][<host>]/<path>" pattern. Without a method it
 // matches every method; otherwise, as in Map, a GET pattern does not match HEAD.
 type Pattern struct {
-	routes *Map[struct{}]
+	pattern string
+	routes  *Map[struct{}]
 }
 
 // NewPattern checks a pattern and returns a matcher for it.
@@ -152,7 +153,12 @@ func NewPattern(pattern string) (*Pattern, error) {
 	if err := routes.add(pattern, struct{}{}); err != nil {
 		return nil, err
 	}
-	return &Pattern{routes: routes}, nil
+	return &Pattern{pattern: pattern, routes: routes}, nil
+}
+
+// String returns the pattern as declared.
+func (p *Pattern) String() string {
+	return p.pattern
 }
 
 // Match reports whether a request matches the pattern; requestPath must be escaped.

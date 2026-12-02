@@ -111,8 +111,8 @@ func NewEgress(
 		candidatePoint: newPoint(side.Candidate, recordingBudget, false, true),
 		health:         side.Health,
 	}
-	egress.referenceHandler = logging.New(nethttp.HandlerFunc(egress.serveReference), logger.EventReceived)
-	egress.candidateHandler = logging.New(nethttp.HandlerFunc(egress.serveCandidate), logger.EventReceived)
+	egress.referenceHandler = logging.New(nethttp.HandlerFunc(egress.serveReference), logger.EventReceived, egress.pattern)
+	egress.candidateHandler = logging.New(nethttp.HandlerFunc(egress.serveCandidate), logger.EventReceived, egress.pattern)
 	return egress, nil
 }
 
@@ -364,6 +364,12 @@ func (e *Egress) route(request *nethttp.Request) model.Route {
 		return model.Route(endpoint.Pattern)
 	}
 	return model.Route(request.Method + " " + hostname(request.Host) + request.URL.EscapedPath())
+}
+
+// pattern is the declared endpoint pattern a request matches, if any.
+func (e *Egress) pattern(request *nethttp.Request) (pattern string, matched bool) {
+	endpoint, _, matched := e.routes.Request(request.Method, request.Host, request.URL.EscapedPath())
+	return endpoint.Pattern, matched
 }
 
 // newMessageRequest describes a request without its body, detached from the
