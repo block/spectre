@@ -50,9 +50,7 @@ export function environments(snapshot: ListDivergencesResponse): EnvironmentView
   for (const total of snapshot.callTotals) {
     get(total.service, total.environment).total = total;
   }
-  return [...byKey.values()].sort(
-    (a, b) => compare(a.service, b.service) || compare(a.environment, b.environment),
-  );
+  return [...byKey.values()].sort((a, b) => compare(a.service, b.service) || compare(a.environment, b.environment));
 }
 
 function compare(a: string, b: string): number {
@@ -231,7 +229,11 @@ function rowsOf(protocols: { [protocol: string]: RouteRequests }): Array<[string
     .flatMap((protocol) => requestRows(protocol, protocols[protocol]));
 }
 
-function group(title: string, keyed: Array<[string, RouteRequestRow]>, quarantine: Quarantine | undefined): RequestGroup {
+function group(
+  title: string,
+  keyed: Array<[string, RouteRequestRow]>,
+  quarantine: Quarantine | undefined,
+): RequestGroup {
   const traffic = quarantine?.traffic;
   const quarantined = traffic === undefined ? undefined : rowKey(traffic.protocol, traffic.route);
   let [most, reference, candidate] = [0n, 0n, 0n];
@@ -239,7 +241,7 @@ function group(title: string, keyed: Array<[string, RouteRequestRow]>, quarantin
     if (key === quarantined) {
       row.quarantine = quarantine;
     }
-    most = [most, row.reference, row.candidate].reduce((a, b) => (b > a ? b : a));
+    most = largest([most, row.reference, row.candidate]);
     reference += row.reference;
     candidate += row.candidate;
     return row;
@@ -265,6 +267,17 @@ function requestRows(protocol: string, counted: RouteRequests): Array<[string, R
   return rows;
 }
 
+/** Returns the largest count, or zero for none; Math.max does not take bigints. */
+export function largest(counts: bigint[]): bigint {
+  let most = 0n;
+  for (const count of counts) {
+    if (count > most) {
+      most = count;
+    }
+  }
+  return most;
+}
+
 function rowKey(protocol: string, route: string): string {
   return `${protocol}\u0000${route}`;
 }
@@ -288,7 +301,11 @@ function hostOf(protocol: string, route: string): string {
 export function uptime(duration: Duration | undefined): string {
   let seconds = Number(duration?.seconds ?? 0n);
   const parts: string[] = [];
-  for (const [unit, size] of [["d", 86400], ["h", 3600], ["m", 60]] as const) {
+  for (const [unit, size] of [
+    ["d", 86400],
+    ["h", 3600],
+    ["m", 60],
+  ] as const) {
     if (seconds >= size || parts.length > 0) {
       parts.push(`${Math.floor(seconds / size)}${unit}`);
       seconds %= size;
@@ -303,5 +320,7 @@ export function utc(timestamp: Timestamp | undefined): string {
   if (timestamp === undefined) {
     return "unknown time";
   }
-  return timestampDate(timestamp).toISOString().replace(/\.\d+Z$/, "Z");
+  return timestampDate(timestamp)
+    .toISOString()
+    .replace(/\.\d+Z$/, "Z");
 }

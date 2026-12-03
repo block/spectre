@@ -1,16 +1,23 @@
 import { useEffect, useState } from "react";
 
-import { type Divergence, Direction, type ListDivergencesResponse, type Quarantine, type State } from "./gen/spectre/v1/spectre_pb";
+import {
+  Direction,
+  type Divergence,
+  type ListDivergencesResponse,
+  type Quarantine,
+  type State,
+} from "./gen/spectre/v1/spectre_pb";
 import {
   currentQuarantines,
   differenceLine,
   directionName,
-  earlierDivergences,
   type EnvironmentView,
+  earlierDivergences,
   environments,
   type Health,
   health,
   kindName,
+  largest,
   mirrorRequests,
   type RequestGroup,
   summary,
@@ -150,12 +157,21 @@ function Requests({ state }: { state: State }) {
       <GroupChart group={ingress} heading="Ingress" stopped={stopped} />
       {egress.length === 0 ? (
         <GroupChart
-          group={{ title: "egress", rows: [], quarantine: quarantine(Direction.EGRESS), most: 0n, reference: 0n, candidate: 0n }}
+          group={{
+            title: "egress",
+            rows: [],
+            quarantine: quarantine(Direction.EGRESS),
+            most: 0n,
+            reference: 0n,
+            candidate: 0n,
+          }}
           heading="Egress"
           stopped={stopped}
         />
       ) : (
-        egress.map((target) => <GroupChart key={target.title} group={target} heading={`Egress · ${target.title}`} stopped={stopped} />)
+        egress.map((target) => (
+          <GroupChart key={target.title} group={target} heading={`Egress · ${target.title}`} stopped={stopped} />
+        ))
       )}
     </div>
   );
@@ -181,14 +197,25 @@ function FlowDiagram({ ingress, egress, ingressQuarantine, egressQuarantine, sto
   const [upper, lower] = [middle - 65, middle + 65];
   const egressReference = egress.reduce((sum, group) => sum + group.reference, 0n);
   const egressCandidate = egress.reduce((sum, group) => sum + group.candidate, 0n);
-  const most = [ingress.reference, ingress.candidate, egressReference, egressCandidate].reduce((a, b) => (b > a ? b : a));
+  const most = largest([ingress.reference, ingress.candidate, egressReference, egressCandidate]);
   const [inX, outX] = [column[1] + node.width, column[3]];
   const [serviceLeft, serviceRight] = [column[2], column[2] + node.width];
   const targetY = (index: number) => middle + (index - (egress.length - 1) / 2) * target.gap;
   return (
-    <svg className="flow" viewBox={`0 0 ${column[4] + target.width} ${height}`} role="img" aria-label={flowLabel(ingress, egress)}>
+    <svg
+      className="flow"
+      viewBox={`0 0 ${column[4] + target.width} ${height}`}
+      role="img"
+      aria-label={flowLabel(ingress, egress)}
+    >
       <Edge path={`M${node.width},${middle} H${column[1]}`} />
-      <Edge path={curve(inX, middle - 8, serviceLeft, upper)} side="reference" what="ingress" count={ingress.reference} most={most} />
+      <Edge
+        path={curve(inX, middle - 8, serviceLeft, upper)}
+        side="reference"
+        what="ingress"
+        count={ingress.reference}
+        most={most}
+      />
       <Edge
         path={curve(inX, middle + 8, serviceLeft, lower)}
         side="candidate"
@@ -197,7 +224,13 @@ function FlowDiagram({ ingress, egress, ingressQuarantine, egressQuarantine, sto
         most={most}
         stopped={stopped}
       />
-      <Edge path={curve(serviceRight, upper, outX, middle - 8)} side="reference" what="egress" count={egressReference} most={most} />
+      <Edge
+        path={curve(serviceRight, upper, outX, middle - 8)}
+        side="reference"
+        what="egress"
+        count={egressReference}
+        most={most}
+      />
       <Edge
         path={curve(serviceRight, lower, outX, middle + 8)}
         side="candidate"
@@ -263,7 +296,9 @@ function Edge({ path, side, what, count = 0n, most = 0n, stopped = false }: Edge
       <title>{title}</title>
       <path className="edge-hit" d={path} />
       <path className={`edge ${side}`} d={path} style={{ strokeWidth: width }} />
-      {count > 0n && <circle key={count.toString()} className="pulse" r={4} style={{ offsetPath: `path("${path}")` }} />}
+      {count > 0n && (
+        <circle key={count.toString()} className="pulse" r={4} style={{ offsetPath: `path("${path}")` }} />
+      )}
       <text className="edge-label" x={label.x} y={label.y} textAnchor="middle">
         {stopped ? `${count.toLocaleString()} · stopped` : count.toLocaleString()}
       </text>
@@ -390,7 +425,15 @@ function EarlierDivergence({ divergence, reporting }: { divergence: Divergence; 
   return <QuarantineBlock quarantine={divergence.quarantine} tone="earlier" note={note} />;
 }
 
-function QuarantineBlock({ quarantine, tone, note }: { quarantine: Quarantine; tone: "current" | "earlier"; note?: string }) {
+function QuarantineBlock({
+  quarantine,
+  tone,
+  note,
+}: {
+  quarantine: Quarantine;
+  tone: "current" | "earlier";
+  note?: string;
+}) {
   const traffic = quarantine.traffic;
   return (
     <div className={`quarantine ${tone}`}>

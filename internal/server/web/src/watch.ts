@@ -2,7 +2,11 @@ import { create } from "@bufbuild/protobuf";
 import { ConnectError, createClient } from "@connectrpc/connect";
 import { createConnectTransport } from "@connectrpc/connect-web";
 
-import { type ListDivergencesResponse, ListDivergencesResponseSchema, SpectreService } from "./gen/spectre/v1/spectre_pb";
+import {
+  type ListDivergencesResponse,
+  ListDivergencesResponseSchema,
+  SpectreService,
+} from "./gen/spectre/v1/spectre_pb";
 
 export type Connection = { state: "connecting" } | { state: "live" } | { state: "reconnecting"; reason: string };
 

@@ -76,6 +76,22 @@ test-web = pnpm.test {
   dir = "internal/server/web"
   depends_on = [web-proto]
 }
+
+# Biome reads its configuration from the frontend's directory, so it runs there.
+let web-sources = ["internal/server/web/biome.json", "internal/server/web/*.{html,json,ts}", "internal/server/web/src/**", "bin/biome"]
+fmt-web = exec {
+  command = "cd internal/server/web && biome check --write --linter-enabled=false ."
+  inputs = web-sources
+}
+lint-web = exec.test {
+  command = "cd internal/server/web && biome check --error-on-warnings ."
+  inputs = web-sources
+}
+lint-web-types = pnpm.test {
+  dir = "internal/server/web"
+  script = "typecheck"
+  depends_on = [web-proto]
+}
 test-launcher = exec.test {
   command = "spectre.test.sh"
   inputs = ["scripts/spectre", "scripts/spectre.test.sh"]
@@ -236,7 +252,7 @@ group publish-container(registry : string, image-tag : string, version : string)
 group test = [test-go, test-web, test-launcher, test-release-version, test-container-images, test-tsk]
 
 # Lint everything
-group lint = [lint-go-modules, lint-tsk, lint-proto, lint-actions, lint-action-pins, lint-dockerfile, lint-release, lint-scripts, fmt-check-go]
+group lint = [lint-go-modules, lint-tsk, lint-proto, lint-actions, lint-action-pins, lint-dockerfile, lint-release, lint-scripts, fmt-check-go, lint-web, lint-web-types]
 
 # Format everything
-group fmt = [fmt-go, fmt-action-pins, fmt-toml, fmt-tsk]
+group fmt = [fmt-go, fmt-action-pins, fmt-toml, fmt-tsk, fmt-web]

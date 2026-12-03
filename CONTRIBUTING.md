@@ -20,7 +20,9 @@ The SPECTRE server's web frontend is a React and TypeScript app in
 `internal/server/web`. `bit web` builds it into `internal/server/web/dist/site`,
 which the `spectre` binary embeds. `bit spectre-bin`, the container images, and
 releases build it first. A binary built without it serves a notice instead of
-the page. `bit test-web` runs its tests.
+the page. `bit test-web` runs its tests. `bit fmt` formats it with
+[Biome](https://biomejs.dev), configured in `internal/server/web/biome.json`, and
+`bit lint` checks it with Biome and the TypeScript compiler.
 
 Its protocol bindings in `src/gen` are generated, not checked in. `bit web` and
 `bit test-web` generate them, and `bit web-proto` generates them on their own.

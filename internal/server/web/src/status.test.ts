@@ -69,12 +69,22 @@ test("earlierDivergences leaves out the reporting mirror's own quarantines", () 
     quarantine: { ...ingress, since: create(TimestampSchema, { seconds: since.seconds - 60n }) },
   });
   const state = create(StateSchema, { quarantines: [ingress] });
-  expect(earlierDivergences({ service: "users", environment: "production", state, divergences: [current, earlier] })).toEqual([earlier]);
+  expect(
+    earlierDivergences({ service: "users", environment: "production", state, divergences: [current, earlier] }),
+  ).toEqual([earlier]);
 });
 
 test.each([
-  { name: "Changed", difference: { path: "$.name", change: Difference_Change.CHANGED, count: 1 }, expected: "~ $.name" },
-  { name: "Missing", difference: { path: "$.emails[*]", change: Difference_Change.MISSING, count: 2 }, expected: "- $.emails[*] ×2" },
+  {
+    name: "Changed",
+    difference: { path: "$.name", change: Difference_Change.CHANGED, count: 1 },
+    expected: "~ $.name",
+  },
+  {
+    name: "Missing",
+    difference: { path: "$.emails[*]", change: Difference_Change.MISSING, count: 2 },
+    expected: "- $.emails[*] ×2",
+  },
   {
     name: "Retyped",
     difference: {
@@ -88,7 +98,12 @@ test.each([
   },
   {
     name: "Status",
-    difference: { path: "$status", change: Difference_Change.CHANGED, statuses: { reference: "200", candidate: "500" }, count: 1 },
+    difference: {
+      path: "$status",
+      change: Difference_Change.CHANGED,
+      statuses: { reference: "200", candidate: "500" },
+      count: 1,
+    },
     expected: "~ $status 200 → 500",
   },
 ])("differenceLine $name", ({ difference, expected }) => {
@@ -128,7 +143,10 @@ describe("mirrorRequests", () => {
       requests: {
         ingress: {
           http: {
-            routes: { "GET /v1/users": { reference: 5n, candidate: 3n }, "DELETE /v1/users": { reference: 1n, candidate: 1n } },
+            routes: {
+              "GET /v1/users": { reference: 5n, candidate: 3n },
+              "DELETE /v1/users": { reference: 1n, candidate: 1n },
+            },
             other: { reference: 2n },
           },
         },
@@ -180,7 +198,14 @@ describe("mirrorRequests", () => {
           most: 4n,
           reference: 4n,
           candidate: 4n,
-          rows: [{ route: "GET forecasts.example/v1/forecasts/{location}", reference: 4n, candidate: 4n, quarantine: egress }],
+          rows: [
+            {
+              route: "GET forecasts.example/v1/forecasts/{location}",
+              reference: 4n,
+              candidate: 4n,
+              quarantine: egress,
+            },
+          ],
         },
         {
           title: "mysql",
