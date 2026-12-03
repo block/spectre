@@ -48,7 +48,7 @@ func TestDecodesSuccessfulSourceResponses(t *testing.T) {
 
 func TestEncodesAnswers(t *testing.T) {
 	decoder := newRawDecoder(t)
-	loaded, err := schema.New([]*schema.ObjectType{{Name: "raw.Item", Fields: []schema.Field{{Name: "id", Type: schema.StringType{}}}}}, nil)
+	loaded, err := schema.New([]*schema.ObjectType{{Name: "raw.Item", Fields: []schema.Field{{Name: "id", Type: schema.StringType{}}}}}, nil, nil)
 	assert.NoError(t, err)
 	itemType, err := loaded.Type("raw.Item")
 	assert.NoError(t, err)

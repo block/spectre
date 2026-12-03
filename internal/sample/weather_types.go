@@ -88,6 +88,14 @@ type GetStatusResponse struct {
 	Message  Option[string] `json:"message,omitzero"`
 }
 
+// GetDivergeResponse carries a value no two responses share.
+type GetDivergeResponse struct {
+	Nonce string `json:"nonce"`
+}
+
+// GetDivergeMySQLResponse is empty, so the reference and candidate answer alike.
+type GetDivergeMySQLResponse struct{}
+
 // FetchForecastResponse holds a provider forecast or an error message.
 type FetchForecastResponse struct {
 	Forecast Option[Forecast] `json:"forecast,omitzero"`

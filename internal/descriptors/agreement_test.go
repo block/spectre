@@ -134,7 +134,7 @@ func TestAgreementRejectsMismatchedFields(t *testing.T) {
 					test.mutate(&declared.Fields[index], byName)
 				}
 			}
-			modified, err := schema.New(types, loaded.Methods())
+			modified, err := schema.New(types, nil, loaded.Methods())
 			assert.NoError(t, err)
 			err = descriptors.CheckAgreement(registry, modified)
 			assert.Error(t, err)
@@ -158,7 +158,7 @@ func TestAgreementRejectsMissingAndExtraFields(t *testing.T) {
 		"Extra":   {fields: []schema.Field{{Name: "id", Type: schema.StringType{}}, {Name: "extra", Type: schema.StringType{}}}, message: `field "extra" is not in the protobuf message`},
 	} {
 		t.Run(name, func(t *testing.T) {
-			loaded, err := schema.New([]*schema.ObjectType{{Name: "example.Payload", Fields: test.fields}}, nil)
+			loaded, err := schema.New([]*schema.ObjectType{{Name: "example.Payload", Fields: test.fields}}, nil, nil)
 			assert.NoError(t, err)
 			err = descriptors.CheckAgreement(registry, loaded)
 			assert.Error(t, err)
@@ -189,7 +189,7 @@ func TestAgreementAcceptsEquivalentEnumUnion(t *testing.T) {
 			}
 		}
 	}
-	modified, err := schema.New(types, loaded.Methods())
+	modified, err := schema.New(types, nil, loaded.Methods())
 	assert.NoError(t, err)
 	registry, err := descriptors.NewRegistry(set)
 	assert.NoError(t, err)
@@ -269,7 +269,14 @@ func retarget(declared schema.Type, clones map[schema.TypeRef]*schema.ObjectType
 		return schema.MapType{Element: retarget(declared.Element, clones)}
 	case schema.NullableType:
 		return schema.NullableType{Type: retarget(declared.Type, clones)}
-	case schema.StringType, schema.NumberType, schema.BooleanType, schema.EnumType, schema.UnknownType:
+	case *schema.UnionType:
+		members := make([]*schema.ObjectType, len(declared.Members))
+		for index, member := range declared.Members {
+			members[index] = clones[member.Name]
+		}
+		return &schema.UnionType{Name: declared.Name, Discriminant: declared.Discriminant, Members: members}
+	case schema.StringType, schema.NumberType, schema.BigIntType, schema.BooleanType, schema.EnumType, schema.UnknownType,
+		schema.UnionMemberType:
 	}
 	return declared
 }

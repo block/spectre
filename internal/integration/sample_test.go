@@ -3,6 +3,7 @@
 package integration_test
 
 import (
+	"encoding/hex"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,6 +16,9 @@ import (
 	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/integration/it"
+	"github.com/block/spectre/internal/model"
+	httpscript "github.com/block/spectre/internal/protocols/http/script"
+	"github.com/block/spectre/internal/protocols/mysql/scripted"
 	"github.com/block/spectre/internal/sample"
 	samplepb "github.com/block/spectre/internal/sample/pb"
 	"github.com/block/spectre/internal/sample/pb/samplepbconnect"
@@ -55,7 +59,70 @@ func sampleService(variations ...variation) it.Service {
 		backend.HTTP.HandleFunc("GET /api/v1/forecast", weather.GetForecast)
 		backend.HTTP.HandleFunc("GET /v2/forecast", weather.GetForecastV2)
 		backend.HTTP.HandleFunc("GET /_status", weather.GetStatus)
+		backend.HTTP.HandleFunc("GET /_diverge", weather.GetDiverge)
 	}
+}
+
+// sampleMySQLService serves the sample's users from the mirror's database.
+func sampleMySQLService() it.Service {
+	return func(t *testing.T, backend it.Backend) {
+		t.Helper()
+		database := backend.MySQL.MustGet()
+		samplepbconnect.RegisterUserServiceHandler(backend.GRPC, sample.NewMySQL(database))
+		backend.HTTP.HandleFunc("GET /_diverge/mysql", sample.MySQLDiverge(database))
+	}
+}
+
+// sampleUsersSeed returns the statements of the sample's seed script, with the users
+// written into them instead of read from the server's files.
+func sampleUsersSeed(t *testing.T) []string {
+	t.Helper()
+	script := string(rewrite(t, testdata(t, "users.sql"),
+		"LOAD_FILE('/var/lib/mysql-files/users.json')", "X'"+hex.EncodeToString(testdata(t, "users.json"))+"'"))
+	statements := []string{}
+	for statement := range strings.SplitSeq(script, ";") {
+		if statement = strings.TrimSpace(statement); statement != "" {
+			statements = append(statements, statement)
+		}
+	}
+	return statements
+}
+
+func TestSampleUsersFromMySQLPairEachStatement(t *testing.T) {
+	m := it.Start(t,
+		it.ScriptsDir("../sample/scripts"),
+		it.MySQL(sampleUsersSeed(t)...),
+		it.Reference(sampleMySQLService()),
+		it.Candidate(sampleMySQLService()),
+	)
+
+	listUserOne(t, m)
+	m.ExpectCalls(it.Calls{"POST " + listUsersPath: 1})
+	// The candidate read the users from the reference's reply. The digest reads data as a keyword.
+	m.MySQL().ExpectStatements(map[string]uint64{"SELECT DATA FROM `users` ORDER BY `position`": 1})
+}
+
+func TestMySQLDivergeQuarantinesCandidateEgressAndIngress(t *testing.T) {
+	m := it.Start(t,
+		it.ScriptsDir("../sample/scripts"),
+		it.MySQL(sampleUsersSeed(t)...),
+		it.Reference(sampleMySQLService()),
+		it.Candidate(sampleMySQLService()),
+	)
+
+	m.Ingress.Get("/_diverge/mysql").ExpectStatus(http.StatusOK)
+	m.ExpectQuarantine(model.QuarantineReason{
+		Kind:        model.QuarantineDivergent,
+		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+		Differences: []model.Difference{{Path: "$.key.statement", Change: model.ChangeChanged, Count: 1}},
+	})
+	m.ExpectQuarantine(model.QuarantineReason{
+		Kind:    model.QuarantineDivergent,
+		Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: httpscript.Protocol, Route: "GET /_diverge/mysql"}),
+		Differences: []model.Difference{{
+			Path: "$status", Change: model.ChangeChanged, Statuses: Some(model.Statuses{Reference: "200", Candidate: "502"}), Count: 1,
+		}},
+	})
 }
 
 // reorderedRoles swaps user-1's roles.

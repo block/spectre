@@ -373,7 +373,7 @@ func TestDeclarationsRejectUnsupportedWellKnownReferences(t *testing.T) {
 			assert.Equal(t, map[string]string(nil), generated)
 			registry, err := descriptors.NewRegistry(set)
 			assert.NoError(t, err)
-			loaded, err := schema.New(nil, nil)
+			loaded, err := schema.New(nil, nil, nil)
 			assert.NoError(t, err)
 			err = descriptors.CheckAgreement(registry, loaded)
 			assert.Error(t, err)

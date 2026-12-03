@@ -2,9 +2,11 @@ package mysql
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"maps"
 	"net"
 	"os"
 	"slices"
@@ -18,7 +20,7 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/server"
 	"github.com/pingcap/tidb/pkg/parser/charset"
-	"go.jetify.com/typeid"
+	parsermysql "github.com/pingcap/tidb/pkg/parser/mysql"
 
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/httpservice/health"
@@ -28,12 +30,16 @@ import (
 	"github.com/block/spectre/internal/protocols/mysql/exact"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
+	"github.com/block/spectre/internal/protocols/mysql/session"
 	"github.com/block/spectre/internal/proxy"
 	"github.com/block/spectre/internal/schema"
 )
 
 // dialTimeout limits connecting to the database when a reference connection authenticates.
 const dialTimeout = 10 * time.Second
+
+// factsLifetime is how long connections start from facts read from the database, which others may change.
+const factsLifetime = time.Minute
 
 // fallbackVersion is the MySQL version the proxy reports while it cannot reach the database.
 const fallbackVersion = "8.0.0"
@@ -58,11 +64,9 @@ type Server struct {
 	parser     *normaliser.Parser
 	// schema types the pairings egress hashes.
 	schema *schema.Schema
-	// scope pairs every unit with every other, because statements carry no request ID.
-	scope engine.RequestID
-	// version is the database's version once the proxy has connected to it.
-	versionMu sync.Mutex
-	version   Option[string]
+	// facts are what the proxy last read from the database, until they expire or are forgotten.
+	factsMu sync.Mutex
+	facts   Option[upstreamFacts]
 }
 
 // New returns a MySQL proxy that pairs the units of statements on the egress side, as the replacements
@@ -85,10 +89,7 @@ func New(config Config, handle scripted.Handle, runtime protocols.Runtime, side 
 	if err != nil {
 		return nil, errors.Wrap(err, "configure MySQL statement replacements")
 	}
-	scope, err := typeid.New[engine.RequestID]()
-	if err != nil {
-		return nil, errors.Wrap(err, "name the pairing scope")
-	}
+	parser := normaliser.NewParser()
 	return &Server{
 		upstream:     config.Upstream,
 		user:         config.UpstreamUser,
@@ -96,14 +97,13 @@ func New(config Config, handle scripted.Handle, runtime protocols.Runtime, side 
 		upstreamTLS:  upstreamTLS,
 		candidates:   side.Candidates,
 		health:       side.Health,
-		threads:      newThreads(),
+		threads:      newThreads(parser),
 		reference:    side.Reference,
 		candidate:    side.Candidate,
 		budget:       proxy.NewBudget(config.SavedRepliesBytes),
 		normaliser:   statements,
-		parser:       normaliser.NewParser(),
+		parser:       parser,
 		schema:       runtime.Schema,
-		scope:        scope,
 	}, nil
 }
 
@@ -165,7 +165,8 @@ func (s *Server) accept(ctx context.Context, listener net.Listener, connections 
 func (s *Server) serveReference(ctx context.Context, conn net.Conn) {
 	from := bufio.NewReader(conn)
 	thread := s.threads.reserve()
-	asked, err := greet(conn, from, s.serverVersion(ctx), thread)
+	facts := s.upstreamFacts(ctx)
+	asked, err := greet(conn, from, facts.version, thread)
 	if err != nil {
 		if ctx.Err() == nil {
 			logger.FromContext(ctx).WarnContext(ctx, "MySQL reference handshake failed", "error", err)
@@ -186,14 +187,17 @@ func (s *Server) serveReference(ctx context.Context, conn net.Conn) {
 	}
 	release := s.threads.connect(thread, upstream.GetConnectionID())
 	defer release()
-	session := s.normaliser.NewSession()
+	normalising := s.normaliser.NewSession()
+	database := None[string]()
 	if asked.database != "" {
+		database = Some(asked.database)
 		// The database accepted the login's database, so it is the default.
-		if _, err := session.Reference(ctx, normaliser.UseDatabase{Name: asked.database}, normaliser.OK{}); err != nil {
+		if _, err := normalising.Reference(ctx, normaliser.UseDatabase{Name: asked.database}, normaliser.OK{}); err != nil {
 			logger.FromContext(ctx).WarnContext(ctx, "Reference database is not followed", "error", err)
 		}
 	}
-	relay(ctx, s.threads, newObserver(ctx, s, session, asked.capability), conn, from, upstream.Conn.Conn)
+	state := session.New(facts.defaults, asked.collation, database)
+	relay(ctx, s.threads, newObserver(ctx, s, normalising, state, asked.capability), conn, from, upstream.Conn.Conn)
 }
 
 // refusedConnection is the error a reference gets when the proxy cannot connect it:
@@ -271,46 +275,193 @@ func (s *Server) dial(ctx context.Context, database string, options ...client.Op
 	return upstream, errors.WithStack(err)
 }
 
-// serverVersion returns the database's version, which clients adapt their statements
-// to. It connects once to read it, and reports a fallback while it cannot.
-func (s *Server) serverVersion(ctx context.Context) string {
-	s.versionMu.Lock()
-	defer s.versionMu.Unlock()
-	if version, ok := s.version.Get(); ok {
-		return version
+// upstreamFacts are what the proxy reads from the database: its version, which clients adapt their
+// statements to, and the defaults that a connection's session starts from. A session keeps the defaults it started from.
+type upstreamFacts struct {
+	version  string
+	defaults session.Defaults
+	read     time.Time
+}
+
+// upstreamFacts returns what the proxy last read from the database, reading it again once it expires. While it
+// cannot read them, it reports a fallback version and defaults that leave every setting unknown.
+func (s *Server) upstreamFacts(ctx context.Context) upstreamFacts {
+	s.factsMu.Lock()
+	defer s.factsMu.Unlock()
+	if facts, ok := s.facts.Get(); ok && time.Since(facts.read) < factsLifetime {
+		return facts
 	}
 	upstream, err := s.dial(ctx, "")
 	if err != nil {
-		return fallbackVersion
+		return upstreamFacts{version: fallbackVersion, defaults: session.UnreadDefaults()}
 	}
 	defer upstream.Close()
-	s.version = Some(upstream.GetServerVersion())
-	return upstream.GetServerVersion()
+	defaults, err := readDefaults(upstream)
+	if err != nil {
+		logger.FromContext(ctx).WarnContext(ctx, "MySQL session defaults are not read", "error", err)
+		return upstreamFacts{version: upstream.GetServerVersion(), defaults: session.UnreadDefaults()}
+	}
+	facts := upstreamFacts{version: upstream.GetServerVersion(), defaults: defaults, read: time.Now()}
+	s.facts = Some(facts)
+	return facts
+}
+
+// forgetFacts makes the next connection read the database's facts again, after a reference changed them.
+func (s *Server) forgetFacts() {
+	s.factsMu.Lock()
+	defer s.factsMu.Unlock()
+	s.facts = None[upstreamFacts]()
+}
+
+// readDefaults reads a fresh session's settings from the database, how reads of every setting describe it,
+// and each database's character set.
+func readDefaults(upstream *client.Conn) (session.Defaults, error) {
+	sessionQuery, globalQuery := session.DefaultsQueries()
+	nameAndValue := func(result *mysql.Result, row int) (string, Option[string], error) {
+		return textPair(result, row, 0, 1)
+	}
+	sessionRows, err := queried(upstream, sessionQuery, nameAndValue)
+	if err != nil {
+		return session.Defaults{}, err
+	}
+	globalRows, err := queried(upstream, globalQuery, nameAndValue)
+	if err != nil {
+		return session.Defaults{}, err
+	}
+	read := session.Read{Session: sessionRows, Global: globalRows}
+	read.Variables, err = readVariables(upstream, slices.Collect(maps.Keys(sessionRows)))
+	if err != nil {
+		return session.Defaults{}, err
+	}
+	read.Schemas, err = queried(upstream, session.SchemasQuery(), func(result *mysql.Result, row int) (string, session.Schema, error) {
+		name, characterSet, nameErr := textPair(result, row, 0, 1)
+		collation, collationErr := result.GetString(row, 2)
+		if err := errors.Join(nameErr, collationErr); err != nil {
+			return "", session.Schema{}, errors.WithStack(err)
+		}
+		return name, session.Schema{CharacterSet: characterSet.Default(""), Collation: strings.Clone(collation)}, nil
+	})
+	if err != nil {
+		return session.Defaults{}, err
+	}
+	read.Collations, err = queried(upstream, session.CollationsQuery(), collationRow)
+	if err != nil {
+		return session.Defaults{}, err
+	}
+	return session.NewDefaults(read), nil
+}
+
+// collationRow reads a row of the statement from session.CollationsQuery.
+func collationRow(result *mysql.Result, row int) (string, session.Collation, error) {
+	name, nameErr := result.GetString(row, 0)
+	characterSet, characterSetErr := result.GetString(row, 1)
+	id, idErr := result.GetUint(row, 2)
+	isDefault, defaultErr := result.GetInt(row, 3)
+	width, widthErr := result.GetUint(row, 4)
+	if err := errors.Join(nameErr, characterSetErr, idErr, defaultErr, widthErr); err != nil {
+		return "", session.Collation{}, errors.WithStack(err)
+	}
+	return strings.Clone(name), session.Collation{
+		ID: uint16(id), CharacterSet: strings.Clone(characterSet), Default: isDefault == 1, Width: uint32(width), //nolint:gosec // IDs and widths are small.
+	}, nil
+}
+
+// readVariables reads every named setting in one row, as a client reads them, with the columns that describe them.
+func readVariables(upstream *client.Conn, names []string) (map[string]session.Variable, error) {
+	query, read := session.VariablesQuery(names)
+	result, err := upstream.Execute(query)
+	if err != nil {
+		return nil, errors.Wrap(err, "read settings")
+	}
+	defer result.Close()
+	if result.RowNumber() != 1 || len(result.Fields) != len(read) {
+		return nil, errors.New("read settings: the reply is not one row of the settings")
+	}
+	variables := make(map[string]session.Variable, len(read))
+	for index, name := range read {
+		text, err := result.GetString(0, index)
+		null, nullErr := result.IsNull(0, index)
+		if err := errors.Join(err, nullErr); err != nil {
+			return nil, errors.Wrap(err, "read settings")
+		}
+		value := Some(strings.Clone(text))
+		if null {
+			value = None[string]()
+		}
+		variables[name] = session.Variable{Column: columnOf(result.Fields[index]), Value: value}
+	}
+	return variables, nil
+}
+
+// queried runs a statement and keys each of its rows by what read returns.
+func queried[V any](upstream *client.Conn, query string, read func(result *mysql.Result, row int) (string, V, error)) (map[string]V, error) {
+	result, err := upstream.Execute(query)
+	if err != nil {
+		return nil, errors.Wrap(err, "read session defaults")
+	}
+	defer result.Close()
+	rows := map[string]V{}
+	for row := range result.RowNumber() {
+		key, value, err := read(result, row)
+		if err != nil {
+			return nil, errors.Wrap(err, "read session defaults")
+		}
+		rows[key] = value
+	}
+	return rows, nil
+}
+
+// textPair returns the text of two columns of a row, the second of which may be NULL. The strings share the
+// result's buffer, which Close returns for reuse, so they are copied.
+func textPair(result *mysql.Result, row, name, value int) (string, Option[string], error) {
+	key, keyErr := result.GetString(row, name)
+	text, textErr := result.GetString(row, value)
+	null, nullErr := result.IsNull(row, value)
+	if err := errors.Join(keyErr, textErr, nullErr); err != nil {
+		return "", None[string](), errors.WithStack(err)
+	}
+	if null {
+		return strings.Clone(key), None[string](), nil
+	}
+	return strings.Clone(key), Some(strings.Clone(text)), nil
 }
 
 // serveCandidate answers a candidate connection without a database. It accepts any
 // credentials, and reports the version the reference sees.
 func (s *Server) serveCandidate(ctx context.Context, conn net.Conn) {
-	wire := server.NewServerWithAuth(s.serverVersion(ctx), mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil, acceptAny{})
-	s.serve(ctx, conn, wire, anyUser{}, newCandidateConn(ctx, s, s.normaliser.NewSession()))
-}
-
-// serve runs the wire protocol on a connection until it closes.
-func (s *Server) serve(ctx context.Context, conn net.Conn, wireServer *server.Server, users server.AuthenticationHandler,
-	handler server.Handler,
-) {
-	wire, err := wireServer.NewCustomizedConn(conn, users, handler)
+	facts := s.upstreamFacts(ctx)
+	wireServer := server.NewServerWithAuth(facts.version, mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil, acceptAny{})
+	candidate := newCandidateConn(ctx, s, s.normaliser.NewSession())
+	wire, err := wireServer.NewCustomizedConn(newMultiStatementHandshake(conn), anyUser{}, candidate)
 	if err != nil {
 		if ctx.Err() == nil {
 			logger.FromContext(ctx).WarnContext(ctx, "MySQL handshake failed", "error", err)
 		}
 		return
 	}
-	for ctx.Err() == nil && !wire.Closed() {
-		if err := wire.HandleCommand(); err != nil {
-			return
+	candidate.serve(wire, facts.defaults)
+}
+
+// multiStatementHandshake advertises CLIENT_MULTI_STATEMENTS in the handshake, its connection's
+// first write, as the wire library offers no way to. Drivers send several statements only if offered.
+type multiStatementHandshake struct {
+	net.Conn
+	written bool
+}
+
+func newMultiStatementHandshake(conn net.Conn) *multiStatementHandshake {
+	return &multiStatementHandshake{Conn: conn}
+}
+
+func (c *multiStatementHandshake) Write(data []byte) (n int, err error) {
+	if !c.written {
+		c.written = true
+		// The flag is bit 16, in the upper capability bytes 19 bytes past the server version's end.
+		if end := bytes.IndexByte(data[5:], 0); end >= 0 && 5+end+19 < len(data) {
+			data[5+end+19] |= byte(mysql.CLIENT_MULTI_STATEMENTS >> 16)
 		}
 	}
+	return errors.WithStack2(c.Conn.Write(data))
 }
 
 // offering reports whether the candidate still takes units, so reference replies
@@ -319,12 +470,30 @@ func (s *Server) offering() bool {
 	return !s.candidates.QuarantineStatus().Ok()
 }
 
-// command is what a normaliser sees of a text statement or database selection.
-func (s *Server) command(code byte, text string) normaliser.Command { //nolint:ireturn // Commands are a sum type.
+// commands is what a normaliser sees of a database selection, or of each statement of a text command, read
+// under the session's SQL mode.
+func (s *Server) commands(code byte, text string, mode parsermysql.SQLMode) []normaliser.Command {
 	if code == mysql.COM_INIT_DB {
-		return normaliser.UseDatabase{Name: text}
+		return []normaliser.Command{normaliser.UseDatabase{Name: text}}
 	}
-	return s.parser.Parse(text)
+	return s.parser.ParseInMode(text, mode)
+}
+
+// eachStatement runs the commands of a text in turn until run returns false. The database reads each
+// statement only once those before it ran, so one that changes the SQL mode changes how the rest read.
+func (s *Server) eachStatement(sessionMode func() parsermysql.SQLMode, text string, commands []normaliser.Command,
+	run func(index int, command normaliser.Command) (more bool),
+) {
+	for index := 0; index < len(commands); index++ {
+		mode := sessionMode()
+		if !run(index, commands[index]) {
+			return
+		}
+		if changed := sessionMode(); changed != mode && index+1 < len(commands) {
+			remaining := s.parser.Remaining(text, commands, index+1, changed)
+			commands = append(slices.Clip(commands[:index+1]), remaining...)
+		}
+	}
 }
 
 // reserve claims size bytes of the saved replies budget, and reports whether they fit.
@@ -344,13 +513,18 @@ func (s *Server) offer(ctx context.Context, units []scopedUnit) {
 		return
 	}
 	for _, unit := range units {
+		requestID, ok := unit.requestID.Get()
+		if !ok {
+			// The observer quarantines the candidate for units of no request instead of offering them.
+			continue
+		}
 		saved, reserved := reserveReply(s.budget, unit.Reply)
 		if !reserved {
 			s.exceed(ctx, []scopedUnit{unit})
 			return
 		}
 		saved.name(unit.names)
-		decision, err := s.reference.ProcessRequest(ctx, Some(s.scope), unit.Route, None[string](), s.request(unit.pairing))
+		decision, err := s.reference.ProcessRequest(ctx, Some(requestID), unit.Route, None[string](), s.request(unit.pairing))
 		forward, ok := decision.(engine.DecisionForward)
 		if err != nil || !ok {
 			saved.Release()
@@ -382,10 +556,12 @@ func (s *Server) admit(ctx context.Context, stop context.CancelFunc) (finish fun
 	return func() { s.candidates.Finish(run) }, true
 }
 
-// claim waits for the reply of an equivalent reference unit, and keeps it in claimed
-// until released. The engine quarantines the candidate when there is none.
-func (s *Server) claim(ctx context.Context, claimed *[]*savedReply, route model.Route, by pairing) (*savedReply, error) {
-	decision, err := s.candidate.ProcessRequest(ctx, Some(s.scope), route, None[string](), s.request(by))
+// claim waits for the reply of an equivalent reference unit of the same request, and keeps it in
+// claimed until released. The engine quarantines the candidate when there is none, or no request.
+func (s *Server) claim(ctx context.Context, claimed *[]*savedReply, requestID Option[engine.RequestID], route model.Route,
+	by pairing,
+) (*savedReply, error) {
+	decision, err := s.candidate.ProcessRequest(ctx, requestID, route, None[string](), s.request(by))
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -412,6 +588,15 @@ func (s *Server) unable(ctx context.Context, route model.Route, reason string) {
 		Kind:    model.QuarantineUnable,
 		Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: route}),
 		Detail:  reason,
+	})
+}
+
+// unpaired quarantines the candidate for a statement that names no valid request.
+func (s *Server) unpaired(ctx context.Context, route model.Route, err error) {
+	s.candidates.Quarantine(ctx, model.QuarantineReason{
+		Kind:    model.QuarantinePairing,
+		Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: route}),
+		Detail:  err.Error(),
 	})
 }
 

@@ -2,6 +2,7 @@ package sample
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 
@@ -55,6 +56,12 @@ func (w *Weather) GetForecastV2(writer http.ResponseWriter, request *http.Reques
 		Forecast: forecast,
 		Alerts:   alerts,
 	})
+}
+
+// GetDiverge serves GET /_diverge with a random nonce. A reference and candidate
+// never answer alike, so one request quarantines the candidate of any mirror.
+func (w *Weather) GetDiverge(writer http.ResponseWriter, _ *http.Request) {
+	writeJSON(writer, http.StatusOK, &GetDivergeResponse{Nonce: rand.Text()})
 }
 
 // GetStatus serves GET /_status.

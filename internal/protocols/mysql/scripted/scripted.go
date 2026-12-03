@@ -94,8 +94,8 @@ func (s *session) Reference(ctx context.Context, command normaliser.Command, rep
 			if !rule.replacement.Combines() && rule.sources[0].matches(matched.digest) {
 				return s.split(ctx, rule, matched.values, reply)
 			}
-			if found, named := patternOf(rule, matched.digest); named {
-				return []normaliser.Unit{{Route: route, Key: found.key(s.database, matched.values), Reply: reply}}, nil
+			if namesPattern(rule, matched.digest) {
+				return []normaliser.Unit{{Route: route, Key: keyOf(s.database, matched), Reply: reply}}, nil
 			}
 		}
 	}
@@ -141,8 +141,8 @@ func (s *session) Candidate(ctx context.Context, command normaliser.Command, cla
 			if rule.replacement.Combines() && rule.statements[0].matches(matched.digest) {
 				return s.combine(ctx, rule, matched.values, claim)
 			}
-			if found, named := patternOf(rule, matched.digest); named {
-				return errors.WithStack2(claim(ctx, route, found.key(s.database, matched.values)))
+			if namesPattern(rule, matched.digest) {
+				return errors.WithStack2(claim(ctx, route, keyOf(s.database, matched)))
 			}
 		}
 	}
@@ -191,32 +191,37 @@ func (s *session) combine(ctx context.Context, rule rule, values []normaliser.Va
 	return nil, normaliser.UnsupportedError{Route: route, Reason: err.Error()}
 }
 
-// patternOf returns the pattern of a rule, on either side, that a statement with the digest matches.
-func patternOf(rule rule, digest string) (pattern, bool) {
-	for _, named := range slices.Concat(rule.statements, rule.sources) {
-		if named.matches(digest) {
-			return named, true
-		}
-	}
-	return pattern{}, false
+// namesPattern reports whether a pattern of a rule, on either side, matches a statement with the digest.
+func namesPattern(rule rule, digest string) bool {
+	return slices.ContainsFunc(slices.Concat(rule.statements, rule.sources), func(named pattern) bool {
+		return named.matches(digest)
+	})
 }
 
-// matched is a single statement's pattern digest and its values.
+// matched is a single statement's pattern digest and its values. The digest ignores optimiser hints, so
+// pairedBy adds those that the parser left out of the statement's tree.
 type matched struct {
-	digest string
-	values []normaliser.Value
+	digest   string
+	pairedBy string
+	values   []normaliser.Value
 }
 
-// match reads a command that is one SELECT statement, which may match a pattern.
+// keyOf pairs a statement with the same statements of its pattern, in the same default database.
+func keyOf(database string, statement matched) normaliser.Key {
+	return normaliser.Key{Database: database, Pattern: statement.pairedBy, Values: statement.values}
+}
+
+// match reads a command that is a SELECT statement, which may match a pattern.
 func (s *session) match(command normaliser.Command) (matched, bool) {
 	query, ok := command.(normaliser.Query)
-	if !ok || len(query.Statements) != 1 || len(s.rules) == 0 {
+	if !ok || len(s.rules) == 0 {
 		return matched{}, false
 	}
-	if _, selects := query.Statements[0].(*ast.SelectStmt); !selects {
+	if _, selects := query.Statement.(*ast.SelectStmt); !selects {
 		return matched{}, false
 	}
-	return matched{digest: digest(query.SQL), values: valuesOf(query.Statements[0])}, true
+	text := digest(query.SQL)
+	return matched{digest: text, pairedBy: query.PairedBy(text), values: valuesOf(query.Statement)}, true
 }
 
 // rowlessError carries a claimed reply that has no rows for the script to combine.

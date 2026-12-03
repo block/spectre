@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +19,9 @@ import (
 	. "github.com/alecthomas/types/optional"
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-sql-driver/mysql"
+	"go.jetify.com/typeid"
 
+	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
 )
@@ -76,8 +79,9 @@ type Database struct {
 	Candidate *sql.DB
 	t         *testing.T
 	address   string
-	// referenceListen is where the reference reaches the proxy.
+	// referenceListen and candidateListen are where each service reaches the proxy.
 	referenceListen string
+	candidateListen string
 	// user is the test's own database user, which the proxy connects as with the
 	// password in passwordFile.
 	user         string
@@ -136,9 +140,9 @@ func authorities(t *testing.T) string {
 
 // connect opens the handles that reach the database through the proxy's listeners.
 func (d *Database) connect(reference, candidate net.Listener) []string {
-	d.referenceListen = reference.Addr().String()
+	d.referenceListen, d.candidateListen = reference.Addr().String(), candidate.Addr().String()
 	d.Reference = openMySQL(d.t, d.referenceListen, d.Name)
-	d.Candidate = openMySQL(d.t, candidate.Addr().String(), d.Name)
+	d.Candidate = openMySQL(d.t, d.candidateListen, d.Name)
 	d.SetProxyPassword(mysqlPassword)
 	return []string{
 		"--mysql-upstream=" + d.address,
@@ -191,6 +195,30 @@ func MySQLQuarantine(kind model.QuarantineKind, route string, detail string) mod
 	}
 }
 
+// InRequest tags statement with a mirrored request's ID in a comment, as services must.
+func InRequest(requestID engine.RequestID, statement string) string {
+	return statement + " /* " + requestID.String() + " */"
+}
+
+// InTestRequest tags statement with the ID of the one mirrored request that the test stands in for.
+func InTestRequest(statement string) string {
+	return InRequest(TestRequestID(), statement)
+}
+
+// RequestTagger tags statements with the request ID in a request's baggage, as services must.
+// A request whose baggage carries no valid one leaves its statements untagged.
+func RequestTagger(request *http.Request) func(statement string) string {
+	for _, line := range request.Header.Values("Baggage") {
+		for member := range strings.SplitSeq(line, ",") {
+			key, value, _ := strings.Cut(strings.TrimSpace(member), "=")
+			if id, err := typeid.Parse[engine.RequestID](value); key == engine.RequestIDKey && err == nil {
+				return func(statement string) string { return InRequest(id, statement) }
+			}
+		}
+	}
+	return func(statement string) string { return statement }
+}
+
 // SetProxyPassword writes the password that the proxy connects to the database with.
 func (d *Database) SetProxyPassword(password string) {
 	assert.NoError(d.t, os.WriteFile(d.passwordFile, []byte(password+"\n"), 0o600))
@@ -213,6 +241,15 @@ func (d *Database) OpenReference() *sql.DB {
 func (d *Database) ConnectReference(options ...client.Option) *client.Conn {
 	d.t.Helper()
 	conn, err := client.ConnectWithContext(d.t.Context(), d.referenceListen, "anyone", "anything", d.Name, waitTimeout, options...)
+	assert.NoError(d.t, err)
+	d.t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// ConnectCandidate opens a protocol connection to the proxy as the candidate. It is closed when the test ends.
+func (d *Database) ConnectCandidate(options ...client.Option) *client.Conn {
+	d.t.Helper()
+	conn, err := client.ConnectWithContext(d.t.Context(), d.candidateListen, "anyone", "anything", d.Name, waitTimeout, options...)
 	assert.NoError(d.t, err)
 	d.t.Cleanup(func() { _ = conn.Close() })
 	return conn
@@ -247,6 +284,8 @@ func openMySQLAs(t *testing.T, address, database, user, password string) *sql.DB
 	config := mysql.NewConfig()
 	config.User, config.Passwd, config.Net, config.Addr, config.DBName = user, password, "tcp", address, database
 	config.InterpolateParams = true
+	// Services may send several statements in one command.
+	config.MultiStatements = true
 	// The server requires TLS, which the proxy's local listeners do not offer.
 	config.TLSConfig = "preferred"
 	// The driver logs every failed attempt while the server starts.

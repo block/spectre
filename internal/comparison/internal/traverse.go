@@ -150,8 +150,15 @@ func findMessages(
 			for _, key := range objectKeys(payload, path) {
 				walk(declared.Element, path.appendField(key), true)
 			}
-		case schema.StringType, schema.NumberType, schema.BooleanType, schema.EnumType,
-			schema.UnknownType, schema.NullableType:
+		case *schema.UnionType:
+			// An absent union names no member, so no absent message is reported in it.
+			if object, isObject := payload.Value(path).object(); isObject {
+				if member, found := declared.MemberOf(object); found {
+					walk(member, path, true)
+				}
+			}
+		case schema.StringType, schema.NumberType, schema.BigIntType, schema.BooleanType, schema.EnumType,
+			schema.UnknownType, schema.NullableType, schema.UnionMemberType:
 			return
 		}
 	}

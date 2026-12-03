@@ -1,0 +1,163 @@
+package event
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/alecthomas/errors"
+	. "github.com/alecthomas/types/optional"
+	"go.jetify.com/typeid"
+
+	"github.com/block/spectre/internal/baggage"
+	"github.com/block/spectre/internal/engine"
+	"github.com/block/spectre/internal/logger"
+	"github.com/block/spectre/internal/model"
+	"github.com/block/spectre/internal/proxy"
+	"github.com/block/spectre/internal/schema"
+)
+
+// referenceService receives the reference's events and run results. The reference is
+// authoritative, so a problem the scripts cause only stops shadowing.
+type referenceService struct {
+	mapper *mapper
+	rules  rules
+	// migration maps each ingress[event] type to its node, when the mirror has a state.
+	migration Option[map[string]stateType]
+	// quarantiner quarantines on ingress, where handled events are shadowed.
+	quarantiner engine.Quarantiner
+	// recorder is egress's reference point, which records triggers.
+	recorder engine.Acceptor
+	// directions are both directions' candidate admission, either of which may quarantine.
+	directions []*proxy.Candidates
+	runs       *runs
+}
+
+func newReferenceService(
+	mapper *mapper, rules rules, migration Option[map[string]stateType], quarantiner engine.Quarantiner,
+	recorder engine.Acceptor, directions []*proxy.Candidates, runs *runs,
+) *referenceService {
+	return &referenceService{
+		mapper: mapper, rules: rules, migration: migration, quarantiner: quarantiner,
+		recorder: recorder, directions: directions, runs: runs,
+	}
+}
+
+func (r *referenceService) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /events", r.report)
+	mux.HandleFunc("POST /events/{run_id}/result", r.result)
+	mux.HandleFunc("GET /events", func(writer http.ResponseWriter, _ *http.Request) {
+		writeFailure(writer, http.StatusNotFound, "only the candidate receives runs")
+	})
+	return mux
+}
+
+// report starts a run for a handled event, and records a trigger in its request.
+func (r *referenceService) report(writer http.ResponseWriter, request *http.Request) {
+	ctx := request.Context()
+	report, payload, err := readReport(writer, request)
+	if err != nil {
+		writeFailure(writer, http.StatusBadRequest, err.Error())
+		return
+	}
+	logger.FromContext(ctx).DebugContext(ctx, "Reference reported an event",
+		"event", logger.EventCorrelation, "kind", report.Kind, "type", report.Type, "attributes", report.Attributes)
+	switch report.Kind {
+	case kindHandle:
+		id, shadowed := r.handle(ctx, report, payload).Get()
+		if !shadowed {
+			writer.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writeJSON(writer, http.StatusOK, runID{RunID: id.String()})
+	case kindTrigger:
+		id, err := baggage.TakeRequestID(request.Header)
+		if err != nil {
+			writeFailure(writer, http.StatusBadRequest, err.Error())
+			return
+		}
+		// A trigger outside a mirrored request or shadowed run is not compared.
+		if id, ok := id.Get(); ok {
+			if err := r.record(ctx, id, report.Type, payload); err != nil {
+				writeFailure(writer, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+		writer.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// handle starts a run for a shadowed handled event. An unshadowed one gets no run ID, so the
+// reference runs it, and egress forwards its calls, unpaired.
+func (r *referenceService) handle(ctx context.Context, report eventReport, payload schema.Value) Option[engine.RequestID] {
+	event, declared := r.rules.handledEvent(report.Type)
+	if !declared || !r.shadows(ctx, report.Type) {
+		return None[engine.RequestID]()
+	}
+	mapped, err := r.mapper.reference(ctx, event.Payload, payload)
+	if err != nil {
+		r.quarantiner.Quarantine(ctx, reason(model.QuarantineUnable, model.Ingress, event.Type,
+			errors.Wrap(err, "map the candidate's payload").Error()))
+		return None[engine.RequestID]()
+	}
+	return r.runs.start(ctx, event, delivery{Type: event.Candidate, Payload: mapped, Attributes: report.Attributes})
+}
+
+// shadows reports whether the migration state and the candidate let a handled event reach the
+// candidate. A type no node lists quarantines the candidate, because the state is incomplete.
+func (r *referenceService) shadows(ctx context.Context, eventType string) bool {
+	if types, ok := r.migration.Get(); ok {
+		listed, found := types[eventType]
+		if !found {
+			r.quarantiner.Quarantine(ctx, reason(model.QuarantineUnlisted, model.Ingress, eventType,
+				"event type "+eventType+" is in no node of the migration state"))
+			return false
+		}
+		if !listed.migrated {
+			return false
+		}
+	}
+	return !quarantined(r.directions...)
+}
+
+// record reports a trigger to egress in the candidate's terms, so the candidate's trigger in
+// the same request pairs with it. Nothing replays it, so it has no response.
+func (r *referenceService) record(ctx context.Context, id engine.RequestID, eventType string, payload schema.Value) error {
+	route := r.rules.route(eventType)
+	decision, err := r.recorder.ProcessRequest(ctx, Some(id), route, None[string](), func(ctx context.Context) (schema.Value, error) {
+		if event, declared := r.rules.triggeredEvent(eventType); declared {
+			return r.mapper.reference(ctx, event.Payload, payload)
+		}
+		return payload, nil
+	})
+	if err != nil {
+		return errors.Wrap(err, "record reference trigger")
+	}
+	forward, ok := decision.(engine.DecisionForward)
+	if !ok {
+		return errors.Errorf("egress answered a reference trigger with %T", decision)
+	}
+	r.recorder.ProcessResponse(ctx, forward.Exchange, engine.Response{Raw: noRaw{}, Decode: undecoded})
+	return nil
+}
+
+// result gives the run the reference's result.
+func (r *referenceService) result(writer http.ResponseWriter, request *http.Request) {
+	id, err := typeid.Parse[engine.RequestID](request.PathValue("run_id"))
+	if err != nil {
+		writeFailure(writer, http.StatusBadRequest, "run ID is malformed")
+		return
+	}
+	value, err := readResult(writer, request)
+	if err != nil {
+		writeFailure(writer, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeResultError(writer, r.runs.referenceResult(request.Context(), id, value))
+}
+
+// undecoded is the content of a reference trigger. No replacement reads triggers, so egress
+// never decodes them.
+func undecoded(context.Context) engine.Content {
+	return engine.Content{Failure: Some(errors.New("event triggers have no response"))}
+}

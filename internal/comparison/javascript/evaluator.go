@@ -2,7 +2,7 @@ package javascript
 
 import (
 	"context"
-	"encoding/json"
+	"strconv"
 	"time"
 
 	"github.com/alecthomas/errors"
@@ -16,7 +16,6 @@ import (
 // It is confined to its caller because Sobek runtime access is not synchronized.
 type Evaluator struct {
 	runtime   *sobek.Runtime
-	parse     sobek.Callable
 	stringify sobek.Callable
 	registry  *callbackRegistry
 	// clock limits the time that bindings' callbacks run for.
@@ -25,24 +24,26 @@ type Evaluator struct {
 	stop Option[func()]
 }
 
-// JSON helpers are captured before the script runs so it cannot replace them. The
-// replacer rejects values JSON would silently drop or coerce.
-const jsonHelpers = `(function(parse, stringify, isArray, isFinite) {
+// The JSON helper is captured before the script runs so it cannot replace it. The replacer
+// rejects values JSON would silently drop or coerce, and writes a bigint's exact digits.
+const jsonHelpers = `(function(stringify, rawJSON, isArray, isFinite, toString) {
 	const replacer = function(key, value) {
 		if (value === undefined && !isArray(this)) {
 			return value;
 		}
+		if (typeof value === "bigint") {
+			return rawJSON(toString(value));
+		}
 		if (value === undefined || typeof value === "function" || typeof value === "symbol" ||
-			typeof value === "bigint" || (typeof value === "number" && !isFinite(value))) {
+			(typeof value === "number" && !isFinite(value))) {
 			throw new TypeError("normalised value is not representable as JSON");
 		}
 		return value;
 	};
 	return {
-		parse: function(text) { return parse(text); },
 		stringify: function(value) { return stringify(value, replacer); },
 	};
-})(JSON.parse, JSON.stringify, Array.isArray, Number.isFinite)`
+})(JSON.stringify, JSON.rawJSON, Array.isArray, Number.isFinite, String)`
 
 // newEvaluator builds a runtime from the exact compiled values owned by Program.
 func newEvaluator(
@@ -67,11 +68,10 @@ func newEvaluator(
 		return fail(errors.Wrap(err, "create JavaScript JSON helpers"))
 	}
 	helperObject := helpers.ToObject(runtime)
-	evaluator.parse, _ = sobek.AssertFunction(helperObject.Get("parse"))
 	evaluator.stringify, _ = sobek.AssertFunction(helperObject.Get("stringify"))
-	if evaluator.parse == nil || evaluator.stringify == nil {
+	if evaluator.stringify == nil {
 		evaluator.Close()
-		return nil, registrations{}, errors.New("JavaScript JSON helpers are not callable")
+		return nil, registrations{}, errors.New("JavaScript JSON helper is not callable")
 	}
 	registry, err := loadSpectreModule(runtime, entry, spectre)
 	if err != nil {
@@ -176,7 +176,7 @@ func (e *Evaluator) normalise(callback sobek.Callable, value Option[schema.Value
 	return e.invoke(callback, argument)
 }
 
-// call passes values to a script callback as JSON and returns its result as JSON, with an
+// call passes copies of values to a script callback and returns its result as JSON, with an
 // undefined result as None.
 func (e *Evaluator) call(callback sobek.Callable, values []schema.Value) (Option[schema.Value], error) {
 	arguments := make([]sobek.Value, 0, len(values))
@@ -210,13 +210,51 @@ func (e *Evaluator) argument(optionalValue Option[schema.Value]) (sobek.Value, e
 	if !present {
 		return sobek.Undefined(), nil
 	}
-	// A JSON round trip prevents JavaScript mutation from reaching Go-owned documents.
-	data, err := json.Marshal(value)
-	if err != nil {
-		return nil, errors.Wrap(err, "encode normaliser argument")
+	return e.copied(value)
+}
+
+// copied builds fresh JavaScript values, so script mutation cannot reach Go-owned documents.
+func (e *Evaluator) copied(value schema.Value) (sobek.Value, error) {
+	switch value := value.(type) {
+	case schema.NullValue:
+		return sobek.Null(), nil
+	case schema.StringValue:
+		return e.runtime.ToValue(value.Text()), nil
+	case schema.NumberValue:
+		return e.runtime.ToValue(value.Float()), nil
+	case schema.BigIntValue:
+		return e.runtime.ToValue(value.Int()), nil
+	case schema.BooleanValue:
+		return e.runtime.ToValue(value.Bool()), nil
+	case schema.ListValue:
+		list := e.runtime.NewArray()
+		for index, element := range value.Elements() {
+			copied, err := e.copied(element)
+			if err != nil {
+				return nil, err
+			}
+			if err := list.Set(strconv.Itoa(index), copied); err != nil {
+				return nil, errors.Wrap(err, "copy list element")
+			}
+		}
+		return list, nil
+	case schema.ObjectValue:
+		object := e.runtime.NewObject()
+		// Sorted keys give equal objects one property order, which Object.keys and JSON.stringify observe.
+		for _, key := range value.Keys() {
+			member, _ := value.Member(key)
+			copied, err := e.copied(member)
+			if err != nil {
+				return nil, err
+			}
+			// A data property keeps keys such as __proto__ as own members, as JSON.parse does.
+			if err := object.DefineDataProperty(key, copied, sobek.FLAG_TRUE, sobek.FLAG_TRUE, sobek.FLAG_TRUE); err != nil {
+				return nil, errors.Wrap(err, "copy object member")
+			}
+		}
+		return object, nil
 	}
-	parsed, err := e.parse(sobek.Undefined(), e.runtime.ToValue(string(data)))
-	return parsed, errors.Wrap(err, "parse normaliser argument")
+	return nil, errors.Errorf("unsupported value %T", value)
 }
 
 // result detaches a normalised value from the runtime through the JSON helper.

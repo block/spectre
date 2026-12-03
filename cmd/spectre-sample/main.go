@@ -24,12 +24,14 @@ import (
 
 func main() {
 	var cli struct {
-		Log      logger.Config    `embed:"" prefix:"log-"`
-		Version  kong.VersionFlag `help:"Print the version and exit."`
-		Listen   string           `default:"127.0.0.1:50051" help:"Address for the plaintext Connect server: host:port, or unix:<path|@abstract>."`
-		Data     string           `default:"internal/sample/testdata/users.json" type:"existingfile" help:"ProtoJSON sample users."`
-		Weather  string           `default:"internal/sample/testdata/weather.json" type:"existingfile" help:"Sample weather, keyed by location."`
-		Revision string           `default:"${version}" help:"Revision reported by the raw HTTP status endpoint."`
+		Log     logger.Config    `embed:"" prefix:"log-"`
+		Version kong.VersionFlag `help:"Print the version and exit."`
+		Listen  string           `default:"127.0.0.1:50051" help:"Address for the plaintext Connect server: host:port, or unix:<path|@abstract>."`
+		Data    string           `default:"internal/sample/testdata/users.json" type:"existingfile" help:"ProtoJSON sample users, served unless --users-mysql is set."`
+		// UsersMySQL usually points at a SPECTRE proxy's MySQL listener.
+		UsersMySQL string `name:"users-mysql" placeholder:"ADDRESS" help:"Read users from the sample database of the MySQL server at this address: host:port or unix:<path>."`
+		Weather    string `default:"internal/sample/testdata/weather.json" type:"existingfile" help:"Sample weather, keyed by location."`
+		Revision   string `default:"${version}" help:"Revision reported by the raw HTTP status endpoint."`
 		// Forecasts enables dependency mode, usually pointing at an egress listener.
 		Forecasts     string `placeholder:"URL" help:"Fetch forecasts from a forecast provider at this URL: http, https, h2c, http+unix:<socket>, or h2c+unix:<socket>. Unset serves local forecasts."`
 		ForecastsHost string `default:"forecasts.example" help:"Host name sent to the forecast provider."`
@@ -41,10 +43,20 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx = logger.WithLogger(ctx, log)
-	data, err := os.ReadFile(cli.Data)
-	kctx.FatalIfErrorf(errors.Wrap(err, "read sample users"))
-	service, err := sample.New(data)
-	kctx.FatalIfErrorf(err)
+	var service *sample.Service
+	mysqlDiverge := None[http.HandlerFunc]()
+	if cli.UsersMySQL != "" {
+		database, err := sample.OpenMySQL(cli.UsersMySQL)
+		kctx.FatalIfErrorf(err)
+		defer database.Close()
+		service = sample.NewMySQL(database)
+		mysqlDiverge = Some(sample.MySQLDiverge(database))
+	} else {
+		data, err := os.ReadFile(cli.Data)
+		kctx.FatalIfErrorf(errors.Wrap(err, "read sample users"))
+		service, err = sample.New(data)
+		kctx.FatalIfErrorf(err)
+	}
 	weatherData, err := os.ReadFile(cli.Weather)
 	kctx.FatalIfErrorf(errors.Wrap(err, "read sample weather"))
 	forecasts := None[*sample.ForecastClient]()
@@ -71,6 +83,10 @@ func main() {
 	mux.HandleFunc("GET /api/v1/forecast", weather.GetForecast)
 	mux.HandleFunc("GET /v2/forecast", weather.GetForecastV2)
 	mux.HandleFunc("GET /_status", weather.GetStatus)
+	mux.HandleFunc("GET /_diverge", weather.GetDiverge)
+	if diverge, ok := mysqlDiverge.Get(); ok {
+		mux.HandleFunc("GET /_diverge/mysql", diverge)
+	}
 	sampleServer := sample.NewServer(mux)
 	log.InfoContext(ctx, "Sample Connect server listening", "address", listener.Addr().String())
 	kctx.FatalIfErrorf(errors.Wrap(sampleServer.Serve(ctx, listener), "serve sample Connect"))

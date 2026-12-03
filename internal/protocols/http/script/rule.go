@@ -213,7 +213,7 @@ type Action interface{ action() }
 type ActionIgnore struct{}
 
 // ActionMatch decodes bodies as Type, then compares them after the rule's normaliser,
-// if it has one. Type is a declared object type, unknown, or string for a Text body.
+// if it has one. Type is a declared object type or union of them, unknown, or string for a Text body.
 type ActionMatch struct {
 	Type       schema.Type
 	Normalises bool

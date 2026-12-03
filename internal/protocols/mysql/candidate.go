@@ -2,14 +2,18 @@ package mysql
 
 import (
 	"context"
+	"encoding/binary"
 	"strings"
 
 	"github.com/alecthomas/errors"
+	. "github.com/alecthomas/types/optional"
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/server"
 
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
+	"github.com/block/spectre/internal/protocols/mysql/session"
 )
 
 // unsupportedRoute names candidate commands that the proxy does not hand to the normaliser.
@@ -22,16 +26,49 @@ type candidateConn struct {
 	server       *Server
 	session      normaliser.Session
 	transactions *candidateTransactions
+	// state is the connection's session, which the wire library's handler calls use one at a time.
+	state *session.Session
+	// wire is the connection once its handshake is done. A command's results before its last are written
+	// to it directly, because the wire library writes only one.
+	wire *server.Conn
+	// serving is whether the handshake is done. The handshake selects its database before the session starts,
+	// so database is where the session starts.
+	serving  bool
+	database Option[string]
 }
 
-func newCandidateConn(ctx context.Context, server *Server, session normaliser.Session) *candidateConn {
-	return &candidateConn{ctx: ctx, server: server, session: session, transactions: newCandidateTransactions()}
+func newCandidateConn(ctx context.Context, server *Server, normalising normaliser.Session) *candidateConn {
+	return &candidateConn{ctx: ctx, server: server, session: normalising, transactions: newCandidateTransactions()}
 }
 
-// UseDB selects the default database through the normaliser. It needs no reference
+// serve answers the commands of a connection whose handshake is done, until it closes. The session starts
+// from the handshake's collation.
+func (c *candidateConn) serve(wire *server.Conn, defaults session.Defaults) {
+	c.wire, c.state, c.serving = wire, session.New(defaults, wire.Charset(), c.database), true
+	for c.ctx.Err() == nil && !wire.Closed() {
+		if err := wire.HandleCommand(); err != nil {
+			return
+		}
+	}
+}
+
+// UseDB selects the default database through the session and the normaliser. It needs no reference
 // reply, so it is not admitted as candidate work.
 func (c *candidateConn) UseDB(database string) error {
-	_, err := c.session.Candidate(c.ctx, normaliser.UseDatabase{Name: strings.Clone(database)}, unclaimed)
+	use := normaliser.UseDatabase{Name: strings.Clone(database)}
+	if !c.serving {
+		c.database = Some(use.Name)
+		return c.use(use)
+	}
+	_, err := c.state.Execute(use, func(session.Statement) (normaliser.Reply, error) {
+		return normaliser.OK{}, c.use(use)
+	})
+	return err //nolint:wrapcheck // use's errors are the client's replies, which go-mysql reads unwrapped.
+}
+
+// use selects the default database through the normaliser.
+func (c *candidateConn) use(use normaliser.UseDatabase) error {
+	_, err := c.session.Candidate(c.ctx, use, unclaimed)
 	if unsupported, ok := errors.AsType[normaliser.UnsupportedError](err); ok {
 		c.server.unable(c.ctx, unsupported.Route, unsupported.Reason)
 		return refusal(unsupported.Reason)
@@ -39,11 +76,42 @@ func (c *candidateConn) UseDB(database string) error {
 	return errors.WithStack(err)
 }
 
-// HandleQuery answers a statement through the normaliser. One that cannot be
-// answered quarantines the candidate.
+// HandleQuery answers each statement of a command through the normaliser, in order, until one fails,
+// as the database runs them. One that cannot be answered quarantines the candidate.
 func (c *candidateConn) HandleQuery(query string) (*mysql.Result, error) {
 	// The statement outlives the wire library's buffer, as do the parts parsed from it.
-	return c.answer(c.server.command(mysql.COM_QUERY, strings.Clone(query)))
+	query = strings.Clone(query)
+	commands := c.server.commands(mysql.COM_QUERY, query, c.state.ParserMode())
+	if len(commands) > 1 && !c.wire.HasCapability(mysql.CLIENT_MULTI_STATEMENTS) {
+		// The database reads several statements only from a client that asked to send them.
+		return nil, mysql.NewError(mysql.ER_PARSE_ERROR, "You have an error in your SQL syntax")
+	}
+	named, err := statementRequestID(query, c.state.ParserMode())
+	malformed := None[error]()
+	if err != nil {
+		malformed = Some(err)
+	}
+	var result *mysql.Result
+	c.server.eachStatement(c.state.ParserMode, query, commands, func(index int, command normaliser.Command) bool {
+		if index > 0 {
+			if err = c.writeBeforeLast(result); err != nil {
+				return false
+			}
+		}
+		result, err = c.answer(command, named, malformed)
+		return err == nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// writeBeforeLast writes a result that more results of the same command follow.
+func (c *candidateConn) writeBeforeLast(result *mysql.Result) error {
+	c.wire.SetStatus(mysql.SERVER_MORE_RESULTS_EXISTS)
+	defer c.wire.UnsetStatus(mysql.SERVER_MORE_RESULTS_EXISTS)
+	return errors.WithStack(c.wire.WriteValue(result))
 }
 
 // HandleFieldList is refused, because it reads the database's schema.
@@ -66,14 +134,52 @@ func (c *candidateConn) HandleStmtClose(_ any) error {
 	return nil
 }
 
-// HandleOtherCommand refuses every other command.
-func (c *candidateConn) HandleOtherCommand(_ byte, _ []byte) error {
-	return c.unsupported("command is not supported")
+// HandleOtherCommand resets the connection, and turns sending several statements in one command on or off,
+// as Rails does around a transaction's isolation. It refuses every other command.
+func (c *candidateConn) HandleOtherCommand(code byte, data []byte) error {
+	if code == mysql.COM_RESET_CONNECTION {
+		// The reference's reset ends its transaction and returns its session to a fresh one's, as this does.
+		c.state.Reset()
+		c.transactions = newCandidateTransactions()
+		return nil
+	}
+	if code != mysql.COM_SET_OPTION || len(data) != 2 {
+		return c.unsupported("command is not supported")
+	}
+	switch binary.LittleEndian.Uint16(data) {
+	case mysql.MYSQL_OPTION_MULTI_STATEMENTS_ON:
+		c.wire.SetCapability(mysql.CLIENT_MULTI_STATEMENTS)
+	case mysql.MYSQL_OPTION_MULTI_STATEMENTS_OFF:
+		c.wire.UnsetCapability(mysql.CLIENT_MULTI_STATEMENTS)
+	default:
+		return mysql.NewError(mysql.ER_UNKNOWN_COM_ERROR, "Unknown command")
+	}
+	return nil
 }
 
-// answer runs a command as admitted candidate work, and replies with what the
-// normaliser claimed. Claimed replies are released once converted.
-func (c *candidateConn) answer(command normaliser.Command) (*mysql.Result, error) {
+// answer runs a statement whose command names a request, if any, through the connection's session, and
+// replies with what the normaliser claimed.
+func (c *candidateConn) answer(command normaliser.Command, named Option[engine.RequestID], malformed Option[error],
+) (*mysql.Result, error) {
+	reply, err := c.state.Execute(command, func(statement session.Statement) (normaliser.Reply, error) {
+		return c.run(command, statement, named, malformed)
+	})
+	if err != nil {
+		return nil, err //nolint:wrapcheck // run's errors are the client's replies, which go-mysql reads unwrapped.
+	}
+	return resultOf(reply)
+}
+
+// run claims a statement's reply as admitted candidate work. Claimed replies are released once converted,
+// and errors are the client's.
+func (c *candidateConn) run(command normaliser.Command, statement session.Statement, named Option[engine.RequestID],
+	malformed Option[error],
+) (normaliser.Reply, error) {
+	switch statement.Kind {
+	case session.Unsupported, session.Unanswerable:
+		return nil, c.unsupported(statement.Unsupported)
+	case session.Data, session.Setting, session.SettingsRead, session.Begin, session.End, session.Savepoint:
+	}
 	ctx, cancel := context.WithCancelCause(c.ctx)
 	defer cancel(nil)
 	finish, admitted := c.server.admit(ctx, func() { cancel(engine.ErrCandidateStopped) })
@@ -87,23 +193,60 @@ func (c *candidateConn) answer(command normaliser.Command) (*mysql.Result, error
 			saved.Release()
 		}
 	}()
-	c.transactions.next(command)
+	if conflict := c.transactions.next(statement.Span, named); conflict != nil {
+		malformed = Some(conflict)
+	}
+	if invalid, ok := malformed.Get(); ok {
+		if _, selects := normaliser.SelectedDatabase(command); selects {
+			// A selection claims no reply, so the claim below never sees its ID. The reference's has no route either.
+			c.server.unpaired(ctx, normaliser.CommandRoute(command), invalid)
+			return nil, refusal("request ID is invalid")
+		}
+	}
+	refused := None[error]()
 	reply, err := c.session.Candidate(ctx, command, func(ctx context.Context, route model.Route, key normaliser.Key) (normaliser.Reply, error) {
-		saved, err := c.server.claim(ctx, &claimed, route, c.transactions.key(key))
+		if invalid, ok := malformed.Get(); ok {
+			c.server.unpaired(ctx, route, invalid)
+			return nil, errors.WithStack(invalid)
+		}
+		if fails, ok := statement.Fails.Get(); ok {
+			// The database would refuse the statement, as the reference's refused it.
+			return fails, nil
+		}
+		if unknown, ok := statement.Unknown.Get(); ok {
+			c.server.unable(ctx, route, unknown.String())
+			refused = Some(refusal(unknown.String()))
+			return nil, errors.New(unknown.String())
+		}
+		if answer, ok := statement.Answer.Get(); ok {
+			return answer, nil
+		}
+		if !statement.Paired(c.transactions.requestID()) {
+			// The reference's unpaired statements are never offered, so the proxy accepts the candidate's.
+			return normaliser.OK{}, nil
+		}
+		route, by := pairedBy(statement, route, c.transactions.key(key))
+		saved, err := c.server.claim(ctx, &claimed, c.transactions.requestID(), route, by)
 		if err != nil {
 			return nil, err
 		}
 		c.transactions.claimed(saved.names())
 		return saved.value(), nil
 	})
+	if err, ok := refused.Get(); ok {
+		return nil, err //nolint:wrapcheck // A refusal is the client's reply, which go-mysql reads unwrapped.
+	}
 	if unsupported, ok := errors.AsType[normaliser.UnsupportedError](err); ok {
 		c.server.unable(ctx, unsupported.Route, unsupported.Reason)
 		return nil, refusal(unsupported.Reason)
 	}
+	if invalid, ok := malformed.Get(); ok && errors.Is(err, invalid) {
+		return nil, refusal("request ID is invalid")
+	}
 	if err != nil {
 		return nil, refusal("no matching reference reply")
 	}
-	return resultOf(reply)
+	return reply, nil
 }
 
 // unsupported quarantines the candidate for a command the proxy cannot answer.

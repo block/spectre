@@ -51,3 +51,32 @@ func TestCandidatesConcurrencyLimitQuarantines(t *testing.T) {
 	assert.True(t, quarantined)
 	assert.Equal(t, model.QuarantineReason{Kind: model.QuarantineCapacity, Detail: "candidate concurrency limit exceeded"}, status.Reason)
 }
+
+func TestCandidatesSubscriptionIsOutsideConcurrencyLimit(t *testing.T) {
+	candidates := proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1})
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	subscription, subscribed := candidates.Subscribe(cancel).Get()
+	assert.True(t, subscribed)
+	assert.True(t, candidates.Start(context.Background(), cancel).Ok())
+	assert.False(t, candidates.QuarantineStatus().Ok())
+
+	// Ending the subscription frees no slot, because it never held one.
+	candidates.Finish(subscription)
+	assert.False(t, candidates.Start(context.Background(), cancel).Ok())
+	status, quarantined := candidates.QuarantineStatus().Get()
+	assert.True(t, quarantined)
+	assert.Equal(t, model.QuarantineReason{Kind: model.QuarantineCapacity, Detail: "candidate concurrency limit exceeded"}, status.Reason)
+}
+
+func TestCandidatesQuarantineCancelsSubscriptions(t *testing.T) {
+	candidates := proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1})
+	stream, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	assert.True(t, candidates.Subscribe(cancel).Ok())
+
+	candidates.Quarantine(context.Background(), model.QuarantineReason{Kind: model.QuarantineUnable, Detail: "schema gap"})
+	<-stream.Done()
+	assert.False(t, candidates.Subscribe(cancel).Ok())
+}

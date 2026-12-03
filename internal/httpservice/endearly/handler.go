@@ -13,8 +13,11 @@ import (
 // HTTP/1 server reads the rest of the request before it replies.
 func New(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		request.Body = newUnendedBody(request.Body, http.NewResponseController(writer))
+		body := newUnendedBody(request.Body, http.NewResponseController(writer))
+		request.Body = body
 		next.ServeHTTP(writer, request)
+		// next may reply without closing the body, as middleware that rejects a request does.
+		_ = body.Close() //nolint:errcheck // The server closes the body again, and reports nothing either.
 	})
 }
 

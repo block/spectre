@@ -156,6 +156,7 @@ MySQL, are ready.
 
 `--candidate-max-in-flight` (64 by default) limits the candidate requests that
 run at once, for ingress and for egress each. Beyond it the candidate is quarantined.
+A candidate's open [event](#events) run streams do not count toward it.
 
 Containers running as different users connect to the shared sockets through
 the pod's shared `fsGroup`. A candidate that creates its own listening socket
@@ -239,13 +240,17 @@ copies the reference and candidate receive as a `spectre_request_id` member of
 the W3C `baggage` header. Both services must pass `baggage` on from each request
 to the dependency calls they make for it, as OpenTelemetry's `baggage`
 propagator does. Egress removes the member before a call reaches a dependency,
-and ingress replaces any that a client sends.
+and ingress replaces any that a client sends. MySQL statements carry the ID in
+a comment instead, as [MySQL](#mysql) describes. A shadowed run of background
+work has an ID too, its run ID, which both services pass on in the same way, as
+[Events](#events) describes.
 
 A candidate call without a request ID gets a `502` and quarantines the candidate
 as `pairing`, as does one whose ID is malformed. A reference call without one
 belongs to no mirrored request, such as a call for a request ingress did not
-mirror or for work no request started. It is forwarded but never paired, so it
-never quarantines.
+mirror or for background work that is not shadowed. It is forwarded but never paired, so it
+never quarantines. MySQL statements are the exception: a reference statement
+without an ID quarantines the candidate, as [MySQL](#mysql) describes.
 
 Scripts declare dependency endpoints with `egress.http(pattern).match<Type>()`.
 Types come from `--schema-dir`; descriptors are only needed for protobuf traffic. A candidate call waits up to `--match-window` (5s by default) for an
@@ -253,9 +258,23 @@ equivalent reference call and receives its recorded response. A candidate call
 without a match gets a `502` and stops all later candidate calls until the process
 restarts. Ingress then quarantines the candidate when its responses diverge.
 
+A candidate call that waits the whole of `--match-window` without a match is
+compared with the reference's unmatched calls to the same endpoint for the same
+mirrored request:
+
+- With exactly one, the two requests are compared after normalising, and the
+  candidate is quarantined as `divergent`. The reason lists the paths where the
+  requests differ and how, as for [response differences](#quarantine), and never
+  their values. That reference call is then not reported as left out.
+- With none, the candidate is quarantined as `unmatched`.
+- With several, the candidate is also quarantined as `unmatched`, and the reason
+  says how many there were. SPECTRE does not guess which one the candidate meant.
+
+Calls to an endpoint that `replaces` another are never compared this way.
+
 A candidate call that gives up before it is answered, for example because its
 own client timed out, also quarantines the candidate, whether or not it matched a
-reference call. Giving up before a match is `unmatched`, and giving up later, such
+reference call. Giving up before a match is `unmatched`, without comparing requests, and giving up later, such
 as while waiting for the reference's response, is `unable`. Calls SPECTRE cancels
 itself, while shutting down or after a quarantine, never quarantine.
 
@@ -337,8 +356,8 @@ listener reports the server's version. The listener offers no TLS,
 compression or query attributes.
 
 The listener reports its own thread ID for each connection, so a `KILL` or
-`KILL QUERY` of that ID is sent with the server's thread ID instead. The
-reported IDs start at 3000000000, and one the proxy no longer knows gets
+`KILL QUERY` of that ID is sent with the server's thread ID instead, without
+its comments. The reported IDs start at 3000000000, and one the proxy no longer knows gets
 `Unknown thread id`. A `KILL` of a server thread ID, such as one read with
 `CONNECTION_ID()`, is sent unchanged. Changing the user of a connection is
 refused, because the proxy always connects with its own credentials.
@@ -355,7 +374,9 @@ as `-- speleo-trace-id=...` or sqlcommenter comments do not stop statements from
 pairing. Every value matters, and so do optimiser hints (`/*+ ... */`). The text
 in executable comments (`/*! ... */`) is part of the statement whatever version
 it names. A statement the parser does not understand pairs only with the same
-text. Double-quoted text is read as a string, as it is unless `ANSI_QUOTES` is
+text. An optimiser hint that the parser does not know, such as `INDEX(t i)` or
+`NO_ICP`, still counts, but only as written: statements pair when their unknown
+hints are the same words, whatever the spacing between them. Double-quoted text is read as a string, as it is unless `ANSI_QUOTES` is
 set.
 
 A connection's default database is the one it connected with, or the last one
@@ -363,34 +384,238 @@ it selected with `USE` or the select database command. The proxy answers the
 candidate's selections itself, and follows the reference's once the server
 accepts them. Selections are not paired.
 
-The candidate can send only text statements and select a database. A prepared
-statement, a column listing, or any other command gets an error and quarantines
-the candidate as `unable`, with the route `command`. Reference prepared
-statements, pings and other commands are only forwarded. So are reference
-statements with several results, such as multiple statements or stored
-procedure calls, and `LOAD DATA LOCAL INFILE`, which offer the candidate
-nothing to match. A statement that fails part way through its rows offers its
-error.
+`SET` statements only change session state, so they are not paired either, and
+need no request ID. Neither are transaction starts, `BEGIN` and `START
+TRANSACTION`, which drivers send themselves. The proxy accepts the candidate's
+itself, and forwards the reference's. A `SET` that changes a global setting,
+such as `SET GLOBAL` or `SET PERSIST`, quarantines the candidate as `unable`,
+because a service's own account rarely may change the server's settings.
 
-Statements carry no request ID, so statements pair across all requests by text
-alone, within `--match-window`. Each reference statement answers one candidate
-statement. A candidate statement that no reference statement matches gets an
-error, and quarantines the candidate as `unmatched`, as does a reference
-statement that no candidate statement claims. Every text statement the
-reference sends through the proxy must therefore be one that the mirrored
-candidate also sends.
+Instead, the proxy follows each connection's session, as the server would, and
+pairs statements by the session they run under as well as by their text. That
+context holds the connection's settings and the user variables it set. The two services may set up their sessions with different
+statements, in different commands, as long as they reach the same settings. A
+candidate that runs a statement under another `time_zone` or `sql_mode`, for
+example, does not match the reference's. Only settings that change what a
+statement does or returns are compared. Settings that change how the connection
+is run, how the server plans a statement, when it times out, or what `SHOW` and
+`EXPLAIN` print are not, such as `wait_timeout`, `optimizer_switch`,
+`max_execution_time` or `explain_format`. A `SET` of a setting that is neither
+compared nor ignored makes that setting unknown. So does a `SET` of a setting
+whose value otherwise comes from the statements run or the time, such as
+`timestamp` or `insert_id`, until it is set back to `DEFAULT`.
+
+The context also holds the characteristics of the transaction a statement runs
+in, or of the next transaction outside one: its isolation level, whether it is
+read only, and whether it started `WITH CONSISTENT SNAPSHOT` under `REPEATABLE
+READ`, the only level at which the server takes a snapshot. They come from
+`START TRANSACTION`, `SET TRANSACTION`, and the `transaction_isolation` and
+`transaction_read_only` settings, with or without a scope, so a candidate that
+starts its transactions with other options than the reference does not match.
+A `SET TRANSACTION`, or one of those settings written as `@@transaction_isolation`
+with no scope, holds only for the next transaction. Written without `@@`, it
+changes the session.
+
+Each setting holds the type of its values: a boolean, an integer, one of its
+names, a list of SQL modes, or a time zone, which is the system's, an
+offset in minutes or a name. A user variable holds an integer, a decimal, a
+double or a string, tagged with its type, or null. A string also holds the
+collation it was assigned in, which the server compares it in after the
+connection's collation changes. A value that the server would
+reject makes the setting unknown, such as an integer or boolean written as a
+string other than `'ON'` or `'OFF'`, a name with spaces around it, an offset
+beyond `-13:59` or `+14:00`, or a character set or collation that the server
+does not have. The server finds named time zones without regard to case, so
+names that differ only in case match.
+
+A session starts from the server's own settings and the character set and
+collation that the client named when it connected. The proxy reads the server's
+settings with `SHOW SESSION VARIABLES` when a connection starts, unless it read
+them less than a minute before, and again once a reference changes a global
+setting or creates, alters or drops a database. A session keeps the settings it
+started from. A session reset returns it to the server's settings, whose
+character sets are the server's global ones rather than the client's. A reference `SET`
+changes the session only if the server accepts it, and every value of a `SET`
+is worked out before any is assigned, as the server does. The proxy works out
+literals, `DEFAULT`, reads of settings and user variables, and `CONCAT`, so
+`SET sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES')` is followed. A setting
+or user variable given any other value, such as a function call, becomes unknown
+on that connection. So does a user variable given a NULL that the server types as
+a string, such as an unset variable, a `NULL` setting or a `CONCAT` of `NULL`,
+and a `CONCAT` of strings that two user variables, or two settings, hold in
+different collations. An integer setting given a value outside its range takes the
+nearest value in range, rounded as the server rounds it. `SET max_join_size`
+turns `sql_big_selects` off, unless it sets the largest size. `SET CHARACTER SET` gives the connection the default database's
+character set and collation, as the proxy last read them. For a database
+created since then, they become unknown. `SET NAMES DEFAULT` and
+`SET CHARACTER SET DEFAULT` use the server's global `character_set_client`. A
+candidate `SET` of a variable that the server does not have gets the server's
+error, `Unknown system variable`, and assigns nothing. A component's variable,
+such as `validate_password.length`, is never treated as missing. A later statement
+whose context holds an unknown setting quarantines the candidate as `unable`,
+naming the setting. If the proxy cannot read the server's settings, every
+setting is unknown.
+
+A settings read selects only system variables and constants from no table, such
+as `SELECT @@session.transaction_isolation` or a pool's `SELECT 1`. The
+constants may be integers, `NULL`, or quoted ASCII strings. Each client stack
+reads its own settings, so settings reads are not paired and need no request
+ID. A reference settings read is only forwarded.
+
+The proxy answers a candidate settings read from the candidate's session, with
+the values and column descriptions that the server would give. With the server's
+settings, the proxy reads every system variable as a client reads it, each
+database's character set, and the server's character sets and collations. A
+setting that the session does not follow reads as the server's value from that
+time. `character_set_database` and `collation_database` follow
+the default database. A read under `sql_select_limit = 0` returns no rows, as
+the server's does. A read of a variable that the server does not have gets
+the server's error, `Unknown system variable`.
+
+These candidate reads quarantine the candidate as `unable`, naming the setting:
+
+- A read of a global value, such as `@@GLOBAL.time_zone`.
+- A read of a component's variable, such as `@@validate_password.length`.
+- A read with an optimiser hint, such as `SET_VAR`, which changes settings for
+  that statement alone.
+- A read of a setting whose value comes from the statements run or the time,
+  such as `@@timestamp` or `@@identity`.
+- A read of a named time zone that the candidate set, unless it is the server's
+  default, because the server spells a zone as it first loaded it.
+- Any read while the results are in `ucs2`, `utf16`, `utf16le` or `utf32`, or
+  while `character_set_results` is `NULL` and the connection's character set is
+  one of them.
+- A read whose column name or value is not ASCII, or whose column name is longer
+  than 256 bytes.
+- A read of an ignored setting after the candidate set it, such as
+  `@@wait_timeout` after `SET wait_timeout = 10`.
+- A read of an unknown setting, or any read while the connection's character
+  set settings or `sql_select_limit` are unknown.
+- Any read when the proxy could not read the server's settings.
+
+A command may hold several statements, separated by `;`. Each statement pairs
+on its own, with the command's request ID, so one service may send together
+what the other sends apart, in any order. As with the server, the candidate may
+send several statements only once it has turned them on, when it connects or
+with the set option command. The server runs no statement after one that fails,
+and neither does the candidate: it gets the same error.
+
+The proxy reads each statement under the SQL mode of its connection when it
+runs, as the server does, so `ANSI_QUOTES`, `PIPES_AS_CONCAT`,
+`NO_BACKSLASH_ESCAPES` and `HIGH_NOT_PRECEDENCE` change how it reads. A
+statement that changes `sql_mode` changes how the rest of its command reads.
+While `sql_mode` is unknown, the proxy reads each command in the default mode
+and in all four modes together. A statement that reads differently in the two
+cannot be followed, so it quarantines the candidate as `unable`, whichever side
+sends it.
+
+The candidate can send only text statements, ping, select a database, reset
+the connection, and turn multiple statements on or off. A reset gets an OK, and
+returns the candidate's session to a fresh one's, as a reference's does. A
+prepared statement, a column listing, or any
+other command gets an error and quarantines the candidate as `unable`, with the
+route `command`. So do the statements the proxy cannot follow: `PREPARE`,
+`EXECUTE` and `DEALLOCATE`, `COMMIT` or `ROLLBACK` with `AND CHAIN` or
+`RELEASE`, any `COMMIT` or `ROLLBACK` while `completion_type` is not
+`NO_CHAIN`, a savepoint statement with autocommit turned off before the
+transaction's first statement, and a statement other than `SET` that assigns a
+user variable, such as `SELECT id INTO @n`, `SELECT @n := 1`, or a `CALL` that
+passes one. Stored functions and triggers can also assign user variables; the
+proxy cannot see those assignments. DDL, including temporary tables, and
+statements that need administrative privileges, such as `GRANT`, `CREATE USER`
+or `FLUSH`, quarantine too, because a service's own account rarely may run
+them. `KILL QUERY` and `LOCK TABLES` need no such privilege, so they pair as
+usual. The reference's reach the server, and quarantine
+the candidate the same way, because no candidate statement can match them.
+The candidate's `SHOW VARIABLES` is refused and quarantines it as `unable` too,
+because the proxy cannot answer it. The reference's is only forwarded, as its
+settings reads are, because the proxy never pairs them.
+The proxy refuses a candidate's `SET TRANSACTION` inside a transaction, and a
+savepoint statement that names no savepoint of the transaction, with the
+server's errors 1568 and 1305.
+Reference pings and other commands are only forwarded. So are stored procedure
+calls, whose results do not match their statements, and `LOAD DATA LOCAL
+INFILE`, which offer the candidate nothing to match. A statement that fails part
+way through its rows offers its error.
+
+Statements pair only with statements of the same mirrored request. Both
+services must copy the `spectre_request_id` from each request's `baggage` into a
+comment on every statement they send for it. The proxy finds the ID by its
+`srid_` prefix, so it may stand alone, as in `/* srid_... */`, or be any tag's
+value, as in `-- speleo-trace-id=... spectre_request_id=srid_...` or a
+sqlcommenter comment such as `/*spectre_request_id='srid_...'*/`. A word that
+starts with `srid_` but is not a valid ID counts as a malformed ID. The comment
+may be anywhere in the statement, but not in a string, a quoted name, an
+optimiser hint or an executable comment. The server receives the comment
+unchanged, and ignores it.
+
+A transaction belongs to one request. A statement without a request ID that runs
+inside a transaction belongs to the request that the transaction's other
+statements name, so a `COMMIT` or `ROLLBACK` that a driver sends itself still
+pairs. A `COMMIT` or `ROLLBACK` that ends a transaction in which no statement
+named a request is not paired and needs no ID, so a driver can end an empty
+transaction itself. Neither is a `COMMIT`, a `ROLLBACK` or a savepoint statement
+outside any transaction. A transaction's ending pairs by whether it commits or
+rolls back, whatever statement ends it, so a `SET autocommit = 1` or a `BEGIN`
+that commits the open transaction pairs with a `COMMIT`. A savepoint statement
+pairs by what it does and by the savepoint's depth in the transaction, so client
+stacks may name their savepoints differently. Work in a transaction of no request on either side
+still goes unmatched. Whether statements run in a transaction is still compared,
+because the first paired statement of a transaction pairs only with the first of
+another. A statement that names another request than the rest of its
+transaction, as one left open on a pooled connection would, quarantines the
+candidate as `pairing`, even a `SET` statement. A connection reset, which a pool
+may send between requests, ends the connection's transaction and turns
+autocommit back on, so a statement after it never takes the ID of a statement
+before it.
+
+A candidate statement without a request ID gets an error and quarantines the
+candidate as `pairing`, as does one whose ID is malformed or that names
+different IDs. A reference statement without a valid request ID still reaches
+the server, but no candidate statement can pair with it, so it quarantines the
+candidate as `pairing` too. Only statements that are not paired need no ID:
+`SET` statements, settings reads, transaction starts, endings of transactions
+that belong to no request, and database selections. A malformed ID quarantines
+the candidate even on one of these.
+
+Each reference statement answers one candidate statement of the same request.
+A candidate statement that no reference statement matches within
+`--match-window` gets an error, and quarantines the candidate as `unmatched`, as
+does a reference statement that no candidate statement claims. As for HTTP
+calls, a candidate statement with exactly one unclaimed reference statement of
+the same request and route is compared with it instead, and quarantines the
+candidate as `divergent`. The reason lists the paths where what the two
+statements pair by differs, such as `$.key.statement` or
+`$.context.settings.time_zone.minutes`, and never their values.
+
+Scripts normalise the context with the `Context` type of `spectre.mysql`. For
+example, to ignore the time zone:
+
+```ts
+import { field } from "spectre";
+import type { Context } from "spectre.mysql";
+
+field<Context, "settings">(({ time_zone, ...settings }) => settings);
+```
 
 A transaction's statements pair with one reference transaction's statements. A
 transaction runs from `BEGIN` or `START TRANSACTION` to `COMMIT` or `ROLLBACK`,
-or, with autocommit turned off, from any statement to the next commit or
-rollback. The first statement of a candidate transaction pairs only with the
+or, with autocommit turned off, from the first statement that reads or writes a
+table to the next commit or rollback. The first statement of a candidate transaction pairs only with the
 first statement of a reference transaction, never with one outside a
 transaction, and so chooses that transaction. Every later statement of the
 candidate transaction pairs only with the chosen transaction's statements. Two requests that run the same statement in their own
 transactions, such as a read of rows that only one of them has written, each get
 their own transaction's reply. A candidate transaction must therefore start with
-the same statement as the reference transaction it mirrors. Statements that
-commit implicitly, such as DDL, do not end a transaction for pairing.
+the same statement as the reference transaction it mirrors.
+
+The proxy checks its view of each reference connection against the server's.
+After each reference command, it compares whether a transaction is open,
+whether autocommit is on, and whether the transaction is read only with what
+the server reports. When they differ, the proxy takes the server's view, and
+quarantines the candidate as `unable` with `session model disagrees with the
+server`. Statements that commit implicitly, such as DDL inside a transaction,
+do this.
 
 When the candidate reads the same data with different statements, for example
 one JOIN where the reference ran a statement per row, a script can declare that
@@ -500,6 +725,108 @@ MySQL quarantines are egress quarantines with the protocol `mysql`. Their route
 is the statement's first keyword, such as `SELECT` or `COMMIT`, or `statement`
 when it starts with none, or `command` for a command that is not a statement.
 They never include a statement or its values.
+
+### Events
+
+Events cover background work: work that no request starts, such as a scheduled
+job, a timer, a queued job or a consumed message. Set `--event-reference-listen=ADDRESS` to serve
+them. The reference reports its events there, and the candidate reports its
+events to and receives runs from `--event-candidate-listen`. Both listeners must
+be on a loopback address or a unix socket, and serve plain HTTP with JSON bodies
+of at most 1 MiB.
+
+An event is either side of a job. A service *triggers* an event when it enqueues
+work, and *handles* one when it runs that work. Each side uses its own type
+names, such as `SendInvoiceWorker` for the reference and `jobs/send-invoice` for
+the candidate, and scripts map one onto the other.
+
+| Endpoint | Listener | Purpose |
+| --- | --- | --- |
+| `POST /events` | both | Report an event that the service triggers or handles. |
+| `GET /events` | candidate | Receive runs to handle, as Server-Sent Events. |
+| `POST /events/{run_id}/result` | both | Report a run's result. |
+
+`POST /events` takes `kind`, either `trigger` or `handle`, the event's `type`, a
+JSON `payload`, and optional string `attributes`, which are logged but never
+compared:
+
+```json
+{"kind": "handle", "type": "SendInvoiceWorker", "payload": {"invoice_id": 7}, "attributes": {"queue": "default"}}
+```
+
+Only the reference reports the events it handles. Before it runs a job, it
+reports the job as a `handle` event:
+
+- When the run is shadowed, SPECTRE answers `200` with `{"run_id": "..."}`, and
+  sends the candidate the same job in its own terms. The reference runs the job
+  as usual, then posts the job's result to `/events/{run_id}/result`.
+- Otherwise SPECTRE answers `204`, and nothing about the job is compared.
+
+The candidate keeps a `GET /events` stream open. Each run arrives as an event
+named `run`, whose data is `{"run_id", "type", "payload", "attributes"}`. The
+candidate runs the job and posts its result to `/events/{run_id}/result`.
+Results are JSON of any shape, and answer `204`. A run is shadowed only while a
+stream is open and fewer than `--event-run-queue` runs are waiting. Runs still
+queued when the last stream closes are dropped. The candidate reporting an event
+it handles gets a `409`, and quarantines it as `unmatched`.
+
+A run ID is the run's request ID, as an ID that ingress gives a mirrored request
+is. Both services must pass it on to every dependency call their work for the
+run makes: as the `spectre_request_id` member of the `baggage` header, and in a
+comment on each MySQL statement. Egress then pairs those calls within the run.
+
+Both sides report each event they trigger, with the request or run's `baggage`,
+as a `trigger` event. SPECTRE answers `204` at once. Triggers pair within a
+request as egress calls do. The candidate should report its trigger instead of
+enqueuing the job, because the reference's copy of the job is the one that runs.
+A reference trigger outside a mirrored request or shadowed run is not compared.
+A candidate trigger outside one gets a `409`, and quarantines the candidate as
+`pairing`.
+
+Scripts declare event types by direction. `ingress.event(type)` declares a
+reference type whose runs are shadowed, and `egress.event(type)` one whose
+triggers pair. Both take the reference's type, and:
+
+- `.pairs(candidateType)` names the candidate's type, which defaults to the same name.
+- `.match<T>()` compares both sides' payloads as `T`.
+- `.payload<From, To>(map)` maps the reference's payload into the candidate's
+  type `To`, and compares as that. For a run, the candidate receives the mapped payload.
+
+Only `egress.event` has `.optional()`, which lets the candidate leave out a
+trigger of the type. Only `ingress.event` says how run results compare, after
+`.match` or `.payload`. `.result<T>()` compares both sides' results as `T`, and
+`.result<From, To>(map)` maps the reference's result into the candidate's type
+`To`. Without either, results compare as JSON of any shape. Only types declared
+with `ingress.event` are shadowed. A job that a service both handles and
+triggers needs both declarations, which can share a mapping function.
+
+```ts
+import { egress, ingress } from "spectre";
+// Schema types: the reference names a job's arguments after its method's parameters.
+import type { InvoiceArgs, InvoiceJob, Sent, Delivered, RateTick } from "jobs";
+
+const toJob = (args: InvoiceArgs): InvoiceJob => ({ invoiceId: args.invoice_id });
+
+// The reference's queued job, which the candidate runs as its own job type.
+ingress
+  .event("SendInvoiceWorker")
+  .pairs("jobs/send-invoice")
+  .payload<InvoiceArgs, InvoiceJob>(toJob)
+  .result<Sent, Delivered>((sent) => ({ delivered: sent.ok }));
+// Enqueuing the same job.
+egress.event("SendInvoiceWorker").pairs("jobs/send-invoice").payload<InvoiceArgs, InvoiceJob>(toJob);
+// A scheduled task that both sides name alike.
+ingress.event("cron/refresh-rates").match<RateTick>();
+// A job that the candidate may not enqueue.
+egress.event("RecordAudit").optional().match<InvoiceJob>();
+```
+
+Event quarantines have the protocol `event`, and their route is the event type.
+A run result that differs quarantines the candidate as `divergent`. A trigger
+that differs does too, and a missing one quarantines it as `unmatched`.
+`--event-run-timeout` bounds how long a run waits for both results. A candidate
+that has not posted its result by then is quarantined as `unable`. A run whose
+reference posts no result is dropped, because the reference may have stopped.
 
 ### StatsD metrics
 
@@ -630,7 +957,7 @@ A mirror quarantines its candidate for one of these reasons:
 
 | Kind | Reason |
 | --- | --- |
-| `divergent` | The candidate's response differed from the reference's. |
+| `divergent` | The candidate's response differed from the reference's, or a dependency call's request differed from the only reference call it could pair with. |
 | `unmatched` | The candidate or reference made a dependency call the other did not. |
 | `unlisted` | A request's route is in no node of the [migration state](#migration-state). |
 | `pairing` | The mirror could not pair the candidate's traffic with the reference's. |
@@ -674,8 +1001,8 @@ contains only `declare module "name" { ... }` blocks. A type's name is its modul
 name followed by its namespace path, such as `weather.GetForecastV2Response`, so
 separate services cannot collide. Modules share nothing unless one imports another.
 Use interfaces or object aliases, namespaces, optional members, scalar types, arrays,
-`Record<string, T>`, string-literal unions, and `unknown` for JSON of any shape.
-Unsupported constructs fail at startup. Raw JSON must match the declared shape;
+`Record<string, T>`, string-literal unions, unions of object types, and `unknown` for
+JSON of any shape. Unsupported constructs fail at startup. Raw JSON must match the declared shape;
 unknown keys, missing required members, and nulls are rejected.
 
 A value holds null only if its type is `T | null` or `null | T`, where `T` is any
@@ -691,6 +1018,25 @@ declare module "processing_fees" {
     fee_plan_id: string | null;
     note?: string | null;
   }
+}
+```
+
+A `bigint` member holds a JSON number that is an integer of any size. SPECTRE keeps
+it exact, and scripts receive it as a JavaScript `BigInt`. A script may return a
+`BigInt` wherever JSON allows a number. A `bigint` must be written as plain
+digits, without a decimal point or an exponent.
+
+A union of object types names each member by its interface or alias. The members
+must share a required member of string literals that no two members share, such as
+`kind` below. SPECTRE uses it to choose the member that checks a value. When the
+reference and candidate hold different members, their fields are reported as
+differences. Message normalisers of a member apply wherever a union holds that member:
+
+```ts
+declare module "payments" {
+  export type Source = Card | Account;
+  export interface Card { kind: "card"; last4: string }
+  export interface Account { kind: "account"; balance: bigint }
 }
 ```
 
@@ -741,6 +1087,8 @@ The `spectre` module provides:
 | --- | --- |
 | `ingress.http(select)` | Start a rule that decides how responses are compared. |
 | `egress.http(pattern)` | Declare a dependency endpoint, as `<METHOD> <host>/<path>`. |
+| `ingress.event(type)` | Declare a background job type whose runs are shadowed, as [Events](#events) describes. |
+| `egress.event(type)` | Declare a background job type whose triggers pair. |
 | `field<T, "path">(normalise)` | Normalise one field of every `T`. |
 | `message<T, N>(normalise?)` | Declare `N` as the normalised type of `T`, and normalise every `T`. |
 | `variable(name)` | Read a script variable. |
@@ -803,8 +1151,9 @@ arrives.
 
 `.match<T>(normalise?)` decodes the body as `T` and compares the responses after the
 normaliser, which returns a new `{ status, body }`; members it leaves out are not
-compared. `T` may be `Text` to compare the body as exact text, or `unknown` to
-compare JSON of any shape. Protobuf responses cannot be decoded as `unknown`.
+compared. `T` may be `Text` to compare the body as exact text, `unknown` to
+compare JSON of any shape, or a named union of object types. Protobuf responses
+cannot be decoded as `unknown` or a union.
 `.ignore()` skips comparison, so the responses never quarantine the candidate:
 
 ```ts
@@ -879,9 +1228,11 @@ status = "pending"
 | `<direction>.<protocol>` | A kind of IO the node's own code performs, holding that kind's settings. |
 
 The kinds of IO are `ingress[http]`, which lists the routes it handles under
-`routes`, and `egress[http]`, `egress[mysql]` and `egress[statsd]`, which take
-no settings. Write a node that sends MySQL statements as
-`[nodes.<id>.egress.mysql]`.
+`routes`, `ingress[event]`, which lists the reference event types it handles
+under `types`, and `egress[http]`, `egress[mysql]`, `egress[event]` and
+`egress[statsd]`, which take no settings. Write a node that sends MySQL statements as
+`[nodes.<id>.egress.mysql]`. A handled event whose type no node lists quarantines
+the candidate as `unlisted`, and one in a pending node is not shadowed.
 
 A node with no IO is a library, shared by more than one other node. Each route
 belongs to one node, so a divergence on a route also names the node to fix.
@@ -937,13 +1288,77 @@ host, such as `--server-url=http://spectre.mesh --server-socket=@egress.sock`.
 A mirror sends everything to the server over one stream, which begins with its
 whole state. It then sends each quarantine as it begins. Every
 `--server-keepalive-interval` (30s by default) when nothing else is sent, it
-sends the number of requests its ingress proxy has received on each route if
-those changed, or else a keepalive. It counts at most 100 routes, and counts
-requests to any further routes together. Keep the interval below the idle timeout of any proxy in front of the server;
+sends the number of requests its ingress proxy has compared on each route, and
+the number each side sent through each proxy while it mirrored, if those changed,
+or else a keepalive. Each count covers at most 100 routes, and counts requests
+to any further routes together. Keep the interval below the idle timeout of any proxy in front of the server;
 Caddy, for one, ends a request stream after 60s without data. When the stream
 fails, the mirror logs it and reconnects with backoff, from 1s up to 1m. It also
 replaces the stream after `--server-stream-max-age` (10m by default, with
 jitter), so streams spread across server replicas.
+
+### Authorization
+
+By default the server allows every request that reaches it, so access control
+is left to the service mesh. To decide which callers may use the API, pass a
+TypeScript policy module to `--authz-policy` (`SPECTRE_AUTHZ_POLICY`).
+
+The module's default export must be a function that takes a `Request` and
+returns a `boolean`. The server calls it for every API request, and lets the
+request through only when it returns `true`. The server answers
+`403 Forbidden`, and logs a warning, when the policy:
+
+- returns anything other than `true`
+- throws
+- runs for longer than `--authz-timeout` (100ms by default)
+
+The liveness and readiness endpoints, `/livez` and `/readyz`, skip the policy,
+so probes need no authorization.
+
+The policy can import the `Request` type from the `spectre.authz` module:
+
+```ts
+declare module "spectre.authz" {
+  export interface Request {
+    /** HTTP method, such as "POST". */
+    readonly method: string;
+    /** URL path, such as "/spectre.v1.SpectreService/ClearDivergences". */
+    readonly path: string;
+    /** Headers keyed by lowercase name, each with its values in the order sent. */
+    readonly headers: { readonly [name: string]: readonly string[] | undefined };
+  }
+}
+```
+
+Each API method has the path `/spectre.v1.SpectreService/<Method>`, such as
+`ListDivergences`, `ClearDivergences`, or `Update`. The `Host` header is not
+among the headers.
+
+The server type-checks the policy, and runs its top-level code once, when it
+starts. A policy that is missing, fails to type-check, has no suitable
+default export, or throws while loading stops the server from starting. A
+policy can import types only. It cannot import other modules. The server reuses
+each loaded copy of the policy for many requests, so do not keep state between
+calls.
+
+This policy lets Istio callers from the `spectre` namespace use the whole API,
+and every other caller only list divergences:
+
+```ts
+import type { Request } from "spectre.authz";
+
+export default function authorize(request: Request): boolean {
+  const certificate = request.headers["x-forwarded-client-cert"]?.[0] ?? "";
+  if (certificate.includes("URI=spiffe://cluster.local/ns/spectre/")) {
+    return true;
+  }
+  return request.path === "/spectre.v1.SpectreService/ListDivergences";
+}
+```
+
+Trust a header only if the mesh sets it and removes any value the client sent.
+Check how your mesh handles it. Envoy, for one, can be configured to append to
+an incoming `X-Forwarded-Client-Cert` instead of replacing it.
 
 ### Status
 
@@ -998,6 +1413,38 @@ environment, through redeploys and stopped mirrors, until someone clears it with
 clears it on every server `status` calls and restarts the call total. A
 clear also ignores the quarantines that mirrors still running report, so a
 cleared divergence only returns if the candidate quarantines again.
+
+### Web frontend
+
+The server also serves a web page at its address, such as
+`http://127.0.0.1:50070/`. The page shows each mirror and its divergences from
+that server's storage, and updates as mirrors report. It leaves out the call
+totals that `spectre status` lists. It is read-only, so clear divergences with
+`spectre status clear`.
+
+For each reporting mirror, the page draws a diagram of the current run. It shows
+traffic flowing from clients through the ingress proxy to the reference and the
+candidate, and from both through the egress proxy to each egress target. A
+target is a protocol, such as HTTP or MySQL, and for HTTP the host its routes
+name. Only the reference's requests reach a target, because the proxy answers
+the candidate's itself. Each path is labelled with its request count, and a dot
+travels along it as the count grows. A quarantined proxy or target is marked.
+Below the diagram, ingress and each egress target chart their requests by
+route, with the reference's and the candidate's side by side, and mark the
+route that quarantined them. A quarantine stops mirroring, so the candidate's
+paths show as stopped and neither side's counts grow after it. A run counts at
+most 100 routes for each protocol in each direction and adds the rest to
+`other routes`.
+
+With Redis storage, every server sharing the database shows every mirror. Each
+server announces its writes on the Redis channel `spectre:changes`, and the page
+shows a change within about a second. A mirror that stops reporting drops off
+within 5s of its `--state-ttl` running out.
+
+The page reads the `WatchDivergences` call of the SPECTRE service protocol. It
+streams what `ListDivergences` returns, first as it is and then each time it
+changes. The stream can be quiet for long periods. A proxy in front of the server
+may end it after an idle timeout, and the page then reconnects.
 
 ## Custom binaries
 

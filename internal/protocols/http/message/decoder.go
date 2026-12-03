@@ -238,11 +238,12 @@ func (d *Decoder) matched(action script.ActionMatch, requested wire, method stri
 	}
 	switch action.Type.(type) {
 	case schema.StringType, *schema.ObjectType:
-	case schema.UnknownType:
+	case schema.UnknownType, *schema.UnionType:
 		if selected != wireHTTPJSON {
-			return failedDecoding(errors.New("protobuf responses cannot be decoded as unknown"))
+			return failedDecoding(errors.Errorf("protobuf responses cannot be decoded as %s", action.Type))
 		}
-	case schema.NumberType, schema.BooleanType, schema.EnumType, schema.NullableType, schema.ListType, schema.MapType:
+	case schema.NumberType, schema.BigIntType, schema.BooleanType, schema.EnumType, schema.NullableType, schema.ListType, schema.MapType,
+		schema.UnionMemberType:
 		return failedDecoding(errors.Errorf("responses cannot be decoded as %s", action.Type))
 	}
 	return newDecoding(d, action.Type, selected, method)

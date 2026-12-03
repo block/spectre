@@ -18,6 +18,10 @@ type requestPrefix struct{}
 
 func (requestPrefix) Prefix() string { return "srid" }
 
+// RequestIDKey names the W3C baggage member that carries a mirrored request's ID on its
+// dependency calls.
+const RequestIDKey = "spectre_request_id"
+
 // RequestID links a mirrored inbound request to the operations it causes.
 type RequestID struct {
 	typeid.TypeID[requestPrefix]
@@ -45,6 +49,11 @@ type Quarantiner interface {
 // CallCounter counts the ingress requests whose comparison completed, by route.
 type CallCounter interface {
 	Count(route model.Route)
+}
+
+// RequestCounter counts the requests each acceptor receives, by route.
+type RequestCounter interface {
+	CountRequest(direction model.Direction, side model.Side, protocol model.Protocol, route model.Route)
 }
 
 // Raw is a server's own record of a response, which an intercept replays.

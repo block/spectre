@@ -100,6 +100,9 @@
 - Write pull request descriptions as plain paragraphs when the explanation is straightforward. Use bullet lists for more complex explanations.
 - Add Mermaid diagrams to pull request descriptions for very complex changes.
 - Do not use Markdown headers in pull request descriptions. Other Markdown, such as code blocks, is fine.
+- When a pull request changes a UI, attach screenshots of it with
+  `gh pr create --attach <image>` or `gh pr edit <number> --attach <image>`.
+  Repeat `--attach` for each image, and add alt text as `'<image>#<alt text>'`.
 - To auto-merge a pull request, create it first, then run `gh pr merge <number> --auto --squash`.
 
 # Go conventions

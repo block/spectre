@@ -52,5 +52,11 @@ func (r *Repository) Clear(ctx context.Context, service, environment string, at,
 	return errors.Wrap(err, "clear service environment")
 }
 
+// Changes subscribes to every change to the stored service environments.
+func (r *Repository) Changes(ctx context.Context) (<-chan struct{}, error) {
+	changes, err := r.store.Changes(ctx)
+	return changes, errors.Wrap(err, "watch service environments")
+}
+
 // Close closes the backing store.
 func (r *Repository) Close() error { return errors.Wrap(r.store.Close(), "close storage") }

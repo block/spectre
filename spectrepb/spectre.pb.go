@@ -202,7 +202,7 @@ func (x Quarantine_Kind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Quarantine_Kind.Descriptor instead.
 func (Quarantine_Kind) EnumDescriptor() ([]byte, []int) {
-	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{8, 0}
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{10, 0}
 }
 
 // Change is how the candidate's value at the path differs.
@@ -262,7 +262,7 @@ func (x Difference_Change) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Difference_Change.Descriptor instead.
 func (Difference_Change) EnumDescriptor() ([]byte, []int) {
-	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{9, 0}
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{11, 0}
 }
 
 // Start is what began the counting period.
@@ -315,7 +315,7 @@ func (x CallTotal_Start) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use CallTotal_Start.Descriptor instead.
 func (CallTotal_Start) EnumDescriptor() ([]byte, []int) {
-	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{14, 0}
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{19, 0}
 }
 
 type UpdateRequest struct {
@@ -326,6 +326,7 @@ type UpdateRequest struct {
 	//	*UpdateRequest_Quarantine
 	//	*UpdateRequest_Keepalive
 	//	*UpdateRequest_Calls
+	//	*UpdateRequest_Requests
 	Update        isUpdateRequest_Update `protobuf_oneof:"update"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -404,6 +405,15 @@ func (x *UpdateRequest) GetCalls() *Calls {
 	return nil
 }
 
+func (x *UpdateRequest) GetRequests() *Requests {
+	if x != nil {
+		if x, ok := x.Update.(*UpdateRequest_Requests); ok {
+			return x.Requests
+		}
+	}
+	return nil
+}
+
 type isUpdateRequest_Update interface {
 	isUpdateRequest_Update()
 }
@@ -428,6 +438,11 @@ type UpdateRequest_Calls struct {
 	Calls *Calls `protobuf:"bytes,4,opt,name=calls,proto3,oneof"`
 }
 
+type UpdateRequest_Requests struct {
+	// Requests replaces the state's request counts.
+	Requests *Requests `protobuf:"bytes,5,opt,name=requests,proto3,oneof"`
+}
+
 func (*UpdateRequest_State) isUpdateRequest_Update() {}
 
 func (*UpdateRequest_Quarantine) isUpdateRequest_Update() {}
@@ -435,6 +450,8 @@ func (*UpdateRequest_Quarantine) isUpdateRequest_Update() {}
 func (*UpdateRequest_Keepalive) isUpdateRequest_Update() {}
 
 func (*UpdateRequest_Calls) isUpdateRequest_Update() {}
+
+func (*UpdateRequest_Requests) isUpdateRequest_Update() {}
 
 // Keepalive carries nothing; it only keeps a quiet stream alive.
 type Keepalive struct {
@@ -640,6 +657,96 @@ func (x *ListDivergencesResponse) GetCallTotals() []*CallTotal {
 	return nil
 }
 
+// WatchDivergencesRequest filters the watched snapshots as ListDivergences does.
+type WatchDivergencesRequest struct {
+	state         protoimpl.MessageState  `protogen:"open.v1"`
+	Filter        *ListDivergencesRequest `protobuf:"bytes,1,opt,name=filter,proto3" json:"filter,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WatchDivergencesRequest) Reset() {
+	*x = WatchDivergencesRequest{}
+	mi := &file_spectre_v1_spectre_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WatchDivergencesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WatchDivergencesRequest) ProtoMessage() {}
+
+func (x *WatchDivergencesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_spectre_v1_spectre_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WatchDivergencesRequest.ProtoReflect.Descriptor instead.
+func (*WatchDivergencesRequest) Descriptor() ([]byte, []int) {
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *WatchDivergencesRequest) GetFilter() *ListDivergencesRequest {
+	if x != nil {
+		return x.Filter
+	}
+	return nil
+}
+
+// WatchDivergencesResponse is a whole snapshot, never a change to the last one.
+type WatchDivergencesResponse struct {
+	state         protoimpl.MessageState   `protogen:"open.v1"`
+	Snapshot      *ListDivergencesResponse `protobuf:"bytes,1,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WatchDivergencesResponse) Reset() {
+	*x = WatchDivergencesResponse{}
+	mi := &file_spectre_v1_spectre_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WatchDivergencesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WatchDivergencesResponse) ProtoMessage() {}
+
+func (x *WatchDivergencesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_spectre_v1_spectre_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WatchDivergencesResponse.ProtoReflect.Descriptor instead.
+func (*WatchDivergencesResponse) Descriptor() ([]byte, []int) {
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *WatchDivergencesResponse) GetSnapshot() *ListDivergencesResponse {
+	if x != nil {
+		return x.Snapshot
+	}
+	return nil
+}
+
 // ClearDivergencesRequest names the service environment whose divergences to clear.
 type ClearDivergencesRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -651,7 +758,7 @@ type ClearDivergencesRequest struct {
 
 func (x *ClearDivergencesRequest) Reset() {
 	*x = ClearDivergencesRequest{}
-	mi := &file_spectre_v1_spectre_proto_msgTypes[5]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -663,7 +770,7 @@ func (x *ClearDivergencesRequest) String() string {
 func (*ClearDivergencesRequest) ProtoMessage() {}
 
 func (x *ClearDivergencesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spectre_v1_spectre_proto_msgTypes[5]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -676,7 +783,7 @@ func (x *ClearDivergencesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClearDivergencesRequest.ProtoReflect.Descriptor instead.
 func (*ClearDivergencesRequest) Descriptor() ([]byte, []int) {
-	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{5}
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ClearDivergencesRequest) GetService() string {
@@ -701,7 +808,7 @@ type ClearDivergencesResponse struct {
 
 func (x *ClearDivergencesResponse) Reset() {
 	*x = ClearDivergencesResponse{}
-	mi := &file_spectre_v1_spectre_proto_msgTypes[6]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -713,7 +820,7 @@ func (x *ClearDivergencesResponse) String() string {
 func (*ClearDivergencesResponse) ProtoMessage() {}
 
 func (x *ClearDivergencesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spectre_v1_spectre_proto_msgTypes[6]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -726,7 +833,7 @@ func (x *ClearDivergencesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClearDivergencesResponse.ProtoReflect.Descriptor instead.
 func (*ClearDivergencesResponse) Descriptor() ([]byte, []int) {
-	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{6}
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{8}
 }
 
 // Divergence is the latest quarantine of one direction of a service
@@ -744,7 +851,7 @@ type Divergence struct {
 
 func (x *Divergence) Reset() {
 	*x = Divergence{}
-	mi := &file_spectre_v1_spectre_proto_msgTypes[7]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -756,7 +863,7 @@ func (x *Divergence) String() string {
 func (*Divergence) ProtoMessage() {}
 
 func (x *Divergence) ProtoReflect() protoreflect.Message {
-	mi := &file_spectre_v1_spectre_proto_msgTypes[7]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -769,7 +876,7 @@ func (x *Divergence) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Divergence.ProtoReflect.Descriptor instead.
 func (*Divergence) Descriptor() ([]byte, []int) {
-	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{7}
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *Divergence) GetService() string {
@@ -823,7 +930,7 @@ type Quarantine struct {
 
 func (x *Quarantine) Reset() {
 	*x = Quarantine{}
-	mi := &file_spectre_v1_spectre_proto_msgTypes[8]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -835,7 +942,7 @@ func (x *Quarantine) String() string {
 func (*Quarantine) ProtoMessage() {}
 
 func (x *Quarantine) ProtoReflect() protoreflect.Message {
-	mi := &file_spectre_v1_spectre_proto_msgTypes[8]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -848,7 +955,7 @@ func (x *Quarantine) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Quarantine.ProtoReflect.Descriptor instead.
 func (*Quarantine) Descriptor() ([]byte, []int) {
-	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{8}
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *Quarantine) GetSince() *timestamppb.Timestamp {
@@ -927,7 +1034,7 @@ type Difference struct {
 
 func (x *Difference) Reset() {
 	*x = Difference{}
-	mi := &file_spectre_v1_spectre_proto_msgTypes[9]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -939,7 +1046,7 @@ func (x *Difference) String() string {
 func (*Difference) ProtoMessage() {}
 
 func (x *Difference) ProtoReflect() protoreflect.Message {
-	mi := &file_spectre_v1_spectre_proto_msgTypes[9]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -952,7 +1059,7 @@ func (x *Difference) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Difference.ProtoReflect.Descriptor instead.
 func (*Difference) Descriptor() ([]byte, []int) {
-	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{9}
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *Difference) GetPath() string {
@@ -1009,7 +1116,7 @@ type Statuses struct {
 
 func (x *Statuses) Reset() {
 	*x = Statuses{}
-	mi := &file_spectre_v1_spectre_proto_msgTypes[10]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1021,7 +1128,7 @@ func (x *Statuses) String() string {
 func (*Statuses) ProtoMessage() {}
 
 func (x *Statuses) ProtoReflect() protoreflect.Message {
-	mi := &file_spectre_v1_spectre_proto_msgTypes[10]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1034,7 +1141,7 @@ func (x *Statuses) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Statuses.ProtoReflect.Descriptor instead.
 func (*Statuses) Descriptor() ([]byte, []int) {
-	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{10}
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *Statuses) GetReference() string {
@@ -1064,7 +1171,7 @@ type Traffic struct {
 
 func (x *Traffic) Reset() {
 	*x = Traffic{}
-	mi := &file_spectre_v1_spectre_proto_msgTypes[11]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1076,7 +1183,7 @@ func (x *Traffic) String() string {
 func (*Traffic) ProtoMessage() {}
 
 func (x *Traffic) ProtoReflect() protoreflect.Message {
-	mi := &file_spectre_v1_spectre_proto_msgTypes[11]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1089,7 +1196,7 @@ func (x *Traffic) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Traffic.ProtoReflect.Descriptor instead.
 func (*Traffic) Descriptor() ([]byte, []int) {
-	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{11}
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *Traffic) GetDirection() Direction {
@@ -1130,14 +1237,16 @@ type State struct {
 	// Calls is cumulative when reporting, or the run's share of the listed total.
 	Calls *Calls `protobuf:"bytes,7,opt,name=calls,proto3" json:"calls,omitempty"`
 	// Run identifies a mirror process across reporting-stream reconnects.
-	Run           string `protobuf:"bytes,8,opt,name=run,proto3" json:"run,omitempty"`
+	Run string `protobuf:"bytes,8,opt,name=run,proto3" json:"run,omitempty"`
+	// Requests counts the requests the mirror's proxies mirrored in this run.
+	Requests      *Requests `protobuf:"bytes,9,opt,name=requests,proto3" json:"requests,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *State) Reset() {
 	*x = State{}
-	mi := &file_spectre_v1_spectre_proto_msgTypes[12]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1149,7 +1258,7 @@ func (x *State) String() string {
 func (*State) ProtoMessage() {}
 
 func (x *State) ProtoReflect() protoreflect.Message {
-	mi := &file_spectre_v1_spectre_proto_msgTypes[12]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1162,7 +1271,7 @@ func (x *State) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use State.ProtoReflect.Descriptor instead.
 func (*State) Descriptor() ([]byte, []int) {
-	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{12}
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *State) GetService() string {
@@ -1221,6 +1330,175 @@ func (x *State) GetRun() string {
 	return ""
 }
 
+func (x *State) GetRequests() *Requests {
+	if x != nil {
+		return x.Requests
+	}
+	return nil
+}
+
+// Requests counts the requests each side sent through each of a mirror's
+// proxies while they mirrored, whether or not they were compared. Each
+// direction maps a protocol, such as "http" or "mysql", to its requests.
+type Requests struct {
+	state         protoimpl.MessageState    `protogen:"open.v1"`
+	Ingress       map[string]*RouteRequests `protobuf:"bytes,1,rep,name=ingress,proto3" json:"ingress,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Egress        map[string]*RouteRequests `protobuf:"bytes,2,rep,name=egress,proto3" json:"egress,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Requests) Reset() {
+	*x = Requests{}
+	mi := &file_spectre_v1_spectre_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Requests) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Requests) ProtoMessage() {}
+
+func (x *Requests) ProtoReflect() protoreflect.Message {
+	mi := &file_spectre_v1_spectre_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Requests.ProtoReflect.Descriptor instead.
+func (*Requests) Descriptor() ([]byte, []int) {
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *Requests) GetIngress() map[string]*RouteRequests {
+	if x != nil {
+		return x.Ingress
+	}
+	return nil
+}
+
+func (x *Requests) GetEgress() map[string]*RouteRequests {
+	if x != nil {
+		return x.Egress
+	}
+	return nil
+}
+
+// RouteRequests counts one protocol's requests through a proxy on each route.
+type RouteRequests struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Routes map[string]*SideCounts `protobuf:"bytes,1,rep,name=routes,proto3" json:"routes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Other counts requests to routes beyond the most a mirror counts.
+	Other         *SideCounts `protobuf:"bytes,2,opt,name=other,proto3" json:"other,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RouteRequests) Reset() {
+	*x = RouteRequests{}
+	mi := &file_spectre_v1_spectre_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RouteRequests) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RouteRequests) ProtoMessage() {}
+
+func (x *RouteRequests) ProtoReflect() protoreflect.Message {
+	mi := &file_spectre_v1_spectre_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RouteRequests.ProtoReflect.Descriptor instead.
+func (*RouteRequests) Descriptor() ([]byte, []int) {
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *RouteRequests) GetRoutes() map[string]*SideCounts {
+	if x != nil {
+		return x.Routes
+	}
+	return nil
+}
+
+func (x *RouteRequests) GetOther() *SideCounts {
+	if x != nil {
+		return x.Other
+	}
+	return nil
+}
+
+// SideCounts counts the requests from the reference and from the candidate.
+type SideCounts struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Reference     uint64                 `protobuf:"varint,1,opt,name=reference,proto3" json:"reference,omitempty"`
+	Candidate     uint64                 `protobuf:"varint,2,opt,name=candidate,proto3" json:"candidate,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SideCounts) Reset() {
+	*x = SideCounts{}
+	mi := &file_spectre_v1_spectre_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SideCounts) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SideCounts) ProtoMessage() {}
+
+func (x *SideCounts) ProtoReflect() protoreflect.Message {
+	mi := &file_spectre_v1_spectre_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SideCounts.ProtoReflect.Descriptor instead.
+func (*SideCounts) Descriptor() ([]byte, []int) {
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *SideCounts) GetReference() uint64 {
+	if x != nil {
+		return x.Reference
+	}
+	return 0
+}
+
+func (x *SideCounts) GetCandidate() uint64 {
+	if x != nil {
+		return x.Candidate
+	}
+	return 0
+}
+
 // Calls counts the requests on each route whose responses the mirror's ingress
 // proxy compared.
 type Calls struct {
@@ -1235,7 +1513,7 @@ type Calls struct {
 
 func (x *Calls) Reset() {
 	*x = Calls{}
-	mi := &file_spectre_v1_spectre_proto_msgTypes[13]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1247,7 +1525,7 @@ func (x *Calls) String() string {
 func (*Calls) ProtoMessage() {}
 
 func (x *Calls) ProtoReflect() protoreflect.Message {
-	mi := &file_spectre_v1_spectre_proto_msgTypes[13]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1260,7 +1538,7 @@ func (x *Calls) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Calls.ProtoReflect.Descriptor instead.
 func (*Calls) Descriptor() ([]byte, []int) {
-	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{13}
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *Calls) GetRoutes() map[string]uint64 {
@@ -1292,7 +1570,7 @@ type CallTotal struct {
 
 func (x *CallTotal) Reset() {
 	*x = CallTotal{}
-	mi := &file_spectre_v1_spectre_proto_msgTypes[14]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1304,7 +1582,7 @@ func (x *CallTotal) String() string {
 func (*CallTotal) ProtoMessage() {}
 
 func (x *CallTotal) ProtoReflect() protoreflect.Message {
-	mi := &file_spectre_v1_spectre_proto_msgTypes[14]
+	mi := &file_spectre_v1_spectre_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1317,7 +1595,7 @@ func (x *CallTotal) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CallTotal.ProtoReflect.Descriptor instead.
 func (*CallTotal) Descriptor() ([]byte, []int) {
-	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{14}
+	return file_spectre_v1_spectre_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *CallTotal) GetService() string {
@@ -1367,14 +1645,15 @@ var File_spectre_v1_spectre_proto protoreflect.FileDescriptor
 const file_spectre_v1_spectre_proto_rawDesc = "" +
 	"\n" +
 	"\x18spectre/v1/spectre.proto\x12\n" +
-	"spectre.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xe0\x01\n" +
+	"spectre.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x94\x02\n" +
 	"\rUpdateRequest\x12)\n" +
 	"\x05state\x18\x01 \x01(\v2\x11.spectre.v1.StateH\x00R\x05state\x128\n" +
 	"\n" +
 	"quarantine\x18\x02 \x01(\v2\x16.spectre.v1.QuarantineH\x00R\n" +
 	"quarantine\x125\n" +
 	"\tkeepalive\x18\x03 \x01(\v2\x15.spectre.v1.KeepaliveH\x00R\tkeepalive\x12)\n" +
-	"\x05calls\x18\x04 \x01(\v2\x11.spectre.v1.CallsH\x00R\x05callsB\b\n" +
+	"\x05calls\x18\x04 \x01(\v2\x11.spectre.v1.CallsH\x00R\x05calls\x122\n" +
+	"\brequests\x18\x05 \x01(\v2\x14.spectre.v1.RequestsH\x00R\brequestsB\b\n" +
 	"\x06update\"\v\n" +
 	"\tKeepalive\"\x10\n" +
 	"\x0eUpdateResponse\"\xca\x01\n" +
@@ -1393,6 +1672,10 @@ const file_spectre_v1_spectre_proto_rawDesc = "" +
 	"\vdivergences\x18\x02 \x03(\v2\x16.spectre.v1.DivergenceR\vdivergences\x126\n" +
 	"\vcall_totals\x18\x03 \x03(\v2\x15.spectre.v1.CallTotalR\n" +
 	"callTotals\"U\n" +
+	"\x17WatchDivergencesRequest\x12:\n" +
+	"\x06filter\x18\x01 \x01(\v2\".spectre.v1.ListDivergencesRequestR\x06filter\"[\n" +
+	"\x18WatchDivergencesResponse\x12?\n" +
+	"\bsnapshot\x18\x01 \x01(\v2#.spectre.v1.ListDivergencesResponseR\bsnapshot\"U\n" +
 	"\x17ClearDivergencesRequest\x12\x18\n" +
 	"\aservice\x18\x01 \x01(\tR\aservice\x12 \n" +
 	"\venvironment\x18\x02 \x01(\tR\venvironment\"\x1a\n" +
@@ -1444,7 +1727,7 @@ const file_spectre_v1_spectre_proto_rawDesc = "" +
 	"\aTraffic\x123\n" +
 	"\tdirection\x18\x01 \x01(\x0e2\x15.spectre.v1.DirectionR\tdirection\x12\x1a\n" +
 	"\bprotocol\x18\x02 \x01(\tR\bprotocol\x12\x14\n" +
-	"\x05route\x18\x03 \x01(\tR\x05route\"\xb0\x02\n" +
+	"\x05route\x18\x03 \x01(\tR\x05route\"\xe2\x02\n" +
 	"\x05State\x12\x18\n" +
 	"\aservice\x18\x01 \x01(\tR\aservice\x12 \n" +
 	"\venvironment\x18\x02 \x01(\tR\venvironment\x12\x1a\n" +
@@ -1453,7 +1736,27 @@ const file_spectre_v1_spectre_proto_rawDesc = "" +
 	"\x06uptime\x18\x05 \x01(\v2\x19.google.protobuf.DurationR\x06uptime\x128\n" +
 	"\vquarantines\x18\x06 \x03(\v2\x16.spectre.v1.QuarantineR\vquarantines\x12'\n" +
 	"\x05calls\x18\a \x01(\v2\x11.spectre.v1.CallsR\x05calls\x12\x10\n" +
-	"\x03run\x18\b \x01(\tR\x03run\"\x8f\x01\n" +
+	"\x03run\x18\b \x01(\tR\x03run\x120\n" +
+	"\brequests\x18\t \x01(\v2\x14.spectre.v1.RequestsR\brequests\"\xae\x02\n" +
+	"\bRequests\x12;\n" +
+	"\aingress\x18\x01 \x03(\v2!.spectre.v1.Requests.IngressEntryR\aingress\x128\n" +
+	"\x06egress\x18\x02 \x03(\v2 .spectre.v1.Requests.EgressEntryR\x06egress\x1aU\n" +
+	"\fIngressEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12/\n" +
+	"\x05value\x18\x02 \x01(\v2\x19.spectre.v1.RouteRequestsR\x05value:\x028\x01\x1aT\n" +
+	"\vEgressEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12/\n" +
+	"\x05value\x18\x02 \x01(\v2\x19.spectre.v1.RouteRequestsR\x05value:\x028\x01\"\xcf\x01\n" +
+	"\rRouteRequests\x12=\n" +
+	"\x06routes\x18\x01 \x03(\v2%.spectre.v1.RouteRequests.RoutesEntryR\x06routes\x12,\n" +
+	"\x05other\x18\x02 \x01(\v2\x16.spectre.v1.SideCountsR\x05other\x1aQ\n" +
+	"\vRoutesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12,\n" +
+	"\x05value\x18\x02 \x01(\v2\x16.spectre.v1.SideCountsR\x05value:\x028\x01\"H\n" +
+	"\n" +
+	"SideCounts\x12\x1c\n" +
+	"\treference\x18\x01 \x01(\x04R\treference\x12\x1c\n" +
+	"\tcandidate\x18\x02 \x01(\x04R\tcandidate\"\x8f\x01\n" +
 	"\x05Calls\x125\n" +
 	"\x06routes\x18\x01 \x03(\v2\x1d.spectre.v1.Calls.RoutesEntryR\x06routes\x12\x14\n" +
 	"\x05other\x18\x02 \x01(\x04R\x05other\x1a9\n" +
@@ -1483,10 +1786,11 @@ const file_spectre_v1_spectre_proto_rawDesc = "" +
 	"\x10JSON_TYPE_NUMBER\x10\x03\x12\x14\n" +
 	"\x10JSON_TYPE_STRING\x10\x04\x12\x14\n" +
 	"\x10JSON_TYPE_OBJECT\x10\x05\x12\x12\n" +
-	"\x0eJSON_TYPE_LIST\x10\x062\x8e\x02\n" +
+	"\x0eJSON_TYPE_LIST\x10\x062\xef\x02\n" +
 	"\x0eSpectreService\x12A\n" +
 	"\x06Update\x12\x19.spectre.v1.UpdateRequest\x1a\x1a.spectre.v1.UpdateResponse(\x01\x12Z\n" +
-	"\x0fListDivergences\x12\".spectre.v1.ListDivergencesRequest\x1a#.spectre.v1.ListDivergencesResponse\x12]\n" +
+	"\x0fListDivergences\x12\".spectre.v1.ListDivergencesRequest\x1a#.spectre.v1.ListDivergencesResponse\x12_\n" +
+	"\x10WatchDivergences\x12#.spectre.v1.WatchDivergencesRequest\x1a$.spectre.v1.WatchDivergencesResponse0\x01\x12]\n" +
 	"\x10ClearDivergences\x12#.spectre.v1.ClearDivergencesRequest\x1a$.spectre.v1.ClearDivergencesResponseB.Z,github.com/block/spectre/spectrepb;spectrepbb\x06proto3"
 
 var (
@@ -1502,7 +1806,7 @@ func file_spectre_v1_spectre_proto_rawDescGZIP() []byte {
 }
 
 var file_spectre_v1_spectre_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_spectre_v1_spectre_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_spectre_v1_spectre_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
 var file_spectre_v1_spectre_proto_goTypes = []any{
 	(Direction)(0),                   // 0: spectre.v1.Direction
 	(JSONType)(0),                    // 1: spectre.v1.JSONType
@@ -1514,57 +1818,78 @@ var file_spectre_v1_spectre_proto_goTypes = []any{
 	(*UpdateResponse)(nil),           // 7: spectre.v1.UpdateResponse
 	(*ListDivergencesRequest)(nil),   // 8: spectre.v1.ListDivergencesRequest
 	(*ListDivergencesResponse)(nil),  // 9: spectre.v1.ListDivergencesResponse
-	(*ClearDivergencesRequest)(nil),  // 10: spectre.v1.ClearDivergencesRequest
-	(*ClearDivergencesResponse)(nil), // 11: spectre.v1.ClearDivergencesResponse
-	(*Divergence)(nil),               // 12: spectre.v1.Divergence
-	(*Quarantine)(nil),               // 13: spectre.v1.Quarantine
-	(*Difference)(nil),               // 14: spectre.v1.Difference
-	(*Statuses)(nil),                 // 15: spectre.v1.Statuses
-	(*Traffic)(nil),                  // 16: spectre.v1.Traffic
-	(*State)(nil),                    // 17: spectre.v1.State
-	(*Calls)(nil),                    // 18: spectre.v1.Calls
-	(*CallTotal)(nil),                // 19: spectre.v1.CallTotal
-	nil,                              // 20: spectre.v1.Calls.RoutesEntry
-	(*timestamppb.Timestamp)(nil),    // 21: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),      // 22: google.protobuf.Duration
+	(*WatchDivergencesRequest)(nil),  // 10: spectre.v1.WatchDivergencesRequest
+	(*WatchDivergencesResponse)(nil), // 11: spectre.v1.WatchDivergencesResponse
+	(*ClearDivergencesRequest)(nil),  // 12: spectre.v1.ClearDivergencesRequest
+	(*ClearDivergencesResponse)(nil), // 13: spectre.v1.ClearDivergencesResponse
+	(*Divergence)(nil),               // 14: spectre.v1.Divergence
+	(*Quarantine)(nil),               // 15: spectre.v1.Quarantine
+	(*Difference)(nil),               // 16: spectre.v1.Difference
+	(*Statuses)(nil),                 // 17: spectre.v1.Statuses
+	(*Traffic)(nil),                  // 18: spectre.v1.Traffic
+	(*State)(nil),                    // 19: spectre.v1.State
+	(*Requests)(nil),                 // 20: spectre.v1.Requests
+	(*RouteRequests)(nil),            // 21: spectre.v1.RouteRequests
+	(*SideCounts)(nil),               // 22: spectre.v1.SideCounts
+	(*Calls)(nil),                    // 23: spectre.v1.Calls
+	(*CallTotal)(nil),                // 24: spectre.v1.CallTotal
+	nil,                              // 25: spectre.v1.Requests.IngressEntry
+	nil,                              // 26: spectre.v1.Requests.EgressEntry
+	nil,                              // 27: spectre.v1.RouteRequests.RoutesEntry
+	nil,                              // 28: spectre.v1.Calls.RoutesEntry
+	(*timestamppb.Timestamp)(nil),    // 29: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),      // 30: google.protobuf.Duration
 }
 var file_spectre_v1_spectre_proto_depIdxs = []int32{
-	17, // 0: spectre.v1.UpdateRequest.state:type_name -> spectre.v1.State
-	13, // 1: spectre.v1.UpdateRequest.quarantine:type_name -> spectre.v1.Quarantine
+	19, // 0: spectre.v1.UpdateRequest.state:type_name -> spectre.v1.State
+	15, // 1: spectre.v1.UpdateRequest.quarantine:type_name -> spectre.v1.Quarantine
 	6,  // 2: spectre.v1.UpdateRequest.keepalive:type_name -> spectre.v1.Keepalive
-	18, // 3: spectre.v1.UpdateRequest.calls:type_name -> spectre.v1.Calls
-	17, // 4: spectre.v1.ListDivergencesResponse.states:type_name -> spectre.v1.State
-	12, // 5: spectre.v1.ListDivergencesResponse.divergences:type_name -> spectre.v1.Divergence
-	19, // 6: spectre.v1.ListDivergencesResponse.call_totals:type_name -> spectre.v1.CallTotal
-	13, // 7: spectre.v1.Divergence.quarantine:type_name -> spectre.v1.Quarantine
-	21, // 8: spectre.v1.Quarantine.since:type_name -> google.protobuf.Timestamp
-	2,  // 9: spectre.v1.Quarantine.kind:type_name -> spectre.v1.Quarantine.Kind
-	16, // 10: spectre.v1.Quarantine.traffic:type_name -> spectre.v1.Traffic
-	0,  // 11: spectre.v1.Quarantine.direction:type_name -> spectre.v1.Direction
-	14, // 12: spectre.v1.Quarantine.differences:type_name -> spectre.v1.Difference
-	3,  // 13: spectre.v1.Difference.change:type_name -> spectre.v1.Difference.Change
-	1,  // 14: spectre.v1.Difference.reference_type:type_name -> spectre.v1.JSONType
-	1,  // 15: spectre.v1.Difference.candidate_type:type_name -> spectre.v1.JSONType
-	15, // 16: spectre.v1.Difference.statuses:type_name -> spectre.v1.Statuses
-	0,  // 17: spectre.v1.Traffic.direction:type_name -> spectre.v1.Direction
-	22, // 18: spectre.v1.State.uptime:type_name -> google.protobuf.Duration
-	13, // 19: spectre.v1.State.quarantines:type_name -> spectre.v1.Quarantine
-	18, // 20: spectre.v1.State.calls:type_name -> spectre.v1.Calls
-	20, // 21: spectre.v1.Calls.routes:type_name -> spectre.v1.Calls.RoutesEntry
-	21, // 22: spectre.v1.CallTotal.since:type_name -> google.protobuf.Timestamp
-	4,  // 23: spectre.v1.CallTotal.start:type_name -> spectre.v1.CallTotal.Start
-	18, // 24: spectre.v1.CallTotal.calls:type_name -> spectre.v1.Calls
-	5,  // 25: spectre.v1.SpectreService.Update:input_type -> spectre.v1.UpdateRequest
-	8,  // 26: spectre.v1.SpectreService.ListDivergences:input_type -> spectre.v1.ListDivergencesRequest
-	10, // 27: spectre.v1.SpectreService.ClearDivergences:input_type -> spectre.v1.ClearDivergencesRequest
-	7,  // 28: spectre.v1.SpectreService.Update:output_type -> spectre.v1.UpdateResponse
-	9,  // 29: spectre.v1.SpectreService.ListDivergences:output_type -> spectre.v1.ListDivergencesResponse
-	11, // 30: spectre.v1.SpectreService.ClearDivergences:output_type -> spectre.v1.ClearDivergencesResponse
-	28, // [28:31] is the sub-list for method output_type
-	25, // [25:28] is the sub-list for method input_type
-	25, // [25:25] is the sub-list for extension type_name
-	25, // [25:25] is the sub-list for extension extendee
-	0,  // [0:25] is the sub-list for field type_name
+	23, // 3: spectre.v1.UpdateRequest.calls:type_name -> spectre.v1.Calls
+	20, // 4: spectre.v1.UpdateRequest.requests:type_name -> spectre.v1.Requests
+	19, // 5: spectre.v1.ListDivergencesResponse.states:type_name -> spectre.v1.State
+	14, // 6: spectre.v1.ListDivergencesResponse.divergences:type_name -> spectre.v1.Divergence
+	24, // 7: spectre.v1.ListDivergencesResponse.call_totals:type_name -> spectre.v1.CallTotal
+	8,  // 8: spectre.v1.WatchDivergencesRequest.filter:type_name -> spectre.v1.ListDivergencesRequest
+	9,  // 9: spectre.v1.WatchDivergencesResponse.snapshot:type_name -> spectre.v1.ListDivergencesResponse
+	15, // 10: spectre.v1.Divergence.quarantine:type_name -> spectre.v1.Quarantine
+	29, // 11: spectre.v1.Quarantine.since:type_name -> google.protobuf.Timestamp
+	2,  // 12: spectre.v1.Quarantine.kind:type_name -> spectre.v1.Quarantine.Kind
+	18, // 13: spectre.v1.Quarantine.traffic:type_name -> spectre.v1.Traffic
+	0,  // 14: spectre.v1.Quarantine.direction:type_name -> spectre.v1.Direction
+	16, // 15: spectre.v1.Quarantine.differences:type_name -> spectre.v1.Difference
+	3,  // 16: spectre.v1.Difference.change:type_name -> spectre.v1.Difference.Change
+	1,  // 17: spectre.v1.Difference.reference_type:type_name -> spectre.v1.JSONType
+	1,  // 18: spectre.v1.Difference.candidate_type:type_name -> spectre.v1.JSONType
+	17, // 19: spectre.v1.Difference.statuses:type_name -> spectre.v1.Statuses
+	0,  // 20: spectre.v1.Traffic.direction:type_name -> spectre.v1.Direction
+	30, // 21: spectre.v1.State.uptime:type_name -> google.protobuf.Duration
+	15, // 22: spectre.v1.State.quarantines:type_name -> spectre.v1.Quarantine
+	23, // 23: spectre.v1.State.calls:type_name -> spectre.v1.Calls
+	20, // 24: spectre.v1.State.requests:type_name -> spectre.v1.Requests
+	25, // 25: spectre.v1.Requests.ingress:type_name -> spectre.v1.Requests.IngressEntry
+	26, // 26: spectre.v1.Requests.egress:type_name -> spectre.v1.Requests.EgressEntry
+	27, // 27: spectre.v1.RouteRequests.routes:type_name -> spectre.v1.RouteRequests.RoutesEntry
+	22, // 28: spectre.v1.RouteRequests.other:type_name -> spectre.v1.SideCounts
+	28, // 29: spectre.v1.Calls.routes:type_name -> spectre.v1.Calls.RoutesEntry
+	29, // 30: spectre.v1.CallTotal.since:type_name -> google.protobuf.Timestamp
+	4,  // 31: spectre.v1.CallTotal.start:type_name -> spectre.v1.CallTotal.Start
+	23, // 32: spectre.v1.CallTotal.calls:type_name -> spectre.v1.Calls
+	21, // 33: spectre.v1.Requests.IngressEntry.value:type_name -> spectre.v1.RouteRequests
+	21, // 34: spectre.v1.Requests.EgressEntry.value:type_name -> spectre.v1.RouteRequests
+	22, // 35: spectre.v1.RouteRequests.RoutesEntry.value:type_name -> spectre.v1.SideCounts
+	5,  // 36: spectre.v1.SpectreService.Update:input_type -> spectre.v1.UpdateRequest
+	8,  // 37: spectre.v1.SpectreService.ListDivergences:input_type -> spectre.v1.ListDivergencesRequest
+	10, // 38: spectre.v1.SpectreService.WatchDivergences:input_type -> spectre.v1.WatchDivergencesRequest
+	12, // 39: spectre.v1.SpectreService.ClearDivergences:input_type -> spectre.v1.ClearDivergencesRequest
+	7,  // 40: spectre.v1.SpectreService.Update:output_type -> spectre.v1.UpdateResponse
+	9,  // 41: spectre.v1.SpectreService.ListDivergences:output_type -> spectre.v1.ListDivergencesResponse
+	11, // 42: spectre.v1.SpectreService.WatchDivergences:output_type -> spectre.v1.WatchDivergencesResponse
+	13, // 43: spectre.v1.SpectreService.ClearDivergences:output_type -> spectre.v1.ClearDivergencesResponse
+	40, // [40:44] is the sub-list for method output_type
+	36, // [36:40] is the sub-list for method input_type
+	36, // [36:36] is the sub-list for extension type_name
+	36, // [36:36] is the sub-list for extension extendee
+	0,  // [0:36] is the sub-list for field type_name
 }
 
 func init() { file_spectre_v1_spectre_proto_init() }
@@ -1577,16 +1902,17 @@ func file_spectre_v1_spectre_proto_init() {
 		(*UpdateRequest_Quarantine)(nil),
 		(*UpdateRequest_Keepalive)(nil),
 		(*UpdateRequest_Calls)(nil),
+		(*UpdateRequest_Requests)(nil),
 	}
 	file_spectre_v1_spectre_proto_msgTypes[3].OneofWrappers = []any{}
-	file_spectre_v1_spectre_proto_msgTypes[8].OneofWrappers = []any{}
+	file_spectre_v1_spectre_proto_msgTypes[10].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_spectre_v1_spectre_proto_rawDesc), len(file_spectre_v1_spectre_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   16,
+			NumMessages:   24,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

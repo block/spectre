@@ -5,22 +5,30 @@ package integration_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/alecthomas/assert/v2"
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 	"github.com/go-mysql-org/go-mysql/client"
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
+	"go.jetify.com/typeid"
 
+	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/integration/it"
 	"github.com/block/spectre/internal/model"
+	"github.com/block/spectre/internal/protocols/mysql/normaliser"
+	"github.com/block/spectre/internal/protocols/mysql/scripted"
+	"github.com/block/spectre/internal/protocols/mysql/session"
 )
 
 const (
@@ -53,9 +61,10 @@ const (
 		}
 	`
 
-	selectOrdersDigest = "SELECT `id` , `label` FROM `orders` WHERE `merchant_id` = ? ORDER BY `id`"
-	selectItemsDigest  = "SELECT `id` , `sku` , `quantity` FROM `items` WHERE `order_id` = ? ORDER BY `id`"
-	selectJoinDigest   = "SELECT `o` . `id` , `o` . `label` , `i` . `id` AS `item` , `i` . `sku` , `i` . `quantity` " +
+	selectMerchantOneOrders = "SELECT id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
+	selectOrdersDigest      = "SELECT `id` , `label` FROM `orders` WHERE `merchant_id` = ? ORDER BY `id`"
+	selectItemsDigest       = "SELECT `id` , `sku` , `quantity` FROM `items` WHERE `order_id` = ? ORDER BY `id`"
+	selectJoinDigest        = "SELECT `o` . `id` , `o` . `label` , `i` . `id` AS `item` , `i` . `sku` , `i` . `quantity` " +
 		"FROM `orders` `o` LEFT JOIN `items` `i` ON `i` . `order_id` = `o` . `id` WHERE `o` . `merchant_id` = ? ORDER BY `o` . `id` , `i` . `id`"
 
 	// Merchant 1's orders 7 and 9 have items; order 8 has none, so it has no totals.
@@ -93,7 +102,7 @@ func TestMySQLCandidateStatementTheReferenceNeverRanQuarantines(t *testing.T) {
 	m := startOrdersMirror(t)
 
 	// No reference statement read order 99's items, so the candidate gets an error, not rows.
-	_, err := selectItemsOf(t.Context(), m.MySQL().Candidate, 99)
+	_, err := selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 99)
 	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
 	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT", "no matching reference request within 500ms"))
 	m.MySQL().ExpectStatements(map[string]uint64{})
@@ -103,10 +112,1117 @@ func TestMySQLReferenceStatementTheCandidateNeverRanQuarantines(t *testing.T) {
 	m := startOrdersMirror(t)
 
 	// The reference reads order 7's items, and the candidate never asks for them.
-	items, err := selectItemsOf(t.Context(), m.MySQL().Reference, 7)
+	items, err := selectItemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest, 7)
 	assert.NoError(t, err)
 	assert.Equal(t, []item{{ID: 1, SKU: Some("apple"), Quantity: 2}, {ID: 2, Quantity: 1}}, items)
 	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT", "no matching candidate request within 500ms"))
+}
+
+func TestMySQLCandidateStatementWithoutARequestIDQuarantines(t *testing.T) {
+	m := startOrdersMirror(t)
+
+	_, err := m.MySQL().Candidate.ExecContext(t.Context(), "SELECT sku FROM items WHERE id = 3")
+	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, "SELECT", "candidate request carries no SPECTRE request ID"))
+}
+
+func TestMySQLCandidateStatementWithAMalformedRequestIDQuarantines(t *testing.T) {
+	m := startOrdersMirror(t)
+
+	_, err := m.MySQL().Candidate.ExecContext(t.Context(), "SELECT sku FROM items WHERE id = 3 /* srid_nonsense */")
+	assert.Contains(t, err.Error(), "SPECTRE: request ID is invalid")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, "SELECT", "statement carries a malformed SPECTRE request ID"))
+}
+
+// No candidate statement can pair with a reference statement that names no request, so it quarantines.
+func TestMySQLReferenceStatementWithoutARequestIDQuarantines(t *testing.T) {
+	m := startOrdersMirror(t)
+
+	items, err := selectItemsOf(t.Context(), m.MySQL().Reference, func(statement string) string { return statement }, 7)
+	assert.NoError(t, err)
+	assert.Equal(t, []item{{ID: 1, SKU: Some("apple"), Quantity: 2}, {ID: 2, Quantity: 1}}, items)
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID"))
+}
+
+// SET statements only change session state, so neither side's are paired, and they need no request ID.
+// The sides reach the same session with different statements, so their statements pair.
+func TestMySQLStatementsPairByTheSessionTheyRunUnder(t *testing.T) {
+	m := startOrdersMirror(t)
+	reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+	executed(t, reference, "SET time_zone = '+0:00', @mark = 1")
+	executed(t, candidate, "SET @mark = 1")
+	executed(t, candidate, "SET @@SESSION.time_zone = '+00:00'")
+
+	expected := rowsOf(t, executed(t, reference, it.InTestRequest(selectMerchantOneOrders)))
+	assert.Equal(t, expected, rowsOf(t, executed(t, candidate, it.InTestRequest(selectMerchantOneOrders))))
+	m.ExpectCalls(it.Calls{})
+}
+
+func TestMySQLCandidateStatementUnderOtherSettingsDiverges(t *testing.T) {
+	m := startOrdersMirror(t)
+	reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+	executed(t, reference, "SET time_zone = '+00:00'")
+	executed(t, candidate, "SET time_zone = '+01:00'")
+
+	executed(t, reference, it.InTestRequest(selectMerchantOneOrders))
+	_, err := candidate.Execute(it.InTestRequest(selectMerchantOneOrders))
+	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(model.QuarantineReason{
+		Kind:        model.QuarantineDivergent,
+		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+		Differences: []model.Difference{{Path: "$.context.settings.time_zone.minutes", Change: model.ChangeChanged, Count: 1}},
+	})
+}
+
+// A candidate whose session differs from the reference's in a compared setting diverges, naming it.
+func TestMySQLCandidateUnderAnotherSessionDiverges(t *testing.T) {
+	for name, test := range map[string]struct {
+		reference, candidate string
+		differences          []model.Difference
+	}{
+		"SQLMode": {
+			reference: "SET sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES')", candidate: "SET sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')",
+			differences: []model.Difference{{Path: "$.context.settings.sql_mode[*]", Change: model.ChangeChanged, Count: 3}},
+		},
+		"ResultsCharacterSet": {
+			reference: "SET NAMES utf8mb4", candidate: "SET character_set_results = NULL",
+			differences: []model.Difference{{
+				Path: "$.context.settings.character_set_results", Change: model.ChangeRetyped, Count: 1,
+				Retype: Some(model.Retype{Reference: "string", Candidate: "null"}),
+			}},
+		},
+		"Isolation": {
+			reference: "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED", candidate: "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+			differences: []model.Difference{{Path: "$.context.characteristics.isolation", Change: model.ChangeChanged, Count: 1}},
+		},
+		"UserVariable": {
+			reference: "SET @limit = 3", candidate: "SET @limit = '3'",
+			differences: []model.Difference{
+				{Path: "$.context.variables[*][*]", Change: model.ChangeAdded, Count: 1},
+				{Path: "$.context.variables[*].type", Change: model.ChangeChanged, Count: 1},
+				{Path: "$.context.variables[*].value", Change: model.ChangeRetyped, Count: 1, Retype: Some(model.Retype{Reference: "number", Candidate: "string"})},
+			},
+		},
+		"UserVariableCollation": {
+			reference: "SET @name = _latin1'a'", candidate: "SET @name = 'a'",
+			differences: []model.Difference{{Path: "$.context.variables[*].collation", Change: model.ChangeChanged, Count: 1}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t)
+			reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+			executed(t, reference, test.reference)
+			executed(t, candidate, test.candidate)
+
+			executed(t, reference, it.InTestRequest(selectMerchantOneOrders))
+			_, err := candidate.Execute(it.InTestRequest(selectMerchantOneOrders))
+			assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+			m.ExpectQuarantine(model.QuarantineReason{
+				Kind:        model.QuarantineDivergent,
+				Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+				Differences: test.differences,
+			})
+		})
+	}
+}
+
+func TestMySQLScriptsNormaliseTheSessionStatementsRunUnder(t *testing.T) {
+	m := startOrdersMirror(t, it.Scripts(`
+		import { field } from "spectre";
+		import type { Context } from "spectre.mysql";
+
+		field<Context, "settings">(({ time_zone, ...settings }) => settings);
+	`))
+	reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+	executed(t, reference, "SET time_zone = '+00:00'")
+	executed(t, candidate, "SET time_zone = '+01:00'")
+
+	expected := rowsOf(t, executed(t, reference, it.InTestRequest(selectMerchantOneOrders)))
+	assert.Equal(t, expected, rowsOf(t, executed(t, candidate, it.InTestRequest(selectMerchantOneOrders))))
+	m.ExpectCalls(it.Calls{})
+}
+
+// A statement under a setting that SPECTRE cannot evaluate quarantines on either side, naming the setting.
+func TestMySQLStatementUnderAnUnknownSettingQuarantines(t *testing.T) {
+	const unknown = "time_zone is unknown: UPPER is not evaluated"
+	for name, candidateSets := range map[string]bool{"Reference": false, "Candidate": true} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t)
+			conn := m.MySQL().ConnectReference()
+			if candidateSets {
+				conn = m.MySQL().ConnectCandidate()
+			}
+			executed(t, conn, "SET time_zone = UPPER('+00:00')")
+
+			result, err := conn.Execute(it.InTestRequest(selectMerchantOneOrders))
+			if candidateSets {
+				assert.Contains(t, err.Error(), "SPECTRE: "+unknown)
+			} else {
+				assert.NoError(t, err)
+				assert.Equal(t, [][]Option[string]{{Some("7"), Some("A")}, {Some("8"), Some("B")}, {Some("9"), Some("C")}}, rowsOf(t, result))
+			}
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "SELECT", unknown))
+		})
+	}
+}
+
+// executed runs a statement that must succeed on a connection.
+func executed(t *testing.T, conn *client.Conn, statement string) *gomysql.Result {
+	t.Helper()
+	result, err := conn.Execute(statement)
+	assert.NoError(t, err)
+	return result
+}
+
+// The session must read each setting and user variable as the server does, or identical sessions on
+// the two sides would differ.
+func TestMySQLSessionFollowsTheServer(t *testing.T) {
+	m := startOrdersMirror(t)
+	for name, statements := range map[string][]string{
+		"Fresh":               {},
+		"Offset":              {"SET time_zone = '+1:00'"},
+		"NegativeOffset":      {"SET time_zone = '-09:30'"},
+		"UTC":                 {"SET time_zone = 'utc'"},
+		"NamedZone":           {"SET time_zone = 'Australia/Sydney'"},
+		"System":              {"SET time_zone = '+01:00'", "SET time_zone = system"},
+		"RejectedZone":        {"SET time_zone = '+01:00'", "SET time_zone = 'Mars/Olympus'"},
+		"Default":             {"SET time_zone = '+01:00', sql_select_limit = 10", "SET time_zone = DEFAULT, sql_select_limit = DEFAULT"},
+		"Rails":               {"SET @@SESSION.sql_mode = CONCAT(CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), ',NO_AUTO_VALUE_ON_ZERO'), @@SESSION.sql_auto_is_null = 0, @@SESSION.wait_timeout = 2147483"},
+		"CombinedModes":       {"SET sql_mode = 'ansi,traditional'"},
+		"NoModes":             {"SET sql_mode = ''"},
+		"Names":               {"SET NAMES utf8 COLLATE utf8_bin"},
+		"NamesDefault":        {"SET NAMES latin1"},
+		"NamesUTF8MB4":        {"SET default_collation_for_utf8mb4 = utf8mb4_general_ci", "SET NAMES 'UTF8MB4'"},
+		"CharacterSets":       {"SET character_set_connection = latin1, collation_server = utf8mb3_bin"},
+		"ServerDefault":       {"SET character_set_server = latin1", "SET character_set_server = DEFAULT"},
+		"HandshakeDefaults":   {"SET NAMES latin1", "SET collation_connection = DEFAULT, character_set_results = NULL"},
+		"CharacterSet":        {"SET CHARACTER SET latin1"},
+		"NamesToTheDefault":   {"SET NAMES latin1", "SET NAMES DEFAULT"},
+		"CharsetToTheDefault": {"SET CHARACTER SET latin1", "SET CHARACTER SET DEFAULT"},
+		"OtherDatabase":       {"USE information_schema", "SET CHARACTER SET latin1"},
+		"Booleans":            {"SET foreign_key_checks = OFF, unique_checks = 0, sql_safe_updates = TRUE, sql_notes = 'on'"},
+		"Integers":            {"SET sql_select_limit = 10, group_concat_max_len = 4096, div_precision_increment = 8"},
+		"Enums":               {"SET default_storage_engine = innodb, updatable_views_with_limit = no, use_secondary_engine = forced"},
+		"Locales":             {"SET lc_time_names = 'EN_us', lc_messages = 'fr_fr'"},
+		"IntegersBelowTheirBounds": {"SET auto_increment_increment = 0, auto_increment_offset = 0, generated_random_password_length = 0, " +
+			"group_concat_max_len = 1, max_heap_table_size = 1, max_join_size = 0, max_points_in_geometry = 0, max_sort_length = 0, " +
+			"parser_max_mem_size = 1"},
+		"IntegersAboveTheirBounds": {"SET auto_increment_increment = 70000, auto_increment_offset = 70000, cte_max_recursion_depth = 5000000000, " +
+			"default_week_format = 9, div_precision_increment = 40, generated_random_password_length = 300, max_points_in_geometry = 2000000, " +
+			"max_sort_length = 9000000, max_sp_recursion_depth = 300, max_heap_table_size = 18446744073709551615"},
+		"IntegerOffItsBlock":      {"SET max_heap_table_size = 20000"},
+		"JoinSize":                {"SET max_join_size = 100"},
+		"JoinSizeSetBack":         {"SET max_join_size = 100", "SET max_join_size = DEFAULT"},
+		"BigSelectsAfterJoinSize": {"SET max_join_size = 100", "SET sql_big_selects = ON"},
+		"LaterAssignments":        {"SET @a = 1", "SET @a = 2, @B = CONCAT(@a, 'x', 2.50), @c = NULL, @e = -5"},
+		"TypedVariables":          {"SET @a = 2.50, @b = -1.5e0, @c = 18446744073709551615, @d = -9223372036854775808, @e = @@foreign_key_checks, @f = @@sql_select_limit"},
+		"NumberForAName":          {"SET time_zone = '+01:00'", "SET @zone = @@time_zone, @mode = @@sql_mode"},
+		"VariableToSetting":       {"SET @zone = '+03:00'", "SET time_zone = @zone, @zone = @@time_zone"},
+		"RejectedAssignment":      {"SET time_zone = '+01:00'", "SET time_zone = '+02:00', foreign_key_checks = 'sometimes'"},
+		"MissingSetting":          {"SET time_zone = '+01:00', No_Such_Setting = 1", "SET tx_isolation = 'READ-COMMITTED'"},
+		"MissingRead":             {"SELECT @@time_zone, @@No_Such_Setting"},
+		"Transaction":             {"SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"},
+		"VariableCollations": {"SET collation_connection = utf8mb4_bin", "SET @a = 'A', @b = _latin1'B', @c = N'C'",
+			"SET collation_connection = utf8mb4_general_ci", "SET @d = @a, @e = CONCAT(@a, 'x', 1), @f = CONCAT(1, 2), " +
+				"@g = CONCAT(CONCAT(@@time_zone, 'x'), 'y'), @h = CONCAT(@b, 'x'), @i = 'I'"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := freshServerConn(t, m)
+			state := connectionSession(t, conn)
+			for _, statement := range append(statements, "SELECT NOW()") {
+				commands := normaliser.NewParser().Parse(statement)
+				assert.Equal(t, 1, len(commands), statement)
+				_, err := state.Execute(commands[0], func(ran session.Statement) (normaliser.Reply, error) {
+					if fails, ok := ran.Fails.Get(); ok {
+						_, err := conn.ExecContext(t.Context(), statement)
+						assert.Error(t, err)
+						assert.Contains(t, err.Error(), fails.Message)
+						return fails, nil
+					}
+					if ran.Kind == session.Data {
+						context, ok := ran.Context.Get()
+						assert.True(t, ok)
+						assert.Equal(t, None[session.UnknownSetting](), ran.Unknown)
+						assert.Equal(t, serverContext(t, conn, context), contextText(context))
+					}
+					if _, err := conn.ExecContext(t.Context(), statement); err != nil {
+						return normaliser.Error{Message: err.Error()}, nil //nolint:nilerr // The server's error is the statement's reply.
+					}
+					return normaliser.OK{}, nil
+				})
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// A candidate's SET succeeds whatever its value, because the proxy answers it. So each value the session takes
+// from one must be one the server would accept and read the same way, or unknown.
+func TestMySQLSessionKnowsOnlyValuesTheServerAccepts(t *testing.T) {
+	m := startOrdersMirror(t)
+	for name, statement := range map[string]string{
+		"IntegerString":       "SET sql_select_limit = '10'",
+		"IntegerSpaced":       "SET sql_select_limit = ' 10'",
+		"BooleanOn":           "SET foreign_key_checks = 'on'",
+		"BooleanTrueString":   "SET foreign_key_checks = 'true'",
+		"BooleanOneString":    "SET foreign_key_checks = '1'",
+		"BooleanSpaced":       "SET foreign_key_checks = ' off'",
+		"BooleanTrailing":     "SET foreign_key_checks = 'off '",
+		"BooleanTwo":          "SET foreign_key_checks = 2",
+		"EnumSpaced":          "SET updatable_views_with_limit = ' no'",
+		"EnumTrailing":        "SET updatable_views_with_limit = 'no '",
+		"EnumNumber":          "SET updatable_views_with_limit = 0",
+		"ModesSpaced":         "SET sql_mode = 'ANSI, TRADITIONAL'",
+		"ModesLeading":        "SET sql_mode = ' ANSI'",
+		"ModesTrailing":       "SET sql_mode = 'ANSI '",
+		"ModesEmptyElement":   "SET sql_mode = 'ANSI,,TRADITIONAL'",
+		"ModesTrailingComma":  "SET sql_mode = 'ANSI,'",
+		"ModesNumber":         "SET sql_mode = 2",
+		"OffsetHighest":       "SET time_zone = '+14:00'",
+		"OffsetTooHigh":       "SET time_zone = '+14:01'",
+		"OffsetLowest":        "SET time_zone = '-13:59'",
+		"OffsetTooLow":        "SET time_zone = '-14:00'",
+		"OffsetSpaced":        "SET time_zone = ' +01:00'",
+		"OffsetOneDigit":      "SET time_zone = '+1:5'",
+		"OffsetNoMinutes":     "SET time_zone = '+01'",
+		"OffsetMinusZero":     "SET time_zone = '-00:00'",
+		"NamedZoneCase":       "SET time_zone = 'australia/sydney'",
+		"SystemSpaced":        "SET time_zone = ' SYSTEM'",
+		"CharacterSetSpaced":  "SET character_set_client = ' latin1'",
+		"CharacterSetUnknown": "SET character_set_client = 'klingon'",
+		"CharacterSetNumber":  "SET character_set_client = 8",
+		"WideClient":          "SET character_set_client = utf16",
+		"WideNames":           "SET NAMES utf16",
+		"NamesOtherCollation": "SET NAMES latin1 COLLATE utf8mb4_bin",
+		"CollationSpaced":     "SET collation_connection = ' latin1_bin'",
+		"CollationNumber":     "SET collation_connection = 47",
+		"LocaleSpaced":        "SET lc_time_names = ' en_US'",
+		"LocaleNumber":        "SET lc_time_names = 0",
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := freshServerConn(t, m)
+			state := connectionSession(t, conn)
+			_, serverErr := conn.ExecContext(t.Context(), statement)
+			commands := normaliser.NewParser().Parse(statement)
+			assert.Equal(t, 1, len(commands), statement)
+			ran := execute(t, state, commands[0], normaliser.OK{})
+			if ran.Kind == session.Unsupported {
+				return
+			}
+			if ran.Fails.Ok() {
+				assert.Error(t, serverErr, "the session fails a statement that the server accepts")
+				return
+			}
+			read := execute(t, state, normaliser.NewParser().Parse("SELECT NOW()")[0], normaliser.Rows{})
+			if read.Unknown.Ok() {
+				return
+			}
+			assert.NoError(t, serverErr, "the session knows a value that the server rejects")
+			context, ok := read.Context.Get()
+			assert.True(t, ok)
+			assert.Equal(t, serverContext(t, conn, context), contextText(context))
+		})
+	}
+}
+
+// execute runs a command through a session as if it gave reply, and returns how the session saw it.
+func execute(t *testing.T, state *session.Session, command normaliser.Command, reply normaliser.Reply) session.Statement {
+	t.Helper()
+	var ran session.Statement
+	_, err := state.Execute(command, func(statement session.Statement) (normaliser.Reply, error) {
+		ran = statement
+		return reply, nil
+	})
+	assert.NoError(t, err)
+	return ran
+}
+
+// connectionSession starts a session as the proxy would for a connection that it has not yet changed.
+func connectionSession(t *testing.T, conn *sql.Conn) *session.Session {
+	t.Helper()
+	var collation uint8
+	assert.NoError(t, conn.QueryRowContext(t.Context(),
+		"SELECT ID FROM information_schema.COLLATIONS WHERE COLLATION_NAME = @@collation_connection").Scan(&collation))
+	database := None[string]()
+	assert.NoError(t, conn.QueryRowContext(t.Context(), "SELECT DATABASE()").Scan(&database))
+	return session.New(serverDefaults(t, conn), collation, database)
+}
+
+// freshServerConn connects to the mirror's database itself, on a connection that no other test used.
+func freshServerConn(t *testing.T, m *it.Mirror) *sql.Conn {
+	t.Helper()
+	conn, err := m.MySQL().Server().Conn(t.Context())
+	assert.NoError(t, err)
+	t.Cleanup(func() {
+		// A bad connection is closed rather than returned to the pool, so its session dies with it.
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		_ = conn.Close()
+	})
+	return conn
+}
+
+// serverDefaults reads the defaults of a connection's server, as the proxy does.
+func serverDefaults(t *testing.T, conn *sql.Conn) session.Defaults {
+	t.Helper()
+	sessionQuery, globalQuery := session.DefaultsQueries()
+	read := []map[string]Option[string]{}
+	for _, query := range []string{sessionQuery, globalQuery} {
+		rows, err := conn.QueryContext(t.Context(), query)
+		assert.NoError(t, err)
+		settings := map[string]Option[string]{}
+		_, listed := described(t, rows)
+		for _, row := range listed {
+			settings[row[0].Default("")] = row[1]
+		}
+		read = append(read, settings)
+	}
+	rows, err := conn.QueryContext(t.Context(), session.SchemasQuery())
+	assert.NoError(t, err)
+	_, listed := described(t, rows)
+	schemas := map[string]session.Schema{}
+	for _, row := range listed {
+		schemas[row[0].Default("")] = session.Schema{CharacterSet: row[1].Default(""), Collation: row[2].Default("")}
+	}
+	query, names := session.VariablesQuery(slices.Collect(maps.Keys(read[0])))
+	rows, err = conn.QueryContext(t.Context(), query)
+	assert.NoError(t, err)
+	_, listed = described(t, rows)
+	assert.Equal(t, 1, len(listed))
+	variables := map[string]session.Variable{}
+	for index, name := range names {
+		variables[name] = session.Variable{Value: listed[0][index]}
+	}
+	rows, err = conn.QueryContext(t.Context(), session.CollationsQuery())
+	assert.NoError(t, err)
+	_, listed = described(t, rows)
+	collations := map[string]session.Collation{}
+	for _, row := range listed {
+		id, err := strconv.ParseUint(row[2].Default(""), 10, 16)
+		assert.NoError(t, err)
+		width, err := strconv.ParseUint(row[4].Default(""), 10, 32)
+		assert.NoError(t, err)
+		collations[row[0].Default("")] = session.Collation{
+			ID: uint16(id), CharacterSet: row[1].Default(""), Default: row[3] == Some("1"), Width: uint32(width),
+		}
+	}
+	return session.NewDefaults(session.Read{Session: read[0], Global: read[1], Variables: variables, Schemas: schemas, Collations: collations})
+}
+
+// textContext is a context as the server reads it as text, with NULL as None, and the collations of its user
+// variables, which the server gives a number or NULL as binary.
+type textContext struct {
+	settings, variables map[string]Option[string]
+	collations          map[string]string
+}
+
+// contextText returns a context's settings as @@ reads them, and its user variables, as text.
+func contextText(context session.Context) textContext {
+	text := textContext{settings: map[string]Option[string]{}, variables: map[string]Option[string]{}, collations: map[string]string{}}
+	for name, value := range context.Settings {
+		text.settings[name] = zoneText(name, value.Read().Text())
+	}
+	for name, value := range context.Variables {
+		text.variables[name], text.collations[name] = value.Text(), "binary"
+		if written, isString := value.(session.StringValue); isString {
+			text.collations[name] = written.Collation
+		}
+	}
+	return text
+}
+
+// serverContext reads from the server the settings and user variables that a context names.
+func serverContext(t *testing.T, conn *sql.Conn, context session.Context) textContext {
+	t.Helper()
+	read := textContext{settings: map[string]Option[string]{}, variables: map[string]Option[string]{}, collations: map[string]string{}}
+	for prefix, names := range map[string][]string{"@@SESSION.": slices.Collect(maps.Keys(context.Settings)), "@": slices.Collect(maps.Keys(context.Variables))} {
+		into := read.variables
+		if prefix == "@@SESSION." {
+			into = read.settings
+		}
+		for _, name := range names {
+			rows, err := conn.QueryContext(t.Context(), "SELECT "+prefix+name)
+			assert.NoError(t, err)
+			_, values := described(t, rows)
+			into[name] = values[0][0]
+			if prefix == "@@SESSION." {
+				into[name] = zoneText(name, values[0][0])
+				continue
+			}
+			rows, err = conn.QueryContext(t.Context(), "SELECT COLLATION(@"+name+")")
+			assert.NoError(t, err)
+			_, values = described(t, rows)
+			read.collations[name] = values[0][0].Default("")
+		}
+	}
+	return read
+}
+
+// zoneText writes a time zone in lower case, because the server spells a named zone as it first loaded it.
+func zoneText(name string, text Option[string]) Option[string] {
+	if zone, ok := text.Get(); ok && name == "time_zone" {
+		return Some(strings.ToLower(zone))
+	}
+	return text
+}
+
+// Settings reads pair with nothing, so they need no request ID, and the reference's do not quarantine.
+func TestMySQLReferenceSettingsReadsAreNotPaired(t *testing.T) {
+	m := startOrdersMirror(t)
+
+	rows, err := m.MySQL().Reference.QueryContext(t.Context(), "SELECT @@session.transaction_isolation AS isolation, 1")
+	assert.NoError(t, err)
+	_, values := described(t, rows)
+	assert.Equal(t, [][]Option[string]{{Some("REPEATABLE-READ"), Some("1")}}, values)
+
+	m.Ingress.Get("/merchants/1/orders").ExpectStatus(http.StatusOK).ExpectBodyContains(merchantOneOrders)
+	m.ExpectCalls(it.Calls{merchantOneOrdersRoute: 1})
+}
+
+// connectorJConnect is the read that Connector/J 9 sends on connect.
+const connectorJConnect = "/* mysql-connector-j-9.7.0 (Revision: 0) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, " +
+	"@@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, " +
+	"@@character_set_results AS character_set_results, @@character_set_server AS character_set_server, " +
+	"@@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, " +
+	"@@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, " +
+	"@@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, " +
+	"@@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, " +
+	"@@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+
+// The candidate's settings reads are answered from its session as the database would answer them, columns
+// included, so each client stack reads what it would from the database.
+func TestMySQLCandidateSettingsReadsGetTheDatabasesReply(t *testing.T) {
+	m := startOrdersMirror(t)
+	for name, test := range map[string]struct {
+		// collation is the one that the handshake names, if not the client's default.
+		collation  string
+		statements []string
+		read       string
+	}{
+		"ConnectorJConnect": {read: connectorJConnect},
+		"ConnectorJAfterConnect": {
+			statements: []string{"SET character_set_results = NULL", "SET autocommit=1", "SET sql_select_limit=10"},
+			read:       "SELECT @@session.transaction_read_only, @@sql_select_limit, @@autocommit, 'ok'",
+		},
+		"ConnectorJSessionVariables": {
+			statements: []string{"SET max_execution_time=1000, innodb_lock_wait_timeout=5, sql_mode='STRICT_ALL_TABLES', " +
+				"explicit_defaults_for_timestamp=0, transaction_read_only=1"},
+			read: "SELECT @@session.transaction_read_only, @@sql_mode, @@explicit_defaults_for_timestamp",
+		},
+		"HikariCP": {
+			statements: []string{"SET time_zone = '+00:00'", "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"},
+			read:       "SELECT @@session.transaction_isolation",
+		},
+		"HikariCPReadOnly": {read: "SELECT @@session.transaction_read_only"},
+		"SpringReadOnly": {
+			statements: []string{"SET SESSION TRANSACTION READ ONLY"},
+			read:       "SELECT @@session.transaction_read_only",
+		},
+		"HibernateStartup":       {read: "SELECT @@character_set_database, @@sql_mode"},
+		"HibernateOtherDatabase": {statements: []string{"USE information_schema"}, read: "SELECT @@character_set_database, @@collation_database"},
+		"RailsConnect": {
+			statements: []string{"SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, " +
+				"@@SESSION.sql_mode = CONCAT(CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), ',NO_AUTO_VALUE_ON_ZERO'), @@SESSION.wait_timeout = 2147483"},
+			read: "SELECT @@FOREIGN_KEY_CHECKS, @@sql_mode, @@collation_connection",
+		},
+		"RailsForeignKeyChecks": {statements: []string{"SET FOREIGN_KEY_CHECKS = 0"}, read: "SELECT @@FOREIGN_KEY_CHECKS"},
+		"Ping":                  {read: "SELECT 1"},
+		"Constants":             {read: "SELECT 1, TRUE, FALSE, 'abc', \"quoted\" AS label, NULL, 9223372036854775807 /* largest */"},
+		"Names":                 {statements: []string{"SET NAMES latin1"}, read: "SELECT @@time_zone, @@character_set_client, 'a'"},
+		"NamesWithACollation":   {statements: []string{"SET NAMES utf8 COLLATE utf8_bin"}, read: "SELECT @@collation_connection, 'a'"},
+		"ResultsInAnotherCharacterSet": {
+			statements: []string{"SET character_set_results = latin1"},
+			read:       "SELECT @@time_zone, @@character_set_results, 'a'",
+		},
+		"NullResults":         {statements: []string{"SET character_set_results = NULL"}, read: "SELECT @@time_zone, 'a', @@character_set_results"},
+		"HandshakeCollation":  {collation: "latin1_swedish_ci", read: "SELECT @@collation_connection, @@character_set_results, 'a'"},
+		"BinaryCollation":     {collation: "utf8mb4_bin", read: "SELECT @@collation_connection, 'a'"},
+		"DefaultedSetting":    {statements: []string{"SET time_zone = '+05:00'", "SET time_zone = DEFAULT"}, read: "SELECT @@time_zone"},
+		"FromDual":            {statements: []string{"SET sql_select_limit = 5"}, read: "SELECT @@sql_select_limit FROM DUAL"},
+		"NoRows":              {statements: []string{"SET sql_select_limit = 0"}, read: "SELECT @@time_zone, 'a'"},
+		"PingWithNoRows":      {statements: []string{"SET sql_select_limit = 0"}, read: "SELECT 1 FROM DUAL"},
+		"BlockEncryptionMode": {statements: []string{"SET block_encryption_mode = 'AES-256-CBC'"}, read: "SELECT @@block_encryption_mode"},
+		"UntouchedSetting":    {read: "SELECT @@max_allowed_packet, @@version_comment, @@innodb_ft_user_stopword_table"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			replies := []settingsReply{}
+			for _, connect := range []func(options ...client.Option) *client.Conn{m.MySQL().ConnectReference, m.MySQL().ConnectCandidate} {
+				conn := connect(func(c *client.Conn) error {
+					if test.collation == "" {
+						return nil
+					}
+					return c.SetCollation(test.collation)
+				})
+				for _, statement := range test.statements {
+					executed(t, conn, statement)
+				}
+				replies = append(replies, settingsReplyOf(t, executed(t, conn, test.read)))
+			}
+			assert.Equal(t, replies[0], replies[1])
+		})
+	}
+	m.ExpectCalls(it.Calls{})
+}
+
+// A candidate's read of a setting that the database lacks gets the database's error.
+func TestMySQLCandidateReadOfAMissingSettingGetsTheDatabasesError(t *testing.T) {
+	m := startOrdersMirror(t)
+	const read = "SELECT @@time_zone, @@no_such_setting"
+	_, referenceErr := m.MySQL().ConnectReference().Execute(read)
+	_, candidateErr := m.MySQL().ConnectCandidate().Execute(read)
+	expected, isError := errors.AsType[*gomysql.MyError](referenceErr)
+	assert.True(t, isError)
+	assert.Equal(t, &gomysql.MyError{Code: 1193, State: "HY000", Message: "Unknown system variable 'no_such_setting'"}, expected)
+	actual, isError := errors.AsType[*gomysql.MyError](candidateErr)
+	assert.True(t, isError)
+	assert.Equal(t, expected, actual)
+	m.ExpectCalls(it.Calls{})
+}
+
+// The candidate's reads of settings that its session cannot give back quarantine, naming the setting.
+// The reference's never do, because they reach the database.
+func TestMySQLCandidateSettingsReadsThatTheSessionCannotAnswerQuarantine(t *testing.T) {
+	for name, test := range map[string]struct {
+		statements []string
+		read       string
+		detail     string
+	}{
+		"Global":           {read: "SELECT @@GLOBAL.time_zone", detail: "time_zone is unknown: global values are not read"},
+		"Volatile":         {read: "SELECT @@session.identity", detail: "identity is unknown: its value depends on the statements run or the time"},
+		"IgnoredButSet":    {statements: []string{"SET wait_timeout = 10"}, read: "SELECT @@wait_timeout", detail: "wait_timeout is unknown: the value it was set to is not evaluated"},
+		"UnknownValue":     {statements: []string{"SET time_zone = UPPER('+00:00')"}, read: "SELECT @@time_zone", detail: "time_zone is unknown: UPPER is not evaluated"},
+		"UnknownCollation": {statements: []string{"SET collation_connection = UPPER('latin1_bin')"}, read: "SELECT 'a'", detail: "collation_connection is unknown: UPPER is not evaluated"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t)
+			reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+			for _, statement := range test.statements {
+				executed(t, reference, statement)
+				executed(t, candidate, statement)
+			}
+			executed(t, reference, test.read)
+			_, err := candidate.Execute(test.read)
+			assert.Contains(t, err.Error(), "SPECTRE: "+test.detail)
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "SELECT", test.detail))
+		})
+	}
+}
+
+// settingsReply is a reply's columns and values, NULLs included.
+type settingsReply struct {
+	Fields []gomysql.Field
+	Rows   [][]Option[string]
+}
+
+func settingsReplyOf(t *testing.T, result *gomysql.Result) settingsReply {
+	t.Helper()
+	reply := settingsReply{Rows: [][]Option[string]{}}
+	for _, field := range result.Fields {
+		described := *field
+		// Data is the column's packet as received, which the other fields decode.
+		described.Data = nil
+		reply.Fields = append(reply.Fields, described)
+	}
+	for row := range result.RowNumber() {
+		line := []Option[string]{}
+		for column := range result.ColumnNumber() {
+			null, err := result.IsNull(row, column)
+			assert.NoError(t, err)
+			text, err := result.GetString(row, column)
+			assert.NoError(t, err)
+			if null {
+				line = append(line, None[string]())
+				continue
+			}
+			line = append(line, Some(text))
+		}
+		reply.Rows = append(reply.Rows, line)
+	}
+	return reply
+}
+
+func TestMySQLUnsupportedStatementsQuarantine(t *testing.T) {
+	const (
+		prepared = "prepared statements are not supported"
+		chained  = "AND CHAIN and RELEASE are not supported"
+		assigned = "assignments to user variables outside SET are not supported"
+		ddl      = "DDL and administrative statements are not supported"
+	)
+	for name, test := range map[string]struct {
+		reference bool
+		// setUp runs on the same connection before the statement.
+		setUp     []string
+		statement string
+		detail    string
+	}{
+		"CandidateShowVariables": {statement: "SHOW VARIABLES LIKE 'sql_mode'", detail: "SHOW VARIABLES is not supported"},
+		// The proxy follows it, but a reference's reads are never paired, so the candidate has nothing to match.
+		"ReferenceShowVariables":       {reference: true, statement: "SHOW VARIABLES LIKE 'sql_mode'"},
+		"CandidateAssignsVariable":     {statement: "SELECT @n := 1", detail: assigned},
+		"CandidateCreatesATable":       {statement: "CREATE TABLE scratch (id INT)", detail: ddl},
+		"ReferenceCreatesATable":       {reference: true, statement: "CREATE TEMPORARY TABLE scratch (id INT)", detail: ddl},
+		"CandidateGrants":              {statement: "GRANT SELECT ON orders TO root", detail: ddl},
+		"ReferenceSelectsIntoVariable": {reference: true, statement: "SELECT id INTO @n FROM orders LIMIT 1", detail: assigned},
+		"CandidateHintedSettingsRead": {
+			statement: "SELECT /*+ SET_VAR(time_zone='+01:00') */ @@session.time_zone", detail: "settings reads with optimiser hints are not supported",
+		},
+		"ReferenceHintedSettingsRead": {reference: true, statement: "SELECT /*+ SET_VAR(time_zone='+01:00') */ @@session.time_zone"},
+		"CandidatePrepare":            {statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: prepared},
+		"CandidateExecute":            {statement: "EXECUTE items", detail: prepared},
+		"CandidateDeallocate":         {statement: "DEALLOCATE PREPARE items", detail: prepared},
+		"ReferencePrepare":            {reference: true, statement: "PREPARE items FROM 'SELECT sku FROM items'", detail: prepared},
+		"CandidateCommitAndChain":     {setUp: []string{"BEGIN"}, statement: "COMMIT AND CHAIN", detail: chained},
+		"CandidateRollbackRelease":    {setUp: []string{"BEGIN"}, statement: "ROLLBACK RELEASE", detail: chained},
+		"ReferenceCommitAndChain":     {reference: true, statement: "COMMIT AND CHAIN", detail: chained},
+		"CandidateCompletionType": {
+			setUp: []string{"SET completion_type = CHAIN", "BEGIN"}, statement: "COMMIT",
+			detail: "completion_type other than NO_CHAIN is not supported",
+		},
+		"ReferenceCompletionType": {
+			reference: true, setUp: []string{"SET completion_type = 'CHAIN'"}, statement: "ROLLBACK",
+			detail: "completion_type other than NO_CHAIN is not supported",
+		},
+		"CandidateSavepointBeforeTheFirstStatement": {
+			setUp: []string{"SET autocommit = 0"}, statement: "SAVEPOINT early",
+			detail: "savepoints before a transaction's first statement are not supported",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			conn := m.MySQL().ConnectCandidate()
+			if test.reference {
+				conn = m.MySQL().ConnectReference()
+			}
+			for _, statement := range test.setUp {
+				executed(t, conn, statement)
+			}
+			_, err := conn.Execute(test.statement)
+			if test.reference {
+				assert.NoError(t, err)
+			} else {
+				assert.Contains(t, err.Error(), "SPECTRE: "+test.detail)
+			}
+			if test.detail == "" {
+				// The reference's statement is only forwarded, so the candidate still pairs the statements after it.
+				expected := rowsOf(t, executed(t, conn, it.InTestRequest(selectMerchantOneOrders)))
+				assert.Equal(t, expected, rowsOf(t, executed(t, m.MySQL().ConnectCandidate(), it.InTestRequest(selectMerchantOneOrders))))
+				m.ExpectCalls(it.Calls{})
+				return
+			}
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "command", test.detail))
+		})
+	}
+}
+
+// The candidate can send text statements, ping, select a database and turn several statements on or off.
+// Any other command gets an error, because the proxy cannot answer it.
+func TestMySQLCandidateCommandsOtherThanStatementsQuarantine(t *testing.T) {
+	for name, test := range map[string]struct {
+		code      byte
+		arguments string
+		detail    string
+	}{
+		"FieldList":         {code: gomysql.COM_FIELD_LIST, arguments: "orders\x00", detail: "column listings are not supported"},
+		"PreparedStatement": {code: gomysql.COM_STMT_PREPARE, arguments: "SELECT sku FROM items", detail: "prepared statements are not supported"},
+		"Statistics":        {code: gomysql.COM_STATISTICS, detail: "command is not supported"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+
+			assert.Equal(t, gomysql.ERR_HEADER, command(t, m.MySQL().ConnectCandidate(), test.code, []byte(test.arguments)...))
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "command", test.detail))
+		})
+	}
+}
+
+// Each statement of a command pairs on its own, so one side may send in one command what the
+// other sends in several, in another order.
+func TestMySQLStatementsOfOneCommandPairOnTheirOwn(t *testing.T) {
+	const selectSKU = "SELECT sku FROM items WHERE id = 3"
+	for name, test := range map[string]struct{ referenceTogether bool }{
+		"ReferenceTogether": {referenceTogether: true},
+		"CandidateTogether": {referenceTogether: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			together := func(database *sql.DB) [][][]Option[string] {
+				return resultSets(t, database, it.InTestRequest(selectMerchantOneOrders+"; "+selectSKU))
+			}
+			apart := func(database *sql.DB) [][][]Option[string] {
+				_, sku := queried(t, database, selectSKU)
+				_, orders := queried(t, database, selectMerchantOneOrders)
+				return [][][]Option[string]{orders, sku}
+			}
+			referenceSends, candidateSends := apart, together
+			if test.referenceTogether {
+				referenceSends, candidateSends = together, apart
+			}
+
+			expected := referenceSends(m.MySQL().Reference)
+			assert.Equal(t, [][][]Option[string]{
+				{{Some("7"), Some("A")}, {Some("8"), Some("B")}, {Some("9"), Some("C")}},
+				{{Some("pear")}},
+			}, expected)
+			assert.Equal(t, expected, candidateSends(m.MySQL().Candidate))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// Each statement reads under the SQL mode that its connection has when it runs, so statements that mean the
+// same under it pair, even after a command's statement that sets the mode.
+func TestMySQLStatementsReadUnderTheirConnectionsSQLMode(t *testing.T) {
+	const (
+		setModes = "SET sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES,PIPES_AS_CONCAT')"
+		quoted   = `SELECT "id", "label" FROM "orders" WHERE "merchant_id" = 1 AND "label" <> 'D' || '' ORDER BY "id"`
+		plain    = "SELECT `id`, `label` FROM `orders` WHERE `merchant_id` = 1 AND `label` <> CONCAT('D', '') ORDER BY `id`"
+	)
+	for name, test := range map[string]struct{ referenceTogether, candidateTogether bool }{
+		"Apart":             {},
+		"ReferenceTogether": {referenceTogether: true},
+		"CandidateTogether": {candidateTogether: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			sends := func(database *sql.DB, together bool, selection string) [][]Option[string] {
+				conn, err := database.Conn(t.Context())
+				assert.NoError(t, err)
+				t.Cleanup(func() { _ = conn.Close() })
+				if together {
+					sets := resultSets(t, conn, it.InTestRequest(setModes+"; "+selection))
+					return sets[len(sets)-1]
+				}
+				_, err = conn.ExecContext(t.Context(), setModes)
+				assert.NoError(t, err)
+				_, rows := queried(t, conn, selection)
+				return rows
+			}
+
+			// The side that sends its statements together writes them with double quotes and ||.
+			referenceSelects, candidateSelects := quoted, plain
+			if test.candidateTogether {
+				referenceSelects, candidateSelects = plain, quoted
+			}
+
+			expected := sends(m.MySQL().Reference, test.referenceTogether, referenceSelects)
+			assert.Equal(t, [][]Option[string]{{Some("7"), Some("A")}, {Some("8"), Some("B")}, {Some("9"), Some("C")}}, expected)
+			assert.Equal(t, expected, sends(m.MySQL().Candidate, test.candidateTogether, candidateSelects))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// Statements that read only under their connection's SQL mode pair with others that mean the same under it.
+func TestMySQLStatementsUnderOtherSQLModesPair(t *testing.T) {
+	for name, test := range map[string]struct{ mode, reference, candidate string }{
+		// A backslash is only a character, so '\' is a whole string.
+		"NoBackslashEscapes": {
+			mode:      "NO_BACKSLASH_ESCAPES",
+			reference: `SELECT id, label FROM orders WHERE merchant_id = 1 AND label <> '\' ORDER BY id`,
+			candidate: `SELECT id, label FROM orders WHERE merchant_id = 1 AND label <> "\" ORDER BY id`,
+		},
+		// NOT binds as tightly as !, so both negate 1 rather than the BETWEEN.
+		"HighNotPrecedence": {
+			mode:      "HIGH_NOT_PRECEDENCE",
+			reference: "SELECT id, label FROM orders WHERE merchant_id = 1 AND NOT 1 BETWEEN -5 AND 5 ORDER BY id",
+			candidate: "SELECT id, label FROM orders WHERE merchant_id = 1 AND !1 BETWEEN -5 AND 5 ORDER BY id",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+			for _, conn := range []*client.Conn{reference, candidate} {
+				executed(t, conn, "SET sql_mode = CONCAT(@@sql_mode, ',"+test.mode+"')")
+			}
+
+			expected := rowsOf(t, executed(t, reference, it.InTestRequest(test.reference)))
+			assert.Equal(t, [][]Option[string]{{Some("7"), Some("A")}, {Some("8"), Some("B")}, {Some("9"), Some("C")}}, expected)
+			assert.Equal(t, expected, rowsOf(t, executed(t, candidate, it.InTestRequest(test.candidate))))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// A service's account rarely may change the server's settings, so a SET GLOBAL quarantines the candidate.
+func TestMySQLCandidateGlobalSetQuarantines(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+
+	_, err := m.MySQL().ConnectCandidate().Execute(it.InTestRequest("SET GLOBAL innodb_print_all_deadlocks = OFF"))
+	assert.Contains(t, err.Error(), "SPECTRE: SET GLOBAL is not supported")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "command", "SET GLOBAL is not supported"))
+}
+
+// Settings that the session cannot follow quarantine the candidate once a statement runs under them.
+func TestMySQLSettingsTheSessionCannotFollowQuarantine(t *testing.T) {
+	for name, test := range map[string]struct{ set, detail string }{
+		"UnlistedSetting": {
+			set: "SET select_into_buffer_size = 131072", detail: "select_into_buffer_size is unknown: select_into_buffer_size is not a setting SPECTRE compares",
+		},
+		"SQLMode": {set: "SET sql_mode = UPPER('ansi_quotes')", detail: "sql_mode is unknown: UPPER is not evaluated"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			candidate := m.MySQL().ConnectCandidate()
+			executed(t, candidate, test.set)
+
+			_, err := candidate.Execute(it.InTestRequest(selectMerchantOneOrders))
+			assert.Contains(t, err.Error(), "SPECTRE: "+test.detail)
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "SELECT", test.detail))
+		})
+	}
+}
+
+// The candidate's SET of a variable that the server lacks fails as the reference's does, and changes nothing.
+func TestMySQLSetsOfMissingVariablesFail(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	const set = "SET time_zone = '+01:00', No_Such_Setting = 1"
+
+	_, referenceErr := m.MySQL().ConnectReference().Execute(set)
+	candidate := m.MySQL().ConnectCandidate()
+	_, candidateErr := candidate.Execute(set)
+
+	assert.Error(t, referenceErr)
+	assert.EqualError(t, candidateErr, referenceErr.Error())
+	assert.Equal(t, [][]Option[string]{{Some("SYSTEM")}}, rowsOf(t, executed(t, candidate, "SELECT @@time_zone")))
+	m.ExpectCalls(it.Calls{})
+}
+
+// The database runs no statement of a command after one that fails, and neither does the candidate.
+func TestMySQLStatementsAfterAFailedStatementDoNotRun(t *testing.T) {
+	const statements = "SELECT sku FROM items WHERE id = 3; SELECT id FROM missing; UPDATE items SET quantity = 9 WHERE id = 3"
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+
+	_, referenceErr := m.MySQL().Reference.ExecContext(t.Context(), it.InTestRequest(statements))
+	_, candidateErr := m.MySQL().Candidate.ExecContext(t.Context(), it.InTestRequest(statements))
+
+	assert.Error(t, referenceErr)
+	assert.EqualError(t, candidateErr, referenceErr.Error())
+	m.ExpectCalls(it.Calls{})
+	m.MySQL().ExpectStatements(map[string]uint64{
+		"SELECT `sku` FROM `items` WHERE `id` = ?": 1, "SELECT `id` FROM `missing`": 1,
+	})
+}
+
+// Rails and Spring start READ COMMITTED transactions differently, and neither start is paired.
+//
+// Rails starts one in one command or two, and Spring sets the session's isolation and turns autocommit off.
+func TestMySQLTransactionsPairHoweverTheyStart(t *testing.T) {
+	for name, test := range map[string]struct {
+		railsIsReference bool
+		combined         bool
+	}{
+		"RailsReferenceInOneCommand":  {railsIsReference: true, combined: true},
+		"RailsReferenceInTwoCommands": {railsIsReference: true},
+		"RailsCandidateInOneCommand":  {combined: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			connectRails, connectSpring := m.MySQL().ConnectCandidate, m.MySQL().ConnectReference
+			if test.railsIsReference {
+				connectRails, connectSpring = connectSpring, connectRails
+			}
+			railsConn := connectRails(func(conn *client.Conn) error {
+				if test.combined {
+					return conn.SetCapability(gomysql.CLIENT_MULTI_STATEMENTS)
+				}
+				return nil
+			})
+			springConn := connectSpring()
+			rails := func() [][]Option[string] { return railsOrders(t, railsConn, test.combined) }
+			spring := func() [][]Option[string] { return springOrders(t, springConn) }
+
+			reference, candidate := spring, rails
+			if test.railsIsReference {
+				reference, candidate = rails, spring
+			}
+			expected := reference()
+			assert.Equal(t, [][]Option[string]{{Some("7"), Some("A")}, {Some("8"), Some("B")}, {Some("9"), Some("C")}}, expected)
+			assert.Equal(t, expected, candidate())
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// ping is a step of a client stack's session that pings the server instead of sending a statement.
+const ping = "ping"
+
+// Each client stack's session, as it sets it up and changes it around its statements, pairs with
+// itself: every statement is followed, and each data statement pairs with the reference's.
+func TestMySQLClientStacksSessionsPair(t *testing.T) {
+	selectOrders, selectSKU := it.InTestRequest(selectMerchantOneOrders), it.InTestRequest("SELECT sku FROM items WHERE id = 3")
+	for name, steps := range map[string][]string{
+		"RailsConnect": {
+			"SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, @@SESSION.sql_mode = CONCAT(CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), " +
+				"',NO_AUTO_VALUE_ON_ZERO'), @@SESSION.wait_timeout = 2147483",
+			it.InTestRequest("SHOW FULL FIELDS FROM `orders`"), selectOrders,
+		},
+		"RailsForeignKeyChecks": {"SELECT @@FOREIGN_KEY_CHECKS", "SET FOREIGN_KEY_CHECKS = 0", selectSKU, "SET FOREIGN_KEY_CHECKS = 1", selectOrders},
+		"ConnectorJConnect": {
+			connectorJConnect, "SET character_set_results = NULL", "SET autocommit=1",
+			"SET max_execution_time=1000, innodb_lock_wait_timeout=5, sql_mode='STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION', " +
+				"explicit_defaults_for_timestamp=1, transaction_read_only=0",
+			selectOrders,
+		},
+		"HikariCP": {
+			"SET time_zone = '+00:00'", "SELECT @@session.transaction_read_only", "SELECT @@session.transaction_isolation", ping,
+			selectOrders, "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ", selectSKU,
+		},
+		"Hibernate": {"SELECT @@character_set_database, @@sql_mode", "SET autocommit=0", selectOrders, selectSKU, "COMMIT", "SET autocommit=1"},
+		"SpringReadOnly": {
+			"SET SESSION TRANSACTION READ ONLY", "SET autocommit=0", selectOrders, "COMMIT", "SET autocommit=1",
+			"SET SESSION TRANSACTION READ WRITE", selectSKU,
+		},
+		"ConnectorJMaxRows": {"SET sql_select_limit=2", selectOrders, "SET sql_select_limit=DEFAULT", selectOrders},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			sides := [][][][]Option[string]{}
+			for _, conn := range []*client.Conn{m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()} {
+				replies := [][][]Option[string]{}
+				for _, step := range steps {
+					if step == ping {
+						assert.NoError(t, conn.Ping())
+						continue
+					}
+					replies = append(replies, rowsOf(t, executed(t, conn, step)))
+				}
+				sides = append(sides, replies)
+			}
+			assert.Equal(t, sides[0], sides[1])
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// Different statements that reach the same session pair, however each stack writes them.
+func TestMySQLSessionsReachedOtherwisePair(t *testing.T) {
+	for name, test := range map[string]struct {
+		// collation is the one that the candidate's handshake names, if not the client's default.
+		collation            string
+		reference, candidate []string
+	}{
+		"NamesOrHandshake": {
+			reference: []string{"SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci"}, collation: "utf8mb4_unicode_ci",
+		},
+		"SQLModeWrittenOtherwise": {
+			reference: []string{"SET @@SESSION.sql_mode = CONCAT(CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), ',NO_AUTO_VALUE_ON_ZERO')"},
+			candidate: []string{"SET sql_mode = 'no_auto_value_on_zero,STRICT_ALL_TABLES,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES," +
+				"NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,STRICT_ALL_TABLES'"},
+		},
+		"BooleansWrittenOtherwise": {
+			reference: []string{"SET FOREIGN_KEY_CHECKS = 0, sql_safe_updates = ON"},
+			candidate: []string{"SET @@foreign_key_checks = FALSE", "SET SESSION sql_safe_updates = 'on'"},
+		},
+		"SetAndSetBack": {
+			candidate: []string{"SET time_zone = '+05:00', sql_select_limit = 5", "SET time_zone = DEFAULT, sql_select_limit = DEFAULT"},
+		},
+		"ThroughAVariable": {
+			reference: []string{"SET @zone = '+02:00'", "SET time_zone = '+02:00'"},
+			candidate: []string{"SET @zone = '+02:00'", "SET time_zone = @zone"},
+		},
+		// SET CHARACTER SET gives the connection the database's character set and collation, which SET NAMES names.
+		"CharacterSetOrNames": {
+			reference: []string{"SET CHARACTER SET latin1"},
+			candidate: []string{"SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci", "SET character_set_client = latin1, character_set_results = latin1"},
+		},
+		"IgnoredSettingsDiffer": {
+			reference: []string{"SET wait_timeout = 100, max_execution_time = 1000"},
+			candidate: []string{"SET optimizer_switch = 'index_merge=off', innodb_lock_wait_timeout = 5"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			reference := m.MySQL().ConnectReference()
+			candidate := m.MySQL().ConnectCandidate(func(c *client.Conn) error {
+				if test.collation == "" {
+					return nil
+				}
+				return c.SetCollation(test.collation)
+			})
+			for _, statement := range test.reference {
+				executed(t, reference, statement)
+			}
+			for _, statement := range test.candidate {
+				executed(t, candidate, statement)
+			}
+
+			expected := rowsOf(t, executed(t, reference, it.InTestRequest(selectMerchantOneOrders)))
+			assert.Equal(t, expected, rowsOf(t, executed(t, candidate, it.InTestRequest(selectMerchantOneOrders))))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// railsOrders reads merchant one's orders in a READ COMMITTED transaction, as Rails starts one.
+func railsOrders(t *testing.T, conn *client.Conn, combined bool) [][]Option[string] {
+	t.Helper()
+	const isolation = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+	if combined {
+		_, err := conn.ExecuteMultiple(isolation+"; BEGIN", func(_ *gomysql.Result, err error) { assert.NoError(t, err) })
+		assert.NoError(t, err)
+	} else {
+		for _, statement := range []string{isolation, "BEGIN"} {
+			_, err := conn.Execute(statement)
+			assert.NoError(t, err)
+		}
+	}
+	orders, err := conn.Execute(it.InTestRequest(selectMerchantOneOrders))
+	assert.NoError(t, err)
+	_, err = conn.Execute("COMMIT")
+	assert.NoError(t, err)
+	return rowsOf(t, orders)
+}
+
+// springOrders reads merchant one's orders in a READ COMMITTED transaction, as Spring starts one.
+func springOrders(t *testing.T, conn *client.Conn) [][]Option[string] {
+	t.Helper()
+	var orders *gomysql.Result
+	for _, statement := range []string{
+		"SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED", "SET autocommit=0", it.InTestRequest(selectMerchantOneOrders), "COMMIT", "SET autocommit=1",
+	} {
+		result, err := conn.Execute(statement)
+		assert.NoError(t, err)
+		if statement == it.InTestRequest(selectMerchantOneOrders) {
+			orders = result
+		}
+	}
+	return rowsOf(t, orders)
+}
+
+// The candidate refuses several statements in one command unless it turned them on, as the database does.
+func TestMySQLCandidateSendsSeveralStatementsOnlyOnceTurnedOn(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	candidate := m.MySQL().ConnectCandidate()
+
+	_, err := candidate.Execute("SET @a = 1; SET @b = 2")
+	assert.Contains(t, err.Error(), "ERROR 1064")
+	assert.Equal(t, gomysql.EOF_HEADER, command(t, candidate, gomysql.COM_SET_OPTION, gomysql.MYSQL_OPTION_MULTI_STATEMENTS_ON, 0))
+	results := 0
+	_, err = candidate.ExecuteMultiple("SET @a = 1; SET @b = 2", func(_ *gomysql.Result, err error) {
+		assert.NoError(t, err)
+		results++
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, 2, results)
+	assert.Equal(t, gomysql.EOF_HEADER, command(t, candidate, gomysql.COM_SET_OPTION, gomysql.MYSQL_OPTION_MULTI_STATEMENTS_OFF, 0))
+	_, err = candidate.Execute("SET @a = 1; SET @b = 2")
+	assert.Contains(t, err.Error(), "ERROR 1064")
+	m.ExpectCalls(it.Calls{})
+}
+
+// The candidate reads another order's items than the reference read for the same request,
+// so egress reports how the two statements differ, without their values.
+func TestMySQLCandidateStatementWithOtherValuesDiverges(t *testing.T) {
+	m := startOrdersMirror(t)
+
+	_, err := selectItemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest, 7)
+	assert.NoError(t, err)
+	_, err = selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 9)
+	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(model.QuarantineReason{
+		Kind:        model.QuarantineDivergent,
+		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+		Differences: []model.Difference{{Path: "$.key.statement", Change: model.ChangeChanged, Count: 1}},
+	})
 }
 
 func TestMySQLReferenceRepliesBeyondTheSavedSizeQuarantine(t *testing.T) {
@@ -139,69 +1255,375 @@ func TestMySQLCandidateWritesReplayTheReferenceReplies(t *testing.T) {
 func TestMySQLCandidateTransactionsReadTheirOwnReferenceTransaction(t *testing.T) {
 	const selectOrders = "SELECT id, label FROM orders WHERE merchant_id = 3 ORDER BY id"
 	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
-	begin := func(database *sql.DB) *sql.Tx {
-		transaction, err := database.BeginTx(t.Context(), nil)
-		assert.NoError(t, err)
-		t.Cleanup(func() { _ = transaction.Rollback() })
-		return transaction
-	}
 	insert := func(transaction *sql.Tx, id int, label string) {
-		_, err := transaction.ExecContext(t.Context(), "INSERT INTO orders (id, merchant_id, label) VALUES (?, 3, ?)", id, label)
+		_, err := transaction.ExecContext(t.Context(), it.InTestRequest("INSERT INTO orders (id, merchant_id, label) VALUES (?, 3, ?)"), id, label)
 		assert.NoError(t, err)
-	}
-	commit := func(transaction *sql.Tx) {
-		assert.NoError(t, transaction.Commit())
 	}
 
-	first, second := begin(m.MySQL().Reference), begin(m.MySQL().Reference)
+	first, second := begin(t, m.MySQL().Reference), begin(t, m.MySQL().Reference)
 	insert(first, 100, "first")
 	insert(second, 200, "second")
 	_, firstOrders := queried(t, first, selectOrders)
 	_, secondOrders := queried(t, second, selectOrders)
-	commit(first)
-	commit(second)
+	commit(t, first)
+	commit(t, second)
 	assert.Equal(t, [][]Option[string]{{Some("100"), Some("first")}}, firstOrders)
 	assert.Equal(t, [][]Option[string]{{Some("200"), Some("second")}}, secondOrders)
 
 	// The second request's transaction reads first, as the first's did on the reference.
-	candidateSecond, candidateFirst := begin(m.MySQL().Candidate), begin(m.MySQL().Candidate)
+	candidateSecond, candidateFirst := begin(t, m.MySQL().Candidate), begin(t, m.MySQL().Candidate)
 	insert(candidateSecond, 200, "second")
 	insert(candidateFirst, 100, "first")
 	_, candidateSecondOrders := queried(t, candidateSecond, selectOrders)
 	_, candidateFirstOrders := queried(t, candidateFirst, selectOrders)
-	commit(candidateSecond)
-	commit(candidateFirst)
+	commit(t, candidateSecond)
+	commit(t, candidateFirst)
 	assert.Equal(t, secondOrders, candidateSecondOrders)
 	assert.Equal(t, firstOrders, candidateFirstOrders)
+	m.ExpectCalls(it.Calls{})
+}
+
+// Settings reads pair with nothing, so a transaction that reads settings pairs with one that does not.
+func TestMySQLSettingsReadsInTransactionsPairNothing(t *testing.T) {
+	for name, candidateReads := range map[string]bool{"ReferenceReads": false, "CandidateReads": true} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			inTransaction := func(conn *client.Conn, reads bool) [][]Option[string] {
+				executed(t, conn, "BEGIN")
+				if reads {
+					executed(t, conn, "SELECT @@session.transaction_read_only")
+				}
+				orders := rowsOf(t, executed(t, conn, it.InTestRequest(selectMerchantOneOrders)))
+				if reads {
+					executed(t, conn, "SELECT @@session.transaction_isolation, 1")
+				}
+				executed(t, conn, "COMMIT")
+				return orders
+			}
+
+			expected := inTransaction(m.MySQL().ConnectReference(), !candidateReads)
+			assert.Equal(t, expected, inTransaction(m.MySQL().ConnectCandidate(), candidateReads))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// A SET statement pairs with nothing, so when it starts a transaction's work, the transaction's
+// first paired statement still opens the transaction's pairing on both sides.
+func TestMySQLSetStatementsDoNotOpenTransactionsPairing(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	inTransaction := func(database *sql.DB) [][]Option[string] {
+		transaction := begin(t, database)
+		_, err := transaction.ExecContext(t.Context(), "SET @mark = 1")
+		assert.NoError(t, err)
+		_, orders := queried(t, transaction, selectMerchantOneOrders)
+		commit(t, transaction)
+		return orders
+	}
+
+	assert.Equal(t, inTransaction(m.MySQL().Reference), inTransaction(m.MySQL().Candidate))
 	m.ExpectCalls(it.Calls{})
 }
 
 // The reference reads merchant 1's orders on their own, then in a transaction; the
 // candidate runs its transaction first, which still pairs with the reference's transaction.
 func TestMySQLCandidateTransactionsPairOnlyWithReferenceTransactions(t *testing.T) {
-	const selectOrders = "SELECT id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
 	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
 	inTransaction := func(database *sql.DB) {
-		transaction, err := database.BeginTx(t.Context(), nil)
-		assert.NoError(t, err)
-		defer transaction.Rollback() //nolint:errcheck // Rolling back after a commit does nothing.
-		queried(t, transaction, selectOrders)
-		assert.NoError(t, transaction.Commit())
+		transaction := begin(t, database)
+		queried(t, transaction, selectMerchantOneOrders)
+		commit(t, transaction)
 	}
 
-	queried(t, m.MySQL().Reference, selectOrders)
+	queried(t, m.MySQL().Reference, selectMerchantOneOrders)
 	inTransaction(m.MySQL().Reference)
 	inTransaction(m.MySQL().Candidate)
-	queried(t, m.MySQL().Candidate, selectOrders)
+	queried(t, m.MySQL().Candidate, selectMerchantOneOrders)
 
 	m.ExpectCalls(it.Calls{})
+}
+
+// A driver ends a transaction that did no work without naming a request, so the ending pairs nothing on either side.
+func TestMySQLEmptyTransactionsPairNothing(t *testing.T) {
+	for name, end := range map[string]func(transaction *sql.Tx) error{"Commit": (*sql.Tx).Commit, "Rollback": (*sql.Tx).Rollback} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			assert.NoError(t, end(begin(t, m.MySQL().Reference)))
+			assert.NoError(t, end(begin(t, m.MySQL().Candidate)))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// A transaction belongs to one request, so a statement in it that names another quarantines the candidate,
+// whichever side sends it and even if it pairs nothing. A SET statement names the transaction's request without being paired.
+func TestMySQLTransactionThatNamesAnotherRequestQuarantines(t *testing.T) {
+	for name, test := range map[string]struct {
+		candidate bool
+		statement string
+		route     string
+	}{
+		"Reference":    {statement: "SELECT id FROM orders", route: "SELECT"},
+		"Candidate":    {candidate: true, statement: "SELECT id FROM orders", route: "SELECT"},
+		"ReferenceSet": {statement: "SET @other = 1", route: "SET"},
+		"CandidateSet": {candidate: true, statement: "SET @other = 1", route: "SET"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			database := m.MySQL().Reference
+			if test.candidate {
+				database = m.MySQL().Candidate
+			}
+			transaction := begin(t, database)
+			_, err := transaction.ExecContext(t.Context(), it.InTestRequest("SET @mark = 1"))
+			assert.NoError(t, err)
+			_, err = transaction.ExecContext(t.Context(), it.InRequest(typeid.Must(typeid.New[engine.RequestID]()), test.statement))
+			assert.Equal(t, test.candidate, err != nil)
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, test.route, "transaction carries conflicting SPECTRE request IDs"))
+		})
+	}
+}
+
+// A shadowed run's ID is the request ID of all of its work, as one that ingress gives is, so the
+// statements each side runs for the run pair with each other.
+func TestMySQLStatementsOfARunPairByItsRequestID(t *testing.T) {
+	const selectOrders = "SELECT id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService), it.Events(), it.Scripts(`
+		import { ingress } from "spectre";
+
+		interface RefreshOrders { merchant: number }
+
+		ingress.event("jobs/refresh-orders").match<RefreshOrders>();
+	`))
+	runs := m.Events().Receive()
+	requestID := m.Events().Start("jobs/refresh-orders", `{"merchant":1}`)
+	assert.Equal(t, requestID.String(), it.NextRun(t, runs).RunID)
+	inRun := func(database *sql.DB) [][]Option[string] {
+		rows, err := database.QueryContext(t.Context(), it.InRequest(requestID, selectOrders))
+		assert.NoError(t, err)
+		_, orders := described(t, rows)
+		return orders
+	}
+
+	assert.Equal(t, inRun(m.MySQL().Reference), inRun(m.MySQL().Candidate))
+	m.ExpectCalls(it.Calls{})
+}
+
+// A pool resets the reference's connection between requests, which ends its transaction and turns
+// autocommit back on, so the statement after the reset pairs outside any transaction, as the candidate's does.
+func TestMySQLReferenceConnectionResetEndsItsTransaction(t *testing.T) {
+	const selectOrders = "SELECT id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	// The reset also returns the session's settings and user variables to a fresh connection's.
+	const setUp = "SET autocommit = 0, time_zone = '+05:00', @mark = 1"
+	reference := m.MySQL().ConnectReference()
+	_, err := reference.Execute(setUp)
+	assert.NoError(t, err)
+	_, err = reference.Execute(it.InTestRequest(selectOrders))
+	assert.NoError(t, err)
+	assert.Equal(t, gomysql.OK_HEADER, command(t, reference, gomysql.COM_RESET_CONNECTION))
+	_, err = reference.Execute(it.InTestRequest(selectOrders))
+	assert.NoError(t, err)
+
+	// Both sides connect with go-mysql, so their sessions start with the same character set.
+	transaction := m.MySQL().ConnectCandidate()
+	executed(t, transaction, setUp)
+	executed(t, transaction, it.InTestRequest(selectOrders))
+	executed(t, m.MySQL().ConnectCandidate(), it.InTestRequest(selectOrders))
+	m.ExpectCalls(it.Calls{})
+}
+
+// A candidate that resets its connection, as the reference did, is answered with an OK, and its session and
+// transaction start afresh, so the statement after the reset pairs outside any transaction.
+func TestMySQLCandidateConnectionResetPairsWithTheReferences(t *testing.T) {
+	const (
+		selectOrders = "SELECT id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
+		setUp        = "SET autocommit = 0, time_zone = '+05:00', @mark = 1"
+	)
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	for _, connection := range []*client.Conn{m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()} {
+		executed(t, connection, setUp)
+		executed(t, connection, it.InTestRequest(selectOrders))
+		assert.Equal(t, gomysql.OK_HEADER, command(t, connection, gomysql.COM_RESET_CONNECTION))
+		executed(t, connection, it.InTestRequest(selectOrders))
+	}
+	m.ExpectCalls(it.Calls{})
+}
+
+// A statement that commits the open transaction pairs with a COMMIT.
+func TestMySQLImplicitCommitsPairWithCommits(t *testing.T) {
+	selectOrders := it.InTestRequest(selectMerchantOneOrders)
+	for name, test := range map[string]struct{ reference, candidate []string }{
+		"Autocommit": {
+			reference: []string{"SET autocommit = 0", selectOrders, "SET autocommit = 1"},
+			candidate: []string{"SET autocommit = 0", selectOrders, "COMMIT"},
+		},
+		"Begin": {
+			reference: []string{"BEGIN", selectOrders, "BEGIN", selectOrders, "COMMIT"},
+			candidate: []string{"BEGIN", selectOrders, "COMMIT", "START TRANSACTION", selectOrders, "COMMIT"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+			for _, statement := range test.reference {
+				executed(t, reference, statement)
+			}
+			for _, statement := range test.candidate {
+				executed(t, candidate, statement)
+			}
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// A transaction's ending pairs by whether it commits or rolls back, so a COMMIT never pairs with a ROLLBACK.
+func TestMySQLCandidateTransactionWithAnotherEndingDoesNotPair(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+	for _, conn := range []*client.Conn{reference, candidate} {
+		executed(t, conn, "BEGIN")
+		executed(t, conn, it.InTestRequest(selectMerchantOneOrders))
+	}
+	failed := make(chan error, 1)
+	go func() {
+		_, err := candidate.Execute("COMMIT")
+		failed <- err
+	}()
+	// The candidate waits for its match window first, so it gives up before the reference's ending does.
+	time.Sleep(100 * time.Millisecond)
+	executed(t, reference, "ROLLBACK")
+
+	assert.Contains(t, (<-failed).Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "COMMIT", "no matching reference request within 500ms"))
+}
+
+// Transaction endings and savepoints outside any transaction do nothing, so they pair with nothing.
+func TestMySQLEndingsOutsideTransactionsPairNothing(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	candidate := m.MySQL().ConnectCandidate()
+	for _, statement := range []string{"COMMIT", "ROLLBACK", "SAVEPOINT outside", it.InTestRequest("COMMIT")} {
+		executed(t, candidate, statement)
+	}
+	m.ExpectCalls(it.Calls{})
+}
+
+// Client stacks name savepoints their own way, so savepoints pair by their depth in the transaction.
+func TestMySQLSavepointsPairByDepth(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	inTransaction := func(conn *client.Conn, savepoint string) {
+		for _, statement := range []string{
+			"BEGIN", it.InTestRequest(selectMerchantOneOrders), "SAVEPOINT " + savepoint, it.InTestRequest(selectMerchantOneOrders),
+			"ROLLBACK TO SAVEPOINT " + savepoint, "RELEASE SAVEPOINT " + savepoint, "COMMIT",
+		} {
+			executed(t, conn, statement)
+		}
+	}
+	inTransaction(m.MySQL().ConnectReference(), "active_record_1")
+	inTransaction(m.MySQL().ConnectCandidate(), "sp_1")
+	m.ExpectCalls(it.Calls{})
+}
+
+// A candidate transaction started with other characteristics diverges, naming the characteristic.
+func TestMySQLCandidateTransactionWithOtherCharacteristicsDiverges(t *testing.T) {
+	for name, test := range map[string]struct {
+		reference []string
+		path      string
+	}{
+		"ReadOnly":           {reference: []string{"START TRANSACTION READ ONLY"}, path: "$.context.characteristics.readOnly"},
+		"ConsistentSnapshot": {reference: []string{"START TRANSACTION WITH CONSISTENT SNAPSHOT"}, path: "$.context.characteristics.consistentSnapshot"},
+		"NextIsolation": {
+			reference: []string{"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "BEGIN"}, path: "$.context.characteristics.isolation",
+		},
+		"NextReadOnly": {reference: []string{"SET @@transaction_read_only = ON", "BEGIN"}, path: "$.context.characteristics.readOnly"},
+		// Without @@, the setting is the session's, so it holds for every later transaction.
+		"SessionIsolation": {
+			reference: []string{"SET transaction_isolation = 'SERIALIZABLE'", "BEGIN", "COMMIT", "BEGIN"}, path: "$.context.characteristics.isolation",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+			for _, statement := range test.reference {
+				executed(t, reference, statement)
+			}
+			executed(t, reference, it.InTestRequest(selectMerchantOneOrders))
+			executed(t, candidate, "BEGIN")
+
+			_, err := candidate.Execute(it.InTestRequest(selectMerchantOneOrders))
+			assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+			m.ExpectQuarantine(model.QuarantineReason{
+				Kind:        model.QuarantineDivergent,
+				Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+				Differences: []model.Difference{{Path: test.path, Change: model.ChangeChanged, Count: 1}},
+			})
+		})
+	}
+}
+
+// A SET TRANSACTION, or a transaction setting written with @@ and no scope, holds for the next transaction
+// only, so the transaction after it pairs with one that never set it.
+func TestMySQLNextTransactionSettingsHoldForOneTransaction(t *testing.T) {
+	for name, set := range map[string]string{
+		"SetTransaction":   "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY",
+		"UnscopedSettings": "SET @@transaction_isolation = 'SERIALIZABLE', @@transaction_read_only = ON",
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			inTransaction := func(conn *client.Conn) [][]Option[string] {
+				executed(t, conn, "BEGIN")
+				orders := rowsOf(t, executed(t, conn, it.InTestRequest(selectMerchantOneOrders)))
+				executed(t, conn, "COMMIT")
+				return orders
+			}
+			reference := m.MySQL().ConnectReference()
+			for _, statement := range []string{set, "BEGIN", "COMMIT"} {
+				executed(t, reference, statement)
+			}
+
+			assert.Equal(t, inTransaction(reference), inTransaction(m.MySQL().ConnectCandidate()))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// LOCK TABLES commits the open transaction, which the session does not follow, so the server's report of no
+// transaction quarantines the candidate.
+func TestMySQLSessionThatDisagreesWithTheServerQuarantines(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	reference := m.MySQL().ConnectReference()
+	executed(t, reference, "BEGIN")
+	executed(t, reference, it.InTestRequest(selectMerchantOneOrders))
+	executed(t, reference, it.InTestRequest("LOCK TABLES orders READ"))
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "LOCK", "session model disagrees with the server"))
+}
+
+// The proxy refuses transaction statements that the database would refuse, with the database's error.
+func TestMySQLCandidateGetsTheDatabasesTransactionErrors(t *testing.T) {
+	for name, statement := range map[string]string{
+		"MissingSavepoint":     "ROLLBACK TO SAVEPOINT missing",
+		"CharacteristicsInUse": "SET TRANSACTION READ ONLY",
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+			executed(t, reference, "BEGIN")
+			executed(t, candidate, "BEGIN")
+
+			_, referenceErr := reference.Execute(statement)
+			_, candidateErr := candidate.Execute(statement)
+			assert.Error(t, referenceErr)
+			assert.EqualError(t, candidateErr, referenceErr.Error())
+			m.ExpectCalls(it.Calls{})
+		})
+	}
 }
 
 func TestMySQLCandidateReplaysTheReferenceDatabaseError(t *testing.T) {
 	m := startOrdersMirror(t)
 
 	for _, database := range []*sql.DB{m.MySQL().Reference, m.MySQL().Candidate} {
-		_, err := database.ExecContext(t.Context(), "SELECT id FROM missing")
+		_, err := database.ExecContext(t.Context(), it.InTestRequest("SELECT id FROM missing"))
 		assert.Contains(t, err.Error(), "Error 1146 (42S02): Table '"+m.MySQL().Name+".missing' doesn't exist")
 	}
 	m.MySQL().ExpectStatements(map[string]uint64{"SELECT `id` FROM `missing`": 1})
@@ -211,12 +1633,173 @@ func TestMySQLStatementsPairWhateverTheirCommentsAndSpacing(t *testing.T) {
 	m := startOrdersMirror(t)
 
 	sku := ""
-	assert.NoError(t, m.MySQL().Reference.QueryRowContext(t.Context(), "SELECT sku FROM items WHERE id = 3 /* reference */").Scan(&sku))
+	assert.NoError(t, m.MySQL().Reference.QueryRowContext(t.Context(), it.InTestRequest("SELECT sku FROM items WHERE id = 3 /* reference */")).Scan(&sku))
 	assert.Equal(t, "pear", sku)
 	sku = ""
-	assert.NoError(t, m.MySQL().Candidate.QueryRowContext(t.Context(), "select sku\n  from items where id=3 -- candidate").Scan(&sku))
+	assert.NoError(t, m.MySQL().Candidate.QueryRowContext(t.Context(), it.InTestRequest("select sku\n  from items where id=3 -- candidate")).Scan(&sku))
 	assert.Equal(t, "pear", sku)
 	m.MySQL().ExpectStatements(map[string]uint64{"SELECT `sku` FROM `items` WHERE `id` = ?": 1})
+}
+
+// Statements pair whatever optional syntax each side writes them with, but not with another optimiser hint.
+func TestMySQLStatementsPairByWhatTheyMean(t *testing.T) {
+	const (
+		aliased     = "SELECT o.id, o.label FROM orders o WHERE o.merchant_id = 1 ORDER BY o.id"
+		unknownHint = "SELECT /*+ NO_INDEX(orders) */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
+		// respacedUnknownHint is the same statement with other spacing and other comments around the hint.
+		respacedUnknownHint = "/* candidate */ SELECT /*+\n  NO_INDEX(orders)  */ /* tag */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id /* tail */"
+		otherUnknownHint    = "SELECT /*+ NO_ICP(orders) */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
+	)
+	for name, test := range map[string]struct {
+		reference, candidate string
+		differs              bool
+	}{
+		"KeywordCase":       {reference: selectMerchantOneOrders, candidate: "select id, label from orders where merchant_id = 1 order by id"},
+		"QuotedNames":       {reference: selectMerchantOneOrders, candidate: "SELECT `id`, `label` FROM `orders` WHERE `merchant_id` = 1 ORDER BY `id`"},
+		"OptionalAS":        {reference: aliased, candidate: "SELECT o.id, o.label FROM orders AS o WHERE o.merchant_id = 1 ORDER BY o.id"},
+		"ExecutableComment": {reference: selectMerchantOneOrders, candidate: "SELECT id, label FROM orders WHERE merchant_id = 1 /*!80000 ORDER BY id */"},
+		"OptimiserHint": {
+			reference: selectMerchantOneOrders, candidate: "SELECT /*+ MAX_EXECUTION_TIME(1000) */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id",
+			differs: true,
+		},
+		// The parser does not know this hint, so the hint pairs the statement, however it is spaced.
+		"UnknownHint":      {reference: selectMerchantOneOrders, candidate: unknownHint, differs: true},
+		"SameUnknownHint":  {reference: unknownHint, candidate: respacedUnknownHint},
+		"OtherUnknownHint": {reference: unknownHint, candidate: otherUnknownHint, differs: true},
+		"ExecutableHint": {
+			reference: selectMerchantOneOrders, candidate: "SELECT /*!80000 SQL_NO_CACHE */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id", differs: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			expected := rowsOf(t, executed(t, m.MySQL().ConnectReference(), it.InTestRequest(test.reference)))
+
+			result, err := m.MySQL().ConnectCandidate().Execute(it.InTestRequest(test.candidate))
+			if test.differs {
+				assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+				m.ExpectQuarantine(model.QuarantineReason{
+					Kind:        model.QuarantineDivergent,
+					Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+					Differences: []model.Difference{{Path: "$.key.statement", Change: model.ChangeChanged, Count: 1}},
+				})
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, expected, rowsOf(t, result))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// The request ID may be written in any comment, anywhere in the statement, alone or as a tag's value.
+func TestMySQLRequestIDsPairWhereverTheyAreWritten(t *testing.T) {
+	id := it.TestRequestID().String()
+	for name, statement := range map[string]string{
+		"Sqlcommenter":  selectMerchantOneOrders + " /*spectre_request_id='" + id + "',traceparent='00-abc-def-01'*/",
+		"TraceTag":      "-- speleo-trace-id=1234 spectre_request_id=" + id + "\n" + selectMerchantOneOrders,
+		"HashComment":   selectMerchantOneOrders + " # " + id,
+		"InTheMiddle":   "SELECT id, label /* " + id + " */ FROM orders WHERE merchant_id = 1 ORDER BY id",
+		"RepeatedAlike": "/* " + id + " */ " + selectMerchantOneOrders + " /* request=" + id + " */",
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			expected := rowsOf(t, executed(t, m.MySQL().ConnectReference(), it.InTestRequest(selectMerchantOneOrders)))
+
+			assert.Equal(t, expected, rowsOf(t, executed(t, m.MySQL().ConnectCandidate(), statement)))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
+}
+
+// A request ID that cannot be read quarantines the candidate as pairing, whichever side sends it,
+// even on a statement that is not paired.
+func TestMySQLRequestIDsThatCannotBeReadQuarantine(t *testing.T) {
+	const (
+		noID      = "candidate request carries no SPECTRE request ID"
+		malformed = "statement carries a malformed SPECTRE request ID"
+	)
+	id, other := it.TestRequestID().String(), typeid.Must(typeid.New[engine.RequestID]())
+	for name, test := range map[string]struct {
+		reference bool
+		statement string
+		// failure is how the candidate's statement fails, if it does.
+		failure string
+		route   string
+		detail  string
+	}{
+		"InAString": {
+			statement: "SELECT id FROM orders WHERE label = '/* " + id + " */'", failure: "no matching reference reply", route: "SELECT", detail: noID,
+		},
+		"InAQuotedName": {
+			statement: "SELECT id AS `/* " + id + " */` FROM orders", failure: "no matching reference reply", route: "SELECT", detail: noID,
+		},
+		"InAnExecutableComment": {
+			statement: "SELECT id FROM orders /*! WHERE 1 = 1 -- " + id + "\n */", failure: "no matching reference reply", route: "SELECT", detail: noID,
+		},
+		"Conflicting": {
+			statement: it.InRequest(other, it.InTestRequest(selectMerchantOneOrders)),
+			failure:   "request ID is invalid", route: "SELECT", detail: "statement carries conflicting SPECTRE request IDs",
+		},
+		"MalformedOnASet":          {statement: "SET @mark = 1 /* srid_nonsense */", failure: "request ID is invalid", route: "SET", detail: malformed},
+		"MalformedOnASettingsRead": {statement: "SELECT @@time_zone /* srid_nonsense */", failure: "request ID is invalid", route: "SELECT", detail: malformed},
+		"MalformedOnASelection":    {statement: "USE information_schema /* srid_nonsense */", failure: "request ID is invalid", route: "USE", detail: malformed},
+		"ReferenceMalformedOnASelection": {
+			reference: true, statement: "USE information_schema /* srid_nonsense */", route: "USE", detail: malformed,
+		},
+		"ReferenceMalformed":       {reference: true, statement: selectMerchantOneOrders + " /* srid_nonsense */", route: "SELECT", detail: malformed},
+		"ReferenceMalformedOnASet": {reference: true, statement: "SET @mark = 1 /* srid_nonsense */", route: "SET", detail: malformed},
+		"ReferenceConflicting": {
+			reference: true, statement: "/* " + other.String() + " */ " + it.InTestRequest(selectMerchantOneOrders),
+			route: "SELECT", detail: "statement carries conflicting SPECTRE request IDs",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			conn := m.MySQL().ConnectCandidate()
+			if test.reference {
+				conn = m.MySQL().ConnectReference()
+			}
+
+			_, err := conn.Execute(test.statement)
+			if test.reference {
+				assert.NoError(t, err)
+			} else {
+				assert.Contains(t, err.Error(), "SPECTRE: "+test.failure)
+			}
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, test.route, test.detail))
+		})
+	}
+}
+
+// A candidate statement never pairs with the same statement of another request.
+func TestMySQLStatementsOfDifferentRequestsDoNotPair(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+	failed := make(chan error, 1)
+	go func() {
+		_, err := m.MySQL().Candidate.ExecContext(t.Context(), it.InRequest(typeid.Must(typeid.New[engine.RequestID]()), selectMerchantOneOrders))
+		failed <- err
+	}()
+	// The candidate waits for its match window first, so it gives up before the reference's statement does.
+	time.Sleep(100 * time.Millisecond)
+	executed(t, m.MySQL().ConnectReference(), it.InTestRequest(selectMerchantOneOrders))
+
+	assert.Contains(t, (<-failed).Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT", "no matching reference request within 500ms"))
+}
+
+// A candidate statement is compared with the only unclaimed reference statement of its request and route.
+// With several, none is the one it should have been, so it goes unmatched.
+func TestMySQLCandidateStatementWithSeveralCandidatesGoesUnmatched(t *testing.T) {
+	m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+
+	for _, order := range []int64{7, 8} {
+		_, err := selectItemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest, order)
+		assert.NoError(t, err)
+	}
+	_, err := selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 9)
+	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT",
+		"no matching reference request within 500ms: 2 unclaimed reference requests on the route, so none is compared"))
 }
 
 // unusedJoinScript declares that a JOIN replaces the orders service's statements, though
@@ -241,10 +1824,10 @@ func TestMySQLStatementsPairExactlyAlongsideReplacements(t *testing.T) {
 	m.Ingress.Get("/merchants/1/orders").ExpectStatus(http.StatusOK).ExpectBodyContains(merchantOneOrders)
 	m.ExpectCalls(it.Calls{merchantOneOrdersRoute: 1})
 	sku := ""
-	assert.NoError(t, m.MySQL().Reference.QueryRowContext(t.Context(), "SELECT sku FROM items WHERE id = 3 /* reference */").Scan(&sku))
+	assert.NoError(t, m.MySQL().Reference.QueryRowContext(t.Context(), it.InTestRequest("SELECT sku FROM items WHERE id = 3 /* reference */")).Scan(&sku))
 	assert.Equal(t, "pear", sku)
 	sku = ""
-	assert.NoError(t, m.MySQL().Candidate.QueryRowContext(t.Context(), "select sku\n  from items where id=3 -- candidate").Scan(&sku))
+	assert.NoError(t, m.MySQL().Candidate.QueryRowContext(t.Context(), it.InTestRequest("select sku\n  from items where id=3 -- candidate")).Scan(&sku))
 	assert.Equal(t, "pear", sku)
 	reference, err := addItem(t.Context(), m.MySQL().Reference)
 	assert.NoError(t, err)
@@ -266,12 +1849,12 @@ func TestMySQLStatementsPairExactlyAlongsideReplacements(t *testing.T) {
 func TestMySQLReplacementStatementWithOtherValuesQuarantines(t *testing.T) {
 	m := startOrdersMirror(t, it.Scripts(unusedJoinScript))
 
-	reference, err := selectItemsOf(t.Context(), m.MySQL().Reference, 7)
+	reference, err := selectItemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest, 7)
 	assert.NoError(t, err)
-	candidate, err := selectItemsOf(t.Context(), m.MySQL().Candidate, 7)
+	candidate, err := selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 7)
 	assert.NoError(t, err)
 	assert.Equal(t, reference, candidate)
-	_, err = selectItemsOf(t.Context(), m.MySQL().Candidate, 9)
+	_, err = selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 9)
 	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
 	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT", "no matching reference request within 500ms"))
 	m.MySQL().ExpectStatements(map[string]uint64{selectItemsDigest: 1})
@@ -568,25 +2151,30 @@ func TestMySQLCandidateStatementsGetTheRepliesTheDatabaseWouldSendFromASelfJoin(
 	})
 }
 
+// The candidate pairs with the reference only once it selected the same database, however each side selects it.
 func TestMySQLCandidateUsesTheDatabaseItSelected(t *testing.T) {
-	m := startOrdersMirror(t)
-	reference := m.MySQL().ConnectReference()
-	_, err := reference.Execute("USE information_schema")
-	assert.NoError(t, err)
-	selected, err := reference.Execute("SELECT DATABASE()")
-	assert.NoError(t, err)
-	database, err := selected.GetString(0, 0)
-	assert.NoError(t, err)
-	assert.Equal(t, "information_schema", database)
+	byStatement := func(conn *client.Conn) error {
+		_, err := conn.Execute("USE `information_schema`")
+		return err //nolint:wrapcheck // The test compares the client's error.
+	}
+	byCommand := func(conn *client.Conn) error { return conn.UseDB("information_schema") }
+	for name, test := range map[string]struct{ reference, candidate func(conn *client.Conn) error }{
+		"Statements":          {reference: byStatement, candidate: byStatement},
+		"Commands":            {reference: byCommand, candidate: byCommand},
+		"StatementAndCommand": {reference: byStatement, candidate: byCommand},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
+			reference, candidate := m.MySQL().ConnectReference(), m.MySQL().ConnectCandidate()
+			assert.NoError(t, test.reference(reference))
+			selected := executed(t, reference, it.InTestRequest("SELECT DATABASE()"))
+			assert.Equal(t, [][]Option[string]{{Some("information_schema")}}, rowsOf(t, selected))
 
-	// The candidate pairs with the reference only once it selected the same database.
-	candidate, err := m.MySQL().Candidate.Conn(t.Context())
-	assert.NoError(t, err)
-	defer candidate.Close()
-	_, err = candidate.ExecContext(t.Context(), "USE `information_schema`")
-	assert.NoError(t, err)
-	assert.NoError(t, candidate.QueryRowContext(t.Context(), "SELECT DATABASE()").Scan(&database))
-	assert.Equal(t, "information_schema", database)
+			assert.NoError(t, test.candidate(candidate))
+			assert.Equal(t, rowsOf(t, selected), rowsOf(t, executed(t, candidate, it.InTestRequest("SELECT DATABASE()"))))
+			m.ExpectCalls(it.Calls{})
+		})
+	}
 }
 
 func TestMySQLCandidateStatementInAnotherDatabaseIsNotPaired(t *testing.T) {
@@ -594,11 +2182,11 @@ func TestMySQLCandidateStatementInAnotherDatabaseIsNotPaired(t *testing.T) {
 	reference := m.MySQL().ConnectReference()
 	_, err := reference.Execute("USE information_schema")
 	assert.NoError(t, err)
-	_, err = reference.Execute("SELECT DATABASE()")
+	_, err = reference.Execute(it.InTestRequest("SELECT DATABASE()"))
 	assert.NoError(t, err)
 
 	// The candidate stays in the database it connected to.
-	_, err = m.MySQL().Candidate.ExecContext(t.Context(), "SELECT DATABASE()")
+	_, err = m.MySQL().Candidate.ExecContext(t.Context(), it.InTestRequest("SELECT DATABASE()"))
 	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
 }
 
@@ -627,20 +2215,17 @@ func TestMySQLProxyReadsTheRotatedPassword(t *testing.T) {
 	assert.NoError(t, m.MySQL().OpenReference().PingContext(t.Context()))
 }
 
-func TestMySQLReferencePreparedStatementsOnlyReachTheDatabase(t *testing.T) {
+// The candidate cannot send prepared statements, so the reference's quarantine it once they reach the database.
+func TestMySQLReferencePreparedStatementQuarantines(t *testing.T) {
 	m := startOrdersMirror(t)
 
-	// Prepared statements are forwarded, and offer nothing for the candidate to match.
-	prepared, err := m.MySQL().Reference.PrepareContext(t.Context(), "SELECT sku FROM items WHERE id = ?")
+	prepared, err := m.MySQL().Reference.PrepareContext(t.Context(), it.InTestRequest("SELECT sku FROM items WHERE id = ?"))
 	assert.NoError(t, err)
 	defer prepared.Close()
 	var sku string
 	assert.NoError(t, prepared.QueryRowContext(t.Context(), 3).Scan(&sku))
 	assert.Equal(t, "pear", sku)
-
-	// The candidate is not quarantined, so ingress still compares a call.
-	m.Ingress.Get("/merchants/1/orders").ExpectStatus(http.StatusOK).ExpectBodyContains(merchantOneOrders)
-	m.ExpectCalls(it.Calls{merchantOneOrdersRoute: 1})
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "command", "prepared statements are not supported"))
 }
 
 func TestMySQLReferencePingReachesTheDatabase(t *testing.T) {
@@ -682,8 +2267,8 @@ func TestMySQLReferenceKillsItsOwnQuery(t *testing.T) {
 	}()
 	m.MySQL().AwaitRunning("SELECT SLEEP(60)")
 
-	// The thread the proxy reported names the query's own database thread.
-	_, err := m.MySQL().ConnectReference().Execute(fmt.Sprintf("KILL QUERY %d", sleeping.GetConnectionID()))
+	// The thread the proxy reported names the query's own database thread, whatever its request comment.
+	_, err := m.MySQL().ConnectReference().Execute(it.InTestRequest(fmt.Sprintf("KILL QUERY %d", sleeping.GetConnectionID())))
 	assert.NoError(t, err)
 	// A killed sleep ends early and returns 1.
 	interrupted, err := (<-done).GetInt(0, 0)
@@ -766,22 +2351,39 @@ func startOrdersMirror(t *testing.T, settings ...it.Setting) *it.Mirror {
 	}, settings...)...)
 }
 
-// addItem adds an item to order 8 in a transaction, and returns the rows it added.
+// addItem adds an item to order 8 in a transaction of the test's mirrored request, and returns
+// the rows it added. The driver starts and commits the transaction without naming a request.
 func addItem(ctx context.Context, database *sql.DB) (int64, error) {
 	transaction, err := database.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, errors.Wrap(err, "begin")
 	}
-	defer transaction.Rollback() //nolint:errcheck // Rolling back after a commit does nothing.
-	result, err := transaction.ExecContext(ctx, "INSERT INTO items (id, order_id, sku, quantity) VALUES (?, ?, ?, ?)", 5, 8, "fig", 3)
+	result, err := transaction.ExecContext(ctx, it.InTestRequest("INSERT INTO items (id, order_id, sku, quantity) VALUES (?, ?, ?, ?)"), 5, 8, "fig", 3)
 	if err != nil {
+		_ = transaction.Rollback()
 		return 0, errors.Wrap(err, "insert item")
 	}
 	added, err := result.RowsAffected()
 	if err != nil {
+		_ = transaction.Rollback()
 		return 0, errors.Wrap(err, "count added items")
 	}
 	return added, errors.Wrap(transaction.Commit(), "commit")
+}
+
+// begin starts a transaction as the driver does, without naming a request.
+func begin(t *testing.T, database *sql.DB) *sql.Tx {
+	t.Helper()
+	transaction, err := database.BeginTx(t.Context(), nil)
+	assert.NoError(t, err)
+	t.Cleanup(func() { _ = transaction.Rollback() })
+	return transaction
+}
+
+// commit commits a transaction as the driver does, without naming a request.
+func commit(t *testing.T, transaction *sql.Tx) {
+	t.Helper()
+	assert.NoError(t, transaction.Commit())
 }
 
 // order is a merchant's order with its items, as the orders service returns it.
@@ -798,7 +2400,7 @@ type item struct {
 }
 
 // ordersService serves a merchant's orders, read from the mirror's database with a
-// statement for the orders and one for the items of each order.
+// statement for the orders and one for the items of each order, each tagged with the request's ID.
 func ordersService() it.Service {
 	return func(t *testing.T, backend it.Backend) {
 		t.Helper()
@@ -809,7 +2411,7 @@ func ordersService() it.Service {
 				http.Error(writer, "merchant must be a number", http.StatusBadRequest)
 				return
 			}
-			orders, err := selectOrders(request.Context(), database, merchant)
+			orders, err := selectOrders(request.Context(), database, it.RequestTagger(request), merchant)
 			if err != nil {
 				http.Error(writer, "orders cannot be read", http.StatusInternalServerError)
 				return
@@ -827,7 +2429,7 @@ func joinedOrdersService() it.Service {
 		t.Helper()
 		database := backend.MySQL.MustGet()
 		backend.HTTP.HandleFunc("GET /merchants/{merchant}/orders", func(writer http.ResponseWriter, request *http.Request) {
-			orders, err := selectJoinedOrders(request.Context(), database, request.PathValue("merchant"))
+			orders, err := selectJoinedOrders(request.Context(), database, it.RequestTagger(request), request.PathValue("merchant"))
 			if err != nil {
 				http.Error(writer, "orders cannot be read", http.StatusInternalServerError)
 				return
@@ -839,9 +2441,9 @@ func joinedOrdersService() it.Service {
 }
 
 // selectJoinedOrders selects the orders with their items in one statement.
-func selectJoinedOrders(ctx context.Context, database *sql.DB, merchant string) ([]order, error) {
-	rows, err := database.QueryContext(ctx, "SELECT o.id, o.label, i.id AS item, i.sku, i.quantity FROM orders o "+
-		"LEFT JOIN items i ON i.order_id = o.id WHERE o.merchant_id = ? ORDER BY o.id, i.id", merchant)
+func selectJoinedOrders(ctx context.Context, database *sql.DB, tag func(statement string) string, merchant string) ([]order, error) {
+	rows, err := database.QueryContext(ctx, tag("SELECT o.id, o.label, i.id AS item, i.sku, i.quantity FROM orders o "+
+		"LEFT JOIN items i ON i.order_id = o.id WHERE o.merchant_id = ? ORDER BY o.id, i.id"), merchant)
 	if err != nil {
 		return nil, errors.Wrap(err, "select orders")
 	}
@@ -887,10 +2489,10 @@ type querier interface {
 	QueryContext(ctx context.Context, query string, arguments ...any) (*sql.Rows, error)
 }
 
-// queried runs a statement, and describes its reply.
+// queried runs a statement of the test's mirrored request, and describes its reply.
 func queried(t *testing.T, database querier, statement string, arguments ...any) ([]columnType, [][]Option[string]) {
 	t.Helper()
-	rows, err := database.QueryContext(t.Context(), statement, arguments...)
+	rows, err := database.QueryContext(t.Context(), it.InTestRequest(statement), arguments...)
 	assert.NoError(t, err)
 	return described(t, rows)
 }
@@ -928,6 +2530,14 @@ func described(t *testing.T, rows *sql.Rows) ([]columnType, [][]Option[string]) 
 		columns = append(columns, columnType{Name: column.Name(), Type: column.DatabaseTypeName(), Nullable: nullable,
 			Precision: precision, Scale: scale, Length: length})
 	}
+	return columns, values(t, rows)
+}
+
+// values reads every row of the current result of rows as text.
+func values(t *testing.T, rows *sql.Rows) [][]Option[string] {
+	t.Helper()
+	types, err := rows.ColumnTypes()
+	assert.NoError(t, err)
 	read := [][]Option[string]{}
 	for rows.Next() {
 		values := make([]sql.NullString, len(types))
@@ -947,7 +2557,7 @@ func described(t *testing.T, rows *sql.Rows) ([]columnType, [][]Option[string]) 
 		read = append(read, row)
 	}
 	assert.NoError(t, rows.Err())
-	return columns, read
+	return read
 }
 
 // orderTotal is how many items an order has, and their total quantity.
@@ -958,12 +2568,12 @@ type orderTotal struct {
 }
 
 // totalsService serves the totals of a merchant's orders that have items, read by totals.
-func totalsService(totals func(ctx context.Context, database *sql.DB, merchant string) ([]orderTotal, error)) it.Service {
+func totalsService(totals func(ctx context.Context, database *sql.DB, tag func(statement string) string, merchant string) ([]orderTotal, error)) it.Service {
 	return func(t *testing.T, backend it.Backend) {
 		t.Helper()
 		database := backend.MySQL.MustGet()
 		backend.HTTP.HandleFunc("GET /merchants/{merchant}/totals", func(writer http.ResponseWriter, request *http.Request) {
-			read, err := totals(request.Context(), database, request.PathValue("merchant"))
+			read, err := totals(request.Context(), database, it.RequestTagger(request), request.PathValue("merchant"))
 			if err != nil {
 				http.Error(writer, "totals cannot be read", http.StatusInternalServerError)
 				return
@@ -975,9 +2585,9 @@ func totalsService(totals func(ctx context.Context, database *sql.DB, merchant s
 }
 
 // totalsGroupedInCode reads every item's quantity, and adds them up by order.
-func totalsGroupedInCode(ctx context.Context, database *sql.DB, merchant string) ([]orderTotal, error) {
+func totalsGroupedInCode(ctx context.Context, database *sql.DB, tag func(statement string) string, merchant string) ([]orderTotal, error) {
 	rows, err := database.QueryContext(ctx,
-		"SELECT i.order_id, i.quantity FROM items i JOIN orders o ON o.id = i.order_id WHERE o.merchant_id = ?", merchant)
+		tag("SELECT i.order_id, i.quantity FROM items i JOIN orders o ON o.id = i.order_id WHERE o.merchant_id = ?"), merchant)
 	if err != nil {
 		return nil, errors.Wrap(err, "select quantities")
 	}
@@ -1002,9 +2612,9 @@ func totalsGroupedInCode(ctx context.Context, database *sql.DB, merchant string)
 }
 
 // totalsGroupedInSQL reads the totals grouped by the database.
-func totalsGroupedInSQL(ctx context.Context, database *sql.DB, merchant string) ([]orderTotal, error) {
-	rows, err := database.QueryContext(ctx, "SELECT i.order_id, COUNT(*) AS line_count, SUM(i.quantity) AS total FROM items i "+
-		"JOIN orders o ON o.id = i.order_id WHERE o.merchant_id = ? GROUP BY i.order_id ORDER BY i.order_id", merchant)
+func totalsGroupedInSQL(ctx context.Context, database *sql.DB, tag func(statement string) string, merchant string) ([]orderTotal, error) {
+	rows, err := database.QueryContext(ctx, tag("SELECT i.order_id, COUNT(*) AS line_count, SUM(i.quantity) AS total FROM items i "+
+		"JOIN orders o ON o.id = i.order_id WHERE o.merchant_id = ? GROUP BY i.order_id ORDER BY i.order_id"), merchant)
 	if err != nil {
 		return nil, errors.Wrap(err, "select totals")
 	}
@@ -1020,9 +2630,9 @@ func totalsGroupedInSQL(ctx context.Context, database *sql.DB, merchant string) 
 	return totals, errors.Wrap(rows.Err(), "read totals")
 }
 
-// selectOrders selects the orders, then the items of each order with a statement of its own.
-func selectOrders(ctx context.Context, database *sql.DB, merchant int64) ([]order, error) {
-	rows, err := database.QueryContext(ctx, "SELECT id, label FROM orders WHERE merchant_id = ? ORDER BY id", merchant)
+// selectMerchantOneOrders selects the orders, then the items of each order with a statement of its own.
+func selectOrders(ctx context.Context, database *sql.DB, tag func(statement string) string, merchant int64) ([]order, error) {
+	rows, err := database.QueryContext(ctx, tag("SELECT id, label FROM orders WHERE merchant_id = ? ORDER BY id"), merchant)
 	if err != nil {
 		return nil, errors.Wrap(err, "select orders")
 	}
@@ -1039,7 +2649,7 @@ func selectOrders(ctx context.Context, database *sql.DB, merchant int64) ([]orde
 		return nil, errors.Wrap(err, "read orders")
 	}
 	for index := range orders {
-		items, err := selectItemsOf(ctx, database, orders[index].ID)
+		items, err := selectItemsOf(ctx, database, tag, orders[index].ID)
 		if err != nil {
 			return nil, err
 		}
@@ -1048,8 +2658,8 @@ func selectOrders(ctx context.Context, database *sql.DB, merchant int64) ([]orde
 	return orders, nil
 }
 
-func selectItemsOf(ctx context.Context, database *sql.DB, orderID int64) ([]item, error) {
-	rows, err := database.QueryContext(ctx, "SELECT id, sku, quantity FROM items WHERE order_id = ? ORDER BY id", orderID)
+func selectItemsOf(ctx context.Context, database *sql.DB, tag func(statement string) string, orderID int64) ([]item, error) {
+	rows, err := database.QueryContext(ctx, tag("SELECT id, sku, quantity FROM items WHERE order_id = ? ORDER BY id"), orderID)
 	if err != nil {
 		return nil, errors.Wrap(err, "select items")
 	}
@@ -1066,6 +2676,39 @@ func selectItemsOf(ctx context.Context, database *sql.DB, orderID int64) ([]item
 		items = append(items, read)
 	}
 	return items, errors.Wrap(rows.Err(), "read items")
+}
+
+// resultSets returns the rows of each result of a command of several statements.
+func resultSets(t *testing.T, database querier, statements string) [][][]Option[string] {
+	t.Helper()
+	rows, err := database.QueryContext(t.Context(), statements)
+	assert.NoError(t, err)
+	defer rows.Close()
+	sets := [][][]Option[string]{}
+	for {
+		sets = append(sets, values(t, rows))
+		if !rows.NextResultSet() {
+			break
+		}
+	}
+	assert.NoError(t, rows.Err())
+	return sets
+}
+
+// rowsOf returns a protocol result's rows as text.
+func rowsOf(t *testing.T, result *gomysql.Result) [][]Option[string] {
+	t.Helper()
+	values := [][]Option[string]{}
+	for row := range result.RowNumber() {
+		line := []Option[string]{}
+		for column := range result.ColumnNumber() {
+			text, err := result.GetString(row, column)
+			assert.NoError(t, err)
+			line = append(line, Some(text))
+		}
+		values = append(values, line)
+	}
+	return values
 }
 
 // command sends a command without a statement on conn, and returns the first byte of the reply.

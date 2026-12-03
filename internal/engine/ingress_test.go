@@ -16,6 +16,15 @@ import (
 )
 
 var (
+	circleType = &schema.ObjectType{Name: "test.v1.Circle", Fields: []schema.Field{
+		{Name: "kind", Type: schema.EnumType{Literals: []string{"circle"}}},
+		{Name: "radius", Type: schema.NumberType{}},
+	}}
+	squareType = &schema.ObjectType{Name: "test.v1.Square", Fields: []schema.Field{
+		{Name: "kind", Type: schema.EnumType{Literals: []string{"square"}}},
+		{Name: "side", Type: schema.NumberType{}},
+	}}
+	shapeType    = &schema.UnionType{Discriminant: "kind", Members: []*schema.ObjectType{circleType, squareType}}
 	responseType = &schema.ObjectType{Name: "test.v1.Response", Fields: textFields}
 	notIgnored   = None[string]()
 	ignoredFor   = Some("ignored for test")
@@ -70,6 +79,12 @@ func TestIngressComparesResponses(t *testing.T) {
 			candidate:   engine.Response{Decode: decoded("OK", message(t, unknown, "london", ""))},
 			quarantined: []string{"response comparison failed: reference and candidate messages have different types"},
 			logged:      map[string]any{"outcome": "unable", "reason": "reference and candidate messages have different types"},
+		},
+		"DifferentUnionMembers": {
+			reference:   engine.Response{Decode: decoded("OK", Some(instance(t, shapeType, map[string]any{"kind": "circle", "radius": 1})))},
+			candidate:   engine.Response{Decode: decoded("OK", Some(instance(t, shapeType, map[string]any{"kind": "square", "side": 1})))},
+			quarantined: []string{"response differences: ~ $.kind, - $.radius, + $[*]"},
+			logged:      map[string]any{"outcome": "divergent", "differences": []any{"~ $.kind", "- $.radius", "+ $[*]"}},
 		},
 		"StatusDespiteReferenceDecodeFailure": {
 			reference:   engine.Response{Decode: undecodable(Some("OK"), "bad body")},

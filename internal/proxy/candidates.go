@@ -26,7 +26,9 @@ type Candidates struct {
 	// so quarantine never waits for its single consumer.
 	quarantined chan model.Quarantine
 	runs        map[*CandidateRun]struct{}
-	idle        chan struct{}
+	// inFlight counts the runs that Start admitted, which alone count toward maxInFlight.
+	inFlight int
+	idle     chan struct{}
 }
 
 // NewCandidates tracks candidate work, quarantining beyond the configured concurrent runs.
@@ -45,41 +47,57 @@ func NewCandidates(config CandidatesConfig) *Candidates {
 // non-comparable cancellation function a stable map identity.
 type CandidateRun struct {
 	cancelContext context.CancelFunc
+	// counted is whether the run counts toward the in-flight limit.
+	counted bool
 }
 
-func newCandidateRun(cancel context.CancelFunc) *CandidateRun {
-	return &CandidateRun{cancelContext: cancel}
+func newCandidateRun(cancel context.CancelFunc, counted bool) *CandidateRun {
+	return &CandidateRun{cancelContext: cancel, counted: counted}
 }
 
 func (r *CandidateRun) cancel() {
 	r.cancelContext()
 }
 
+func (r *CandidateRun) isCounted() bool {
+	return r.counted
+}
+
 // Start admits candidate work that cancel stops, returning None when it is refused.
 // Exceeding the concurrency limit quarantines the candidate.
 func (c *Candidates) Start(ctx context.Context, cancel context.CancelFunc) Option[*CandidateRun] {
-	run, capacityExceeded := c.admit(cancel)
+	run, capacityExceeded := c.admit(cancel, true)
 	if capacityExceeded {
 		c.Quarantine(ctx, model.QuarantineReason{Kind: model.QuarantineCapacity, Detail: "candidate concurrency limit exceeded"})
 	}
 	return run
 }
 
-func (c *Candidates) admit(cancel context.CancelFunc) (run Option[*CandidateRun], capacityExceeded bool) {
+// Subscribe admits a subscription, such as a stream the candidate receives work from, that
+// quarantine and shutdown cancel. It is not work, so it never counts toward the in-flight limit.
+func (c *Candidates) Subscribe(cancel context.CancelFunc) Option[*CandidateRun] {
+	run, _ := c.admit(cancel, false)
+	return run
+}
+
+func (c *Candidates) admit(cancel context.CancelFunc, counted bool) (run Option[*CandidateRun], capacityExceeded bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closing || c.quarantine.Ok() {
 		return None[*CandidateRun](), false
 	}
-	if len(c.runs) >= c.maxInFlight {
+	if counted && c.inFlight >= c.maxInFlight {
 		return None[*CandidateRun](), true
 	}
 	// Replacing the closed channel before registration keeps Shutdown's snapshot valid.
 	if len(c.runs) == 0 {
 		c.idle = make(chan struct{})
 	}
-	admitted := newCandidateRun(cancel)
+	admitted := newCandidateRun(cancel, counted)
 	c.runs[admitted] = struct{}{}
+	if counted {
+		c.inFlight++
+	}
 	return Some(admitted), false
 }
 
@@ -87,7 +105,13 @@ func (c *Candidates) admit(cancel context.CancelFunc) (run Option[*CandidateRun]
 func (c *Candidates) Finish(run *CandidateRun) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if _, active := c.runs[run]; !active {
+		return
+	}
 	delete(c.runs, run)
+	if run.isCounted() {
+		c.inFlight--
+	}
 	if len(c.runs) == 0 {
 		close(c.idle)
 	}

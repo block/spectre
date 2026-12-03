@@ -27,6 +27,8 @@ import (
 
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols"
+	eventprotocol "github.com/block/spectre/internal/protocols/event"
+	eventscript "github.com/block/spectre/internal/protocols/event/script"
 	httpprotocol "github.com/block/spectre/internal/protocols/http"
 	"github.com/block/spectre/internal/protocols/http/script"
 	mysqlprotocol "github.com/block/spectre/internal/protocols/mysql"
@@ -58,6 +60,7 @@ const (
 const (
 	httpProtocol  = script.Protocol
 	mysqlProtocol = scripted.Protocol
+	eventProtocol = eventscript.Protocol
 )
 
 // Egress is where a service sends its dependency calls, with the transport to
@@ -107,6 +110,8 @@ type setup struct {
 	statsd bool
 	// mysqlSavedRepliesSize overrides the bytes of reference replies the MySQL proxy saves.
 	mysqlSavedRepliesSize Option[int]
+	// events serves the event protocol.
+	events bool
 }
 
 func newSetup() *setup {
@@ -152,6 +157,11 @@ func MySQL(statements ...string) Setting {
 // MySQLSavedRepliesBytes sets how many bytes of reference replies the MySQL proxy saves.
 func MySQLSavedRepliesBytes(size int) Setting {
 	return func(setup *setup) { setup.mysqlSavedRepliesSize = Some(size) }
+}
+
+// Events serves the event protocol, which the test reports events to and receives runs from.
+func Events() Setting {
+	return func(setup *setup) { setup.events = true }
 }
 
 // ScriptsDir loads the comparison scripts in dir instead.
@@ -212,6 +222,23 @@ func (s *setup) createStatsD(t *testing.T, listeners proxies.Listeners) (args []
 	created, opened := newStatsD(t)
 	listeners.Providers[statsdProtocol] = opened
 	return created.flags(), Some(created)
+}
+
+// serveEvents opens the event listeners, if the mirror serves events, and returns the proxy's flags for them.
+func (s *setup) serveEvents(t *testing.T, listeners proxies.Listeners) (args []string, events Option[*EventServices]) {
+	t.Helper()
+	if !s.events {
+		return nil, None[*EventServices]()
+	}
+	reference, candidate := listen(t), listen(t)
+	listeners.Providers[eventProtocol] = protocols.Listeners{Streams: map[string]net.Listener{
+		eventprotocol.ReferenceListener: reference, eventprotocol.CandidateListener: candidate,
+	}}
+	args = []string{
+		"--event-reference-listen=" + reference.Addr().String(),
+		"--event-candidate-listen=" + candidate.Addr().String(),
+	}
+	return args, Some(newEventServices(t, reference, candidate))
 }
 
 // writeScripts returns the directory of the comparison scripts, writing those
@@ -292,6 +319,7 @@ type Mirror struct {
 	t            *testing.T
 	mysql        Option[*Database]
 	statsd       Option[*StatsD]
+	events       Option[*EventServices]
 	dependencies map[string]*Counter
 	client       *http.Client
 	server       *client.Client
@@ -340,6 +368,8 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	m.mysql = database
 	statsdArgs, statsd := setup.createStatsD(t, listeners)
 	m.statsd = statsd
+	eventArgs, events := setup.serveEvents(t, listeners)
+	m.events = events
 	referenceListener, candidateListener := listen(t), listen(t)
 	m.Reference = serveService(t, referenceListener, referenceService, m.ReferenceEgress.url(), m.mysqlHandle(false))
 	m.Candidate = serveService(t, candidateListener, candidateService, m.CandidateEgress.url(), m.mysqlHandle(true))
@@ -351,7 +381,8 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	assert.NoError(t, registry.Register(httpprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(mysqlprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(statsdprotocol.NewProvider()))
-	protocolstest.Configure(t, registry.Plugins(), slices.Concat(httpArgs, mysqlArgs, statsdArgs)...)
+	assert.NoError(t, registry.Register(eventprotocol.NewProvider()))
+	protocolstest.Configure(t, registry.Plugins(), slices.Concat(httpArgs, mysqlArgs, statsdArgs, eventArgs)...)
 	proxy, err := proxies.New(ctx, proxyConfig, registry)
 	assert.NoError(t, err)
 	assert.NoError(t, proxy.StartListeners(ctx, listeners))
@@ -388,6 +419,16 @@ func (m *Mirror) StatsD() *StatsD {
 		m.t.Fatal("the mirror has no StatsD sockets")
 	}
 	return statsd
+}
+
+// Events returns where the test reports the services' events.
+func (m *Mirror) Events() *EventServices {
+	m.t.Helper()
+	events, ok := m.events.Get()
+	if !ok {
+		m.t.Fatal("the mirror does not serve events")
+	}
+	return events
 }
 
 // mysqlHandle returns where the reference or the candidate reaches the mirror's database, if it has one.
@@ -520,6 +561,16 @@ func DivergentIngress(route model.Route, differences ...model.Difference) model.
 	return model.QuarantineReason{
 		Kind:        model.QuarantineDivergent,
 		Traffic:     Some(model.Traffic{Direction: model.Ingress, Protocol: script.Protocol, Route: route}),
+		Differences: differences,
+	}
+}
+
+// DivergentEgress is the reason for an egress call on route whose request differs,
+// as differences describe, from the only reference call it could pair with.
+func DivergentEgress(route model.Route, differences ...model.Difference) model.QuarantineReason {
+	return model.QuarantineReason{
+		Kind:        model.QuarantineDivergent,
+		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: script.Protocol, Route: route}),
 		Differences: differences,
 	}
 }

@@ -25,11 +25,12 @@ type pattern struct {
 
 // newPattern reads a script's pattern, whose columns must all be named, each differently.
 func newPattern(statements *normaliser.Parser, text string) (pattern, error) {
-	query, ok := statements.Parse(text).(normaliser.Query)
-	if !ok || len(query.Statements) != 1 {
+	commands := statements.Parse(text)
+	query, ok := commands[0].(normaliser.Query)
+	if !ok || len(commands) != 1 {
 		return pattern{}, errors.Errorf("pattern %q is not one statement", text)
 	}
-	selection, ok := query.Statements[0].(*ast.SelectStmt)
+	selection, ok := query.Statement.(*ast.SelectStmt)
 	if !ok || selection.Fields == nil {
 		return pattern{}, errors.Errorf("pattern %q is not a SELECT statement", text)
 	}
