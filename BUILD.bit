@@ -78,13 +78,15 @@ test-web = pnpm.test {
 }
 
 # Biome reads its configuration from the frontend's directory, so it runs there.
-let web-sources = ["internal/server/web/biome.json", "internal/server/web/*.{html,json,ts}", "internal/server/web/src/**", "bin/biome"]
+let web-sources = ["biome.json", "*.{html,json,ts}", "src/**", "../../../bin/biome"]
 fmt-web = exec {
-  command = "cd internal/server/web && biome check --write --linter-enabled=false ."
+  dir = "internal/server/web"
+  command = "biome check --write --linter-enabled=false ."
   inputs = web-sources
 }
 lint-web = exec.test {
-  command = "cd internal/server/web && biome check --error-on-warnings ."
+  dir = "internal/server/web"
+  command = "biome check --error-on-warnings ."
   inputs = web-sources
 }
 lint-web-types = pnpm.test {
