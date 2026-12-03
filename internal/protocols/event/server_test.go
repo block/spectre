@@ -132,7 +132,7 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 	assert.NoError(t, err)
 	served := make(chan error, 1)
 	go func() {
-		served <- server.Serve(ctx, map[string]net.Listener{event.ReferenceListener: referenceListener, event.CandidateListener: candidateListener})
+		served <- server.Serve(ctx, protocols.Listeners{Streams: map[string]net.Listener{event.ReferenceListener: referenceListener, event.CandidateListener: candidateListener}})
 	}()
 	t.Cleanup(func() {
 		// Stop candidate work before the server, as the mirror does.

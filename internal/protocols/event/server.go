@@ -2,7 +2,6 @@ package event
 
 import (
 	"context"
-	"net"
 	"net/http"
 
 	"github.com/alecthomas/errors"
@@ -83,8 +82,8 @@ func checkMappings(loaded *schema.Schema, declared script.Declarations) error {
 
 // Serve serves both listeners until the context is cancelled, then ends the runs and triggers
 // still pairing. The mirror stops candidate work first, which ends the candidate's run streams.
-func (s *Server) Serve(ctx context.Context, listeners map[string]net.Listener) error {
-	reference, candidate := listeners[ReferenceListener], listeners[CandidateListener]
+func (s *Server) Serve(ctx context.Context, listeners protocols.Listeners) error {
+	reference, candidate := listeners.Streams[ReferenceListener], listeners.Streams[CandidateListener]
 	if reference == nil || candidate == nil {
 		return errors.New("event listeners are not open")
 	}

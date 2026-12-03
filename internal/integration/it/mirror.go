@@ -34,6 +34,7 @@ import (
 	mysqlprotocol "github.com/block/spectre/internal/protocols/mysql"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
 	"github.com/block/spectre/internal/protocols/protocolstest"
+	statsdprotocol "github.com/block/spectre/internal/protocols/statsd"
 	"github.com/block/spectre/internal/proxies"
 	spectreserver "github.com/block/spectre/internal/server"
 	"github.com/block/spectre/internal/server/client"
@@ -105,6 +106,8 @@ type setup struct {
 	matchWindow    time.Duration
 	// mysql holds the statements that set up the mirror's database, if it has one.
 	mysql Option[[]string]
+	// statsd opens the StatsD sockets.
+	statsd bool
 	// mysqlSavedRepliesSize overrides the bytes of reference replies the MySQL proxy saves.
 	mysqlSavedRepliesSize Option[int]
 	// events serves the event protocol.
@@ -201,12 +204,24 @@ func (s *setup) createDatabase(t *testing.T, w *watch, listeners proxies.Listene
 	}
 	created := newDatabase(t, w, statements)
 	reference, candidate := listen(t), listen(t)
-	listeners.Providers[mysqlProtocol] = map[string]net.Listener{mysqlprotocol.ReferenceListener: reference, mysqlprotocol.CandidateListener: candidate}
+	listeners.Providers[mysqlProtocol] = protocols.Listeners{Streams: map[string]net.Listener{mysqlprotocol.ReferenceListener: reference, mysqlprotocol.CandidateListener: candidate}}
 	args = created.connect(reference, candidate)
 	if size, found := s.mysqlSavedRepliesSize.Get(); found {
 		args = append(args, "--mysql-saved-replies-bytes="+strconv.Itoa(size))
 	}
 	return args, Some(created)
+}
+
+// createStatsD opens the StatsD sockets, if the mirror has them, and returns the proxy's
+// flags for them. It opens the StatsD provider's listeners in listeners.
+func (s *setup) createStatsD(t *testing.T, listeners proxies.Listeners) (args []string, statsd Option[*StatsD]) {
+	t.Helper()
+	if !s.statsd {
+		return nil, None[*StatsD]()
+	}
+	created, opened := newStatsD(t)
+	listeners.Providers[statsdProtocol] = opened
+	return created.flags(), Some(created)
 }
 
 // serveEvents opens the event listeners, if the mirror serves events, and returns the proxy's flags for them.
@@ -216,9 +231,9 @@ func (s *setup) serveEvents(t *testing.T, listeners proxies.Listeners) (args []s
 		return nil, None[*EventServices]()
 	}
 	reference, candidate := listen(t), listen(t)
-	listeners.Providers[eventProtocol] = map[string]net.Listener{
+	listeners.Providers[eventProtocol] = protocols.Listeners{Streams: map[string]net.Listener{
 		eventprotocol.ReferenceListener: reference, eventprotocol.CandidateListener: candidate,
-	}
+	}}
 	args = []string{
 		"--event-reference-listen=" + reference.Addr().String(),
 		"--event-candidate-listen=" + candidate.Addr().String(),
@@ -265,7 +280,7 @@ func (s *setup) writeSchema(t *testing.T) string {
 func (s *setup) proxyConfig(listeners proxies.Listeners, reference, candidate net.Listener,
 	destinations map[string]string, scriptsDir, schemaDir, serverURL string,
 ) (config proxies.Config, httpArgs []string) {
-	bound := listeners.Providers[httpProtocol]
+	bound := listeners.Providers[httpProtocol].Streams
 	httpArgs = []string{
 		"--listen=" + bound[httpprotocol.IngressListener].Addr().String(),
 		"--reference-url=h2c://" + reference.Addr().String(),
@@ -303,6 +318,7 @@ type Mirror struct {
 	Candidate    *Counter
 	t            *testing.T
 	mysql        Option[*Database]
+	statsd       Option[*StatsD]
 	events       Option[*EventServices]
 	dependencies map[string]*Counter
 	client       *http.Client
@@ -341,7 +357,7 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 		httpprotocol.CandidateEgressListener: listen(t),
 	}
 	listeners := proxies.Listeners{
-		Providers:    map[model.Protocol]map[string]net.Listener{httpProtocol: bound},
+		Providers:    map[model.Protocol]protocols.Listeners{httpProtocol: {Streams: bound}},
 		EgressHealth: listen(t),
 		Health:       listen(t),
 	}
@@ -350,6 +366,8 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	m.CandidateEgress = newEgressEndpoint(t, httpClient, baseURL(bound[httpprotocol.CandidateEgressListener]))
 	mysqlArgs, database := setup.createDatabase(t, m.watch, listeners)
 	m.mysql = database
+	statsdArgs, statsd := setup.createStatsD(t, listeners)
+	m.statsd = statsd
 	eventArgs, events := setup.serveEvents(t, listeners)
 	m.events = events
 	referenceListener, candidateListener := listen(t), listen(t)
@@ -362,8 +380,9 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	registry := protocols.NewRegistry()
 	assert.NoError(t, registry.Register(httpprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(mysqlprotocol.NewProvider()))
+	assert.NoError(t, registry.Register(statsdprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(eventprotocol.NewProvider()))
-	protocolstest.Configure(t, registry.Plugins(), slices.Concat(httpArgs, mysqlArgs, eventArgs)...)
+	protocolstest.Configure(t, registry.Plugins(), slices.Concat(httpArgs, mysqlArgs, statsdArgs, eventArgs)...)
 	proxy, err := proxies.New(ctx, proxyConfig, registry)
 	assert.NoError(t, err)
 	assert.NoError(t, proxy.StartListeners(ctx, listeners))
@@ -390,6 +409,16 @@ func (m *Mirror) MySQL() *Database {
 		m.t.Fatal("the mirror has no MySQL database")
 	}
 	return database
+}
+
+// StatsD returns the mirror's StatsD sockets.
+func (m *Mirror) StatsD() *StatsD {
+	m.t.Helper()
+	statsd, ok := m.statsd.Get()
+	if !ok {
+		m.t.Fatal("the mirror has no StatsD sockets")
+	}
+	return statsd
 }
 
 // Events returns where the test reports the services' events.
@@ -447,16 +476,33 @@ func (m *Mirror) ExpectCalls(expected Calls) {
 // of the expected reason's traffic, and checks its reason.
 func (m *Mirror) ExpectQuarantine(expected model.QuarantineReason) {
 	m.t.Helper()
-	traffic, hasTraffic := expected.Traffic.Get()
+	assert.Equal(m.t, expected, m.awaitQuarantine(expected.Traffic))
+}
+
+// ExpectQuarantineDetailPrefix is ExpectQuarantine for a detail that ends with a
+// time. It checks the detail starts with prefix, and the rest against expected.
+func (m *Mirror) ExpectQuarantineDetailPrefix(expected model.QuarantineReason, prefix string) {
+	m.t.Helper()
+	reason := m.awaitQuarantine(expected.Traffic)
+	assert.True(m.t, strings.HasPrefix(reason.Detail, prefix), "detail %q does not start with %q", reason.Detail, prefix)
+	reason.Detail = ""
+	assert.Equal(m.t, expected, reason)
+}
+
+// awaitQuarantine waits until the proxy reports a quarantine in the direction of
+// traffic, and returns its reason.
+func (m *Mirror) awaitQuarantine(traffic Option[model.Traffic]) model.QuarantineReason {
+	m.t.Helper()
+	found, hasTraffic := traffic.Get()
 	if !hasTraffic {
 		m.t.Fatal("expect a quarantine reason with traffic")
 	}
-	direction := traffic.Direction
+	direction := found.Direction
 	state := m.waitForState(fmt.Sprintf("an %s quarantine", direction), func(state model.State) bool {
 		_, ok := state.Quarantines[direction]
 		return ok
 	})
-	assert.Equal(m.t, expected, state.Quarantines[direction].Reason)
+	return state.Quarantines[direction].Reason
 }
 
 // waitForState waits until the state the proxy reported to the SPECTRE server
