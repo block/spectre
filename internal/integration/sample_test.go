@@ -17,7 +17,6 @@ import (
 
 	"github.com/block/spectre/internal/integration/it"
 	"github.com/block/spectre/internal/model"
-	httpscript "github.com/block/spectre/internal/protocols/http/script"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
 	"github.com/block/spectre/internal/sample"
 	samplepb "github.com/block/spectre/internal/sample/pb"
@@ -102,7 +101,7 @@ func TestSampleUsersFromMySQLPairEachStatement(t *testing.T) {
 	m.MySQL().ExpectStatements(map[string]uint64{"SELECT DATA FROM `users` ORDER BY `position`": 1})
 }
 
-func TestMySQLDivergeQuarantinesCandidateEgressAndIngress(t *testing.T) {
+func TestMySQLDivergeQuarantinesCandidateEgress(t *testing.T) {
 	m := it.Start(t,
 		it.ScriptsDir("../sample/scripts"),
 		it.MySQL(sampleUsersSeed(t)...),
@@ -111,17 +110,11 @@ func TestMySQLDivergeQuarantinesCandidateEgressAndIngress(t *testing.T) {
 	)
 
 	m.Ingress.Get("/_diverge/mysql").ExpectStatus(http.StatusOK)
+	// The egress quarantine stops ingress too, so the candidate's resulting 502 is never compared.
 	m.ExpectQuarantine(model.QuarantineReason{
 		Kind:        model.QuarantineDivergent,
 		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
 		Differences: []model.Difference{{Path: "$.key.statement", Change: model.ChangeChanged, Count: 1}},
-	})
-	m.ExpectQuarantine(model.QuarantineReason{
-		Kind:    model.QuarantineDivergent,
-		Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: httpscript.Protocol, Route: "GET /_diverge/mysql"}),
-		Differences: []model.Difference{{
-			Path: "$status", Change: model.ChangeChanged, Statuses: Some(model.Statuses{Reference: "200", Candidate: "502"}), Count: 1,
-		}},
 	})
 }
 

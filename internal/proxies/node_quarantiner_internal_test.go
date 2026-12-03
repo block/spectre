@@ -45,7 +45,7 @@ status = "migrated"
 %q = {}
 `, listed, listedWithHost))
 			assert.NoError(t, err)
-			candidates := proxy.NewCandidates(proxy.NewCandidatesConfig())
+			candidates := proxy.NewCandidates(proxy.NewCandidatesConfig(), proxy.NewSharedQuarantine())
 			reason := model.QuarantineReason{Kind: model.QuarantineUnable, Traffic: test.traffic, Detail: "detail"}
 
 			newNodeQuarantiner(candidates, Some(migration)).Quarantine(t.Context(), reason)
