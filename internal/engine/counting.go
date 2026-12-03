@@ -31,3 +31,22 @@ func (a *countingAcceptor) ProcessRequest(ctx context.Context, requestID Option[
 	a.requests.CountRequest(a.direction, a.side, a.protocol, route)
 	return a.Acceptor.ProcessRequest(ctx, requestID, route, ignored, request) //nolint:wrapcheck // The acceptor's own error.
 }
+
+// Bypassed counts the reference requests a server sends past the engine, such as those after a
+// quarantine, so request counts still show all of the reference's traffic.
+type Bypassed struct {
+	requests  Option[RequestCounter]
+	direction model.Direction
+	protocol  model.Protocol
+}
+
+func newBypassed(requests Option[RequestCounter], direction model.Direction, protocol model.Protocol) Bypassed {
+	return Bypassed{requests: requests, direction: direction, protocol: protocol}
+}
+
+// Count counts one reference request on route.
+func (b Bypassed) Count(route model.Route) {
+	if requests, ok := b.requests.Get(); ok {
+		requests.CountRequest(b.direction, model.Reference, b.protocol, route)
+	}
+}

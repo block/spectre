@@ -47,7 +47,8 @@ func New(config Config, handle script.Handle, runtime protocols.Runtime, ingress
 	shadowed := newRuns(mapper, ingress, config.RunTimeout, config.RunQueue)
 	return &Server{
 		reference: newReferenceService(mapper, declaredRules, stateTypes(ingress.Nodes), ingress.Quarantiner,
-			egress.Reference, []*proxy.Candidates{ingress.Candidates, egress.Candidates}, shadowed).handler(),
+			egress.Reference, ingress.Bypassed, egress.Bypassed, []*proxy.Candidates{ingress.Candidates, egress.Candidates},
+			shadowed).handler(),
 		candidate: newCandidateService(mapper, declaredRules, ingress.Candidates, ingress.Quarantiner, egress, shadowed),
 		runs:      shadowed,
 		healths:   []*health.Handler{ingress.Health, egress.Health},

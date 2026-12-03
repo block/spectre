@@ -27,6 +27,8 @@ type referenceService struct {
 	quarantiner engine.Quarantiner
 	// recorder is egress's reference point, which records triggers.
 	recorder engine.Acceptor
+	// handled and triggered count handled events and triggers that are not compared.
+	handled, triggered engine.Bypassed
 	// directions are both directions' candidate admission, either of which may quarantine.
 	directions []*proxy.Candidates
 	runs       *runs
@@ -34,11 +36,11 @@ type referenceService struct {
 
 func newReferenceService(
 	mapper *mapper, rules rules, migration Option[map[string]stateType], quarantiner engine.Quarantiner,
-	recorder engine.Acceptor, directions []*proxy.Candidates, runs *runs,
+	recorder engine.Acceptor, handled, triggered engine.Bypassed, directions []*proxy.Candidates, runs *runs,
 ) *referenceService {
 	return &referenceService{
 		mapper: mapper, rules: rules, migration: migration, quarantiner: quarantiner,
-		recorder: recorder, directions: directions, runs: runs,
+		recorder: recorder, handled: handled, triggered: triggered, directions: directions, runs: runs,
 	}
 }
 
@@ -82,6 +84,8 @@ func (r *referenceService) report(writer http.ResponseWriter, request *http.Requ
 				writeFailure(writer, http.StatusInternalServerError, err.Error())
 				return
 			}
+		} else {
+			r.triggered.Count(r.rules.route(report.Type))
 		}
 		writer.WriteHeader(http.StatusNoContent)
 	}
@@ -91,13 +95,18 @@ func (r *referenceService) report(writer http.ResponseWriter, request *http.Requ
 // reference runs it, and egress forwards its calls, unpaired.
 func (r *referenceService) handle(ctx context.Context, report eventReport, payload schema.Value) Option[engine.RequestID] {
 	event, declared := r.rules.handledEvent(report.Type)
-	if !declared || !r.shadows(ctx, report.Type) {
+	if !declared {
+		return None[engine.RequestID]()
+	}
+	if !r.shadows(ctx, report.Type) {
+		r.handled.Count(model.Route(event.Type))
 		return None[engine.RequestID]()
 	}
 	mapped, err := r.mapper.reference(ctx, event.Payload, payload)
 	if err != nil {
 		r.quarantiner.Quarantine(ctx, reason(model.QuarantineUnable, model.Ingress, event.Type,
 			errors.Wrap(err, "map the candidate's payload").Error()))
+		r.handled.Count(model.Route(event.Type))
 		return None[engine.RequestID]()
 	}
 	return r.runs.start(ctx, event, delivery{Type: event.Candidate, Payload: mapped, Attributes: report.Attributes})

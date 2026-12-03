@@ -28,6 +28,7 @@ type shared struct {
 	IngressCandidates *proxy.Candidates
 	EgressCandidates  *proxy.Candidates
 	Calls             *proxy.CallCounter
+	Requests          *proxy.RequestCounter
 	HTTP              script.Handle
 }
 
@@ -37,10 +38,11 @@ func newShared(ctx context.Context, t *testing.T, engineConfig engine.Config, ca
 		IngressCandidates: proxy.NewCandidates(candidates),
 		EgressCandidates:  proxy.NewCandidates(candidates),
 		Calls:             proxy.NewCallCounter(),
+		Requests:          proxy.NewRequestCounter(),
 	}
 	binding, handle := script.New()
 	built.HTTP = handle
-	pairing, err := engine.NewEngine(ctx, engineConfig, []javascript.Binding{binding}, built.IngressCandidates, built.EgressCandidates, Some[engine.CallCounter](built.Calls), None[engine.RequestCounter]())
+	pairing, err := engine.NewEngine(ctx, engineConfig, []javascript.Binding{binding}, built.IngressCandidates, built.EgressCandidates, Some[engine.CallCounter](built.Calls), Some[engine.RequestCounter](built.Requests))
 	assert.NoError(t, err)
 	built.Engine = pairing
 	return built
@@ -54,6 +56,7 @@ func (s *shared) runtime(nodes Option[[]state.KindNode]) protocols.Runtime {
 		Ingress: Some(protocols.Side{
 			Reference:      s.Engine.IngressReference(script.Protocol),
 			Candidate:      s.Engine.IngressCandidate(script.Protocol),
+			Bypassed:       s.Engine.Bypassed(model.Ingress, script.Protocol),
 			Candidates:     s.IngressCandidates,
 			Quarantiner:    s.IngressCandidates,
 			Health:         health.New(http.NotFoundHandler()),
@@ -63,6 +66,7 @@ func (s *shared) runtime(nodes Option[[]state.KindNode]) protocols.Runtime {
 		Egress: Some(protocols.Side{
 			Reference:   s.Engine.EgressReference(script.Protocol),
 			Candidate:   s.Engine.EgressCandidate(script.Protocol),
+			Bypassed:    s.Engine.Bypassed(model.Egress, script.Protocol),
 			Candidates:  s.EgressCandidates,
 			Quarantiner: s.EgressCandidates,
 			Health:      health.New(http.NotFoundHandler()),
@@ -161,6 +165,11 @@ func (i *testIngress) Candidates() *proxy.Candidates {
 // Calls returns the requests on each route whose comparison completed.
 func (i *testIngress) Calls() model.Calls {
 	return i.shared.Calls.Calls()
+}
+
+// Requests returns each side's requests through ingress and egress, by route.
+func (i *testIngress) Requests() model.Requests {
+	return i.shared.Requests.Requests()
 }
 
 // Shutdown stops accepting candidate work and waits for active mirrors to finish.

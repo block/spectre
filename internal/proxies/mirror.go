@@ -261,6 +261,7 @@ func (m *Mirror) ingressSide(built *shared, protocol model.Protocol) protocols.S
 	return protocols.Side{
 		Reference:      built.Engine.IngressReference(protocol),
 		Candidate:      built.Engine.IngressCandidate(protocol),
+		Bypassed:       built.Engine.Bypassed(model.Ingress, protocol),
 		Candidates:     built.IngressCandidates,
 		Quarantiner:    built.IngressQuarantiner,
 		Quarantines:    built.quarantines(),
@@ -276,6 +277,7 @@ func (m *Mirror) egressSide(comparison *engine.Engine, candidates *proxy.Candida
 		Quarantines: quarantines,
 		Reference:   comparison.EgressReference(protocol),
 		Candidate:   comparison.EgressCandidate(protocol),
+		Bypassed:    comparison.Bypassed(model.Egress, protocol),
 		Candidates:  candidates,
 		Quarantiner: candidates,
 		Health:      health.New(http.NotFoundHandler()),

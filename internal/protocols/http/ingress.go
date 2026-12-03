@@ -61,6 +61,8 @@ type Ingress struct {
 	candidates     *proxy.Candidates
 	// quarantiner is the only way ingress quarantines, so every reason names its route's node.
 	quarantiner engine.Quarantiner
+	// bypassed counts reference requests sent without the reference point.
+	bypassed engine.Bypassed
 	// migration maps each route in the migration state to its node.
 	migration Option[*route.Map[stateRoute]]
 	// mu guards decoder, which is set once descriptors are configured.
@@ -139,6 +141,7 @@ func NewIngress(
 		static:           static,
 		candidates:       side.Candidates,
 		quarantiner:      side.Quarantiner,
+		bypassed:         side.Bypassed,
 		health:           side.Health,
 		migration:        migrationRoutes,
 	}
@@ -241,7 +244,7 @@ func (i *Ingress) serveProxy(writer nethttp.ResponseWriter, request *nethttp.Req
 	referenceRequest := request.Clone(request.Context())
 	referenceRequest.GetBody = nil
 	if !i.mirrors(request) {
-		i.referenceProxy.ServeHTTP(writer, referenceRequest)
+		i.serveBypassed(writer, referenceRequest, route)
 		return
 	}
 	// Candidate work may outlive reference delivery, but its own timeout bounds its
@@ -251,7 +254,7 @@ func (i *Ingress) serveProxy(writer nethttp.ResponseWriter, request *nethttp.Req
 	run, admitted := i.candidates.Start(candidateContext, cancel).Get()
 	if !admitted {
 		cancel()
-		i.referenceProxy.ServeHTTP(writer, referenceRequest)
+		i.serveBypassed(writer, referenceRequest, route)
 		return
 	}
 	ignored, unsupported, decode := i.classify(request)
@@ -260,7 +263,7 @@ func (i *Ingress) serveProxy(writer nethttp.ResponseWriter, request *nethttp.Req
 		cancel()
 		i.candidates.Finish(run)
 		i.quarantiner.Quarantine(request.Context(), i.reason(model.QuarantineUnable, request, reason))
-		i.referenceProxy.ServeHTTP(writer, referenceRequest)
+		i.serveBypassed(writer, referenceRequest, route)
 		return
 	}
 	reference, err := i.reference.process(request.Context(), None[engine.RequestID](), route, ignored, unreadRequest)
@@ -298,6 +301,12 @@ func (i *Ingress) serveProxy(writer nethttp.ResponseWriter, request *nethttp.Req
 		}
 	}()
 	referenceCancelled = i.reference.respond(writer, referenceRequest, reference, Some(i.referenceProxy), decode)
+}
+
+// serveBypassed sends a request only to the reference, and counts it as the reference point would.
+func (i *Ingress) serveBypassed(writer nethttp.ResponseWriter, referenceRequest *nethttp.Request, route model.Route) {
+	i.bypassed.Count(route)
+	i.referenceProxy.ServeHTTP(writer, referenceRequest)
 }
 
 // mirrors reports whether the migration state lets a request reach the candidate.
