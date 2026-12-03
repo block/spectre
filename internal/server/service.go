@@ -11,6 +11,7 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/block/spectre/internal/httpservice/authz"
 	"github.com/block/spectre/internal/httpservice/endearly"
@@ -20,9 +21,18 @@ import (
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/netaddr"
 	"github.com/block/spectre/internal/server/storage"
+	"github.com/block/spectre/internal/server/web"
 	"github.com/block/spectre/internal/server/wire"
 	pb "github.com/block/spectre/spectrepb"
 	"github.com/block/spectre/spectrepb/spectrepbconnect"
+)
+
+const (
+	// watchSpacing is the least time between a watch's listings, so that many
+	// mirrors' keepalives cost one listing.
+	watchSpacing = 500 * time.Millisecond
+	// watchRefresh bounds how late a watch shows a state expiring.
+	watchRefresh = 5 * time.Second
 )
 
 // Service serves the SPECTRE service API.
@@ -37,12 +47,14 @@ func NewService(store storage.Store, config ServeConfig) *Service {
 	return &Service{store: storage.NewRepository(store), config: config}
 }
 
-// Handler serves the API.
+// Handler serves the API and the web frontend.
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	server := connect.NewServer()
 	spectrepbconnect.RegisterSpectreServiceHandler(server, s)
 	connecthttp.Mount(mux, server)
+	// Connect mounts each service's own path, so the frontend takes the rest.
+	mux.Handle("/", web.Handler())
 	return mux
 }
 
@@ -86,11 +98,56 @@ func (s *Service) Update(ctx context.Context, updates spectrepbconnect.SpectreSe
 // ListDivergences returns the states of the mirrors that sent an update within
 // the TTL, and every recorded divergence.
 func (s *Service) ListDivergences(ctx context.Context, request *pb.ListDivergencesRequest) (*pb.ListDivergencesResponse, error) {
-	status, err := s.store.List(ctx, time.Now().Add(-s.config.StateTTL), time.Now().Add(-s.config.CallsTTL))
+	return s.list(ctx, wire.FilterFromMessage(request))
+}
+
+// WatchDivergences sends what ListDivergences returns whenever it changes. A
+// state expires without any write, so it also lists again every watchRefresh.
+func (s *Service) WatchDivergences(ctx context.Context, request *pb.WatchDivergencesRequest, stream spectrepbconnect.SpectreServiceWatchDivergencesServerStream) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Subscribing before the first listing means no change can fall between them.
+	changes, err := s.store.Changes(ctx)
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, err.Error()).WithCause(err)
+	}
+	filter := wire.FilterFromMessage(request.GetFilter())
+	refresh := time.NewTicker(watchRefresh)
+	defer refresh.Stop()
+	var sent *pb.ListDivergencesResponse
+	for {
+		snapshot, err := s.list(ctx, filter)
+		if err != nil {
+			return err
+		}
+		if !proto.Equal(snapshot, sent) {
+			if err := stream.Send(&pb.WatchDivergencesResponse{Snapshot: snapshot}); err != nil {
+				return errors.WithStack(err)
+			}
+			sent = snapshot
+		}
+		// Changes that arrive meanwhile coalesce into one pending signal.
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(watchSpacing):
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-changes:
+		case <-refresh.C:
+		}
+	}
+}
+
+// list returns the filtered status, forgetting states and calls past their TTLs.
+func (s *Service) list(ctx context.Context, filter model.DivergenceFilter) (*pb.ListDivergencesResponse, error) {
+	now := time.Now()
+	status, err := s.store.List(ctx, now.Add(-s.config.StateTTL), now.Add(-s.config.CallsTTL))
 	if err != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, err.Error()).WithCause(err)
 	}
-	filter := wire.FilterFromMessage(request)
 	return wire.ListResponse(status.Filter(filter)), nil
 }
 
@@ -182,6 +239,12 @@ func nextState(state Option[model.State], message *pb.UpdateRequest) (model.Stat
 			return model.State{}, errors.New("an update stream must begin with the mirror's state")
 		}
 		current.Calls = update
+		return current, nil
+	case model.Requests:
+		if !started {
+			return model.State{}, errors.New("an update stream must begin with the mirror's state")
+		}
+		current.Requests = update
 		return current, nil
 	}
 	return current, nil

@@ -1164,9 +1164,10 @@ host, such as `--server-url=http://spectre.mesh --server-socket=@egress.sock`.
 A mirror sends everything to the server over one stream, which begins with its
 whole state. It then sends each quarantine as it begins. Every
 `--server-keepalive-interval` (30s by default) when nothing else is sent, it
-sends the number of requests its ingress proxy has received on each route if
-those changed, or else a keepalive. It counts at most 100 routes, and counts
-requests to any further routes together. Keep the interval below the idle timeout of any proxy in front of the server;
+sends the number of requests its ingress proxy has compared on each route, and
+the number each side sent through each proxy while it mirrored, if those changed,
+or else a keepalive. Each count covers at most 100 routes, and counts requests
+to any further routes together. Keep the interval below the idle timeout of any proxy in front of the server;
 Caddy, for one, ends a request stream after 60s without data. When the stream
 fails, the mirror logs it and reconnects with backoff, from 1s up to 1m. It also
 replaces the stream after `--server-stream-max-age` (10m by default, with
@@ -1288,6 +1289,38 @@ environment, through redeploys and stopped mirrors, until someone clears it with
 clears it on every server `status` calls and restarts the call total. A
 clear also ignores the quarantines that mirrors still running report, so a
 cleared divergence only returns if the candidate quarantines again.
+
+### Web frontend
+
+The server also serves a web page at its address, such as
+`http://127.0.0.1:50070/`. The page shows each mirror and its divergences from
+that server's storage, and updates as mirrors report. It leaves out the call
+totals that `spectre status` lists. It is read-only, so clear divergences with
+`spectre status clear`.
+
+For each reporting mirror, the page draws a diagram of the current run. It shows
+traffic flowing from clients through the ingress proxy to the reference and the
+candidate, and from both through the egress proxy to each egress target. A
+target is a protocol, such as HTTP or MySQL, and for HTTP the host its routes
+name. Only the reference's requests reach a target, because the proxy answers
+the candidate's itself. Each path is labelled with its request count, and a dot
+travels along it as the count grows. A quarantined proxy or target is marked.
+Below the diagram, ingress and each egress target chart their requests by
+route, with the reference's and the candidate's side by side, and mark the
+route that quarantined them. A quarantine stops mirroring, so the candidate's
+paths show as stopped and neither side's counts grow after it. A run counts at
+most 100 routes for each protocol in each direction and adds the rest to
+`other routes`.
+
+With Redis storage, every server sharing the database shows every mirror. Each
+server announces its writes on the Redis channel `spectre:changes`, and the page
+shows a change within about a second. A mirror that stops reporting drops off
+within 5s of its `--state-ttl` running out.
+
+The page reads the `WatchDivergences` call of the SPECTRE service protocol. It
+streams what `ListDivergences` returns, first as it is and then each time it
+changes. The stream can be quiet for long periods. A proxy in front of the server
+may end it after an idle timeout, and the page then reconnects.
 
 ## Custom binaries
 

@@ -60,6 +60,22 @@ func TestStateRoundTrip(t *testing.T) {
 			Uptime:         time.Hour,
 			Calls:          model.Calls{Routes: map[model.Route]uint64{"GET /v1/users": 22, "POST /v1/users": 1}, Other: 3},
 		}},
+		{name: "Requested", state: model.State{
+			Service:        "users",
+			Environment:    "production",
+			Revision:       "abc123",
+			SpectreVersion: "v0.47.0",
+			Uptime:         time.Hour,
+			Requests: model.Requests{
+				Ingress: map[model.Protocol]model.RouteRequests{"http": {
+					Routes: map[model.Route]model.SideCounts{"GET /v1/users": {Reference: 22, Candidate: 21}},
+					Other:  model.SideCounts{Reference: 2},
+				}},
+				Egress: map[model.Protocol]model.RouteRequests{
+					"mysql": {Routes: map[model.Route]model.SideCounts{"SELECT": {Reference: 40, Candidate: 38}}},
+				},
+			},
+		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -91,6 +107,10 @@ func TestStateFromMessageRejectsInvalid(t *testing.T) {
 	withoutKind.Quarantines = []*pb.Quarantine{{Direction: pb.Direction_DIRECTION_INGRESS, Since: timestamppb.Now()}}
 	withoutRoute := valid()
 	withoutRoute.Calls = &pb.Calls{Routes: map[string]uint64{"": 1}}
+	requestsWithoutRoute := valid()
+	requestsWithoutRoute.Requests = &pb.Requests{Egress: map[string]*pb.RouteRequests{"mysql": {Routes: map[string]*pb.SideCounts{"": {Reference: 1}}}}}
+	requestsWithoutProtocol := valid()
+	requestsWithoutProtocol.Requests = &pb.Requests{Egress: map[string]*pb.RouteRequests{"": {}}}
 	tests := []struct {
 		name  string
 		state *pb.State
@@ -103,6 +123,8 @@ func TestStateFromMessageRejectsInvalid(t *testing.T) {
 		{name: "WithoutSince", state: withoutSince, err: "quarantine: quarantine needs its start time"},
 		{name: "UnspecifiedKind", state: withoutKind, err: "quarantine: unknown quarantine kind KIND_UNSPECIFIED"},
 		{name: "CallsWithoutRoute", state: withoutRoute, err: "call counts need a route"},
+		{name: "RequestsWithoutRoute", state: requestsWithoutRoute, err: "request counts need a route"},
+		{name: "RequestsWithoutProtocol", state: requestsWithoutProtocol, err: "request counts need a protocol"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -127,6 +149,10 @@ func TestFilterRoundTrip(t *testing.T) {
 			assert.Equal(t, test.filter, wire.FilterFromMessage(wire.FilterMessage(test.filter)))
 		})
 	}
+}
+
+func TestFilterFromAbsentMessageMatchesEverything(t *testing.T) {
+	assert.Equal(t, model.DivergenceFilter{}, wire.FilterFromMessage(nil))
 }
 
 func TestListRoundTrip(t *testing.T) {

@@ -14,6 +14,21 @@ services and their comparison config for the containers of
 checks that it mirrors, replays egress, and refuses the candidate's direct IP
 traffic.
 
+## Web frontend
+
+The SPECTRE server's web frontend is a React and TypeScript app in
+`internal/server/web`. `bit web` builds it into `internal/server/web/dist/site`,
+which the `spectre` binary embeds. `bit spectre-bin`, the container images, and
+releases build it first. A binary built without it serves a notice instead of
+the page. `bit test-web` runs its tests.
+
+Its protocol bindings in `src/gen` are generated, not checked in. `bit web` and
+`bit test-web` generate them, and `bit web-proto` generates them on their own.
+
+To work on the page with live reloading, run `bit web-proto` and `spectre serve`,
+then run `pnpm dev` in `internal/server/web`. The development server sends API calls to
+`127.0.0.1:50070`.
+
 ## Sample Connect service
 
 From the repository root with Hermit activated, build and run the sample:
@@ -63,16 +78,31 @@ Run the provider with `spectre-sample-forecasts`, which listens on
 data. The [forecasts script](internal/sample/scripts/forecasts.ts) declares this
 endpoint for egress.
 
+With `--users-mysql=ADDRESS`, the user service reads its users from the
+`users` table of the `sample` database at `host:port` or `unix:<path>`, usually
+a proxy's MySQL listener, instead of `--data`. Each statement carries the
+request's `spectre_request_id` in a comment, so a proxy pairs the reference's and
+candidate's statements. [users.sql](internal/sample/testdata/users.sql) creates
+and fills the table from the sample data.
+
+`GET /_diverge` answers every request with a new random value, so a reference
+and candidate never agree on it. One request through a mirror's ingress
+quarantines its candidate, which shows how a divergence is reported. With
+`--users-mysql`, `GET /_diverge/mysql` does the same for MySQL egress: each
+service looks up a random user ID, so their statements differ. The candidate's
+statement waits out `--match-window` before it quarantines and fails, so the
+candidate answers 502 and ingress quarantines too.
+
 To run a whole mirror on unix sockets under `dist/sockets/`, with reloads on
 change, run `proctor`. Like the containers of a mirror pod, the
 [`Procfile`](Procfile) runs each of these as a process of its own: the forecast
-provider, a SPECTRE server, reference and candidate samples in dependency mode,
-and `spectre proxy` in front of them:
-
-```sh
-curl --unix-socket dist/sockets/ingress.sock 'http://ingress/v2/forecast?location=london'
-grpcurl -unix -plaintext -d '{}' "$(pwd)/dist/sockets/ingress.sock" spectre.sample.v1.UserService/ListUsers
-```
+provider, a SPECTRE server, a MySQL server, reference and candidate samples in
+dependency mode, and `spectre proxy` in front of them. The samples read users
+from MySQL through the proxy's MySQL egress. [`sample-mysql`](scripts/sample-mysql)
+runs `mysql:8.4` in Docker on `127.0.0.1:53306`, so Docker must be running. It
+seeds the server afresh on each start, with a new password in `dist/mysql/`.
+The README's [Try it](README.md#try-it) walks through the commands that show
+the mirror at work, from equivalent traffic to each kind of divergence.
 
 Edit the [protobuf definitions](internal/sample/proto/service.proto) and run
 `bit sample` to regenerate the Go and Connect bindings, descriptors, and TypeScript

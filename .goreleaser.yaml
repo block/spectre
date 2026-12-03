@@ -1,5 +1,10 @@
 version: 2
 
+# The spectre binary embeds the web frontend, so build it first.
+before:
+  hooks:
+    - bit web
+
 builds:
   - main: ./cmd/spectre
     binary: spectre

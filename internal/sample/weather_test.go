@@ -214,6 +214,22 @@ func TestWeatherOmitsEmptyRevision(t *testing.T) {
 	assertJSONResponse(t, response, http.StatusOK, `{"status": "ok"}`)
 }
 
+func TestDivergeAnswersEachRequestDifferently(t *testing.T) {
+	weather, err := sample.NewWeather([]byte(testWeather), "", None[*sample.ForecastClient]())
+	assert.NoError(t, err)
+	nonce := func() string {
+		response := httptest.NewRecorder()
+		weather.GetDiverge(response, httptest.NewRequest(http.MethodGet, "/_diverge", nil))
+		assert.Equal(t, http.StatusOK, response.Code)
+		var body sample.GetDivergeResponse
+		assert.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+		return body.Nonce
+	}
+	first, second := nonce(), nonce()
+	assert.NotEqual(t, "", first)
+	assert.NotEqual(t, first, second)
+}
+
 func TestWeatherJSONOptionalScalars(t *testing.T) {
 	for name, test := range map[string]struct {
 		value    any

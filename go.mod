@@ -2,6 +2,9 @@ module github.com/block/spectre
 
 go 1.27.1
 
+// The web frontend's dependencies are not Go packages.
+ignore ./internal/server/web/node_modules
+
 // v1 was tagged by mistake from a breaking change while still on v0.
 retract [v1.0.0, v1.8.1]
 

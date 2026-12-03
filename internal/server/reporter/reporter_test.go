@@ -27,9 +27,10 @@ const updateProcedure = "/spectre.v1.SpectreService/Update"
 type mirror struct {
 	spectre *client.Client
 	// streams counts the streams the reporter opened.
-	streams *atomic.Int32
-	egress  chan model.Quarantine
-	calls   *proxy.CallCounter
+	streams  *atomic.Int32
+	egress   chan model.Quarantine
+	calls    *proxy.CallCounter
+	requests *proxy.RequestCounter
 }
 
 // run runs a reporter against a server that lists states received within ttl
@@ -59,12 +60,12 @@ func run(t *testing.T, ttl time.Duration, failures int32, keepalive, maxAge time
 	spectre := client.New(config.Client)
 	egress := make(chan model.Quarantine, 1)
 	ingress := make(chan model.Quarantine, 1)
-	calls := proxy.NewCallCounter()
-	reporting := reporter.New(config, spectre, calls.Calls, reporter.Source{Direction: model.Ingress, Quarantined: ingress}, reporter.Source{Direction: model.Egress, Quarantined: egress})
+	calls, requests := proxy.NewCallCounter(), proxy.NewRequestCounter()
+	reporting := reporter.New(config, spectre, calls.Calls, requests.Requests, reporter.Source{Direction: model.Ingress, Quarantined: ingress}, reporter.Source{Direction: model.Egress, Quarantined: egress})
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	go reporting.Run(ctx)
-	return mirror{spectre: spectre, streams: streams, egress: egress, calls: calls}
+	return mirror{spectre: spectre, streams: streams, egress: egress, calls: calls, requests: requests}
 }
 
 // eventually fails the test unless done returns true within timeout.
@@ -147,6 +148,21 @@ func TestReporterSendsChangedCalls(t *testing.T) {
 	m.calls.Count("GET /v1/users")
 	m.calls.Count("POST /v1/users")
 	eventually(t, 10*time.Second, calls(model.Calls{Routes: map[model.Route]uint64{"GET /v1/users": 2, "POST /v1/users": 1}}))
+	assert.Equal(t, int32(1), m.streams.Load())
+}
+
+func TestReporterSendsChangedRequests(t *testing.T) {
+	m := run(t, time.Hour, 0, 20*time.Millisecond, time.Hour)
+	m.requests.CountRequest(model.Ingress, model.Reference, "http", "GET /v1/users")
+	m.requests.CountRequest(model.Egress, model.Candidate, "mysql", "SELECT")
+	expected := model.Requests{
+		Ingress: map[model.Protocol]model.RouteRequests{"http": {Routes: map[model.Route]model.SideCounts{"GET /v1/users": {Reference: 1}}}},
+		Egress:  map[model.Protocol]model.RouteRequests{"mysql": {Routes: map[model.Route]model.SideCounts{"SELECT": {Candidate: 1}}}},
+	}
+	eventually(t, 10*time.Second, func() bool {
+		states, _ := m.states(t)
+		return len(states) == 1 && states[0].Requests.Equal(expected)
+	})
 	assert.Equal(t, int32(1), m.streams.Load())
 }
 

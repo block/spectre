@@ -55,6 +55,9 @@ type Store interface {
 	Update(ctx context.Context, service, environment string, change func(current model.ServiceEnvironment) Option[model.ServiceEnvironment]) error
 	// List returns snapshots in no particular order.
 	List(ctx context.Context) ([]model.ServiceEnvironment, error)
+	// Changes subscribes to updates by every server that shares the store. The
+	// channel coalesces them, may miss some on reconnect, and closes after ctx ends.
+	Changes(ctx context.Context) (<-chan struct{}, error)
 	Close() error
 }
 
@@ -76,4 +79,12 @@ func stateKey(service, environment string) string {
 // newEnvironment supplies the identity of an aggregate that is not stored yet.
 func newEnvironment(service, environment string) model.ServiceEnvironment {
 	return model.ServiceEnvironment{EnvironmentStatus: model.EnvironmentStatus{Service: service, Environment: environment}}
+}
+
+// notify signals a change without blocking. A pending signal already covers it.
+func notify(changes chan<- struct{}) {
+	select {
+	case changes <- struct{}{}:
+	default:
+	}
 }

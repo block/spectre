@@ -71,6 +71,13 @@ func TestDivergentResponseQuarantinesCandidate(t *testing.T) {
 	m.Candidate.ExpectReceived(listUsersPath, 0)
 }
 
+func TestDivergeQuarantinesCandidate(t *testing.T) {
+	m := startSampleMirror(t)
+
+	m.Ingress.Get("/_diverge").ExpectStatus(http.StatusOK)
+	m.ExpectQuarantine(it.DivergentIngress("GET /_diverge", model.Difference{Path: "$.nonce", Change: model.ChangeChanged, Count: 1}))
+}
+
 // startSampleMirror mirrors the sample under its own scripts, to a candidate
 // that differs in ways the scripts normalise and in user-2's team.
 func startSampleMirror(t *testing.T) *it.Mirror {
