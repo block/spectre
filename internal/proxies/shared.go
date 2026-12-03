@@ -12,8 +12,8 @@ import (
 	"github.com/block/spectre/internal/state"
 )
 
-// shared is what every protocol shares: one engine, candidate admission per direction,
-// and the ingress call counter. The mirror closes and shuts it down, never a protocol.
+// shared is what every protocol shares: one engine, candidate admission per direction, where
+// a quarantine in either stops both, and the ingress call counter. The mirror closes and shuts it down, never a protocol.
 type shared struct {
 	Engine             *engine.Engine
 	IngressCandidates  *proxy.Candidates
@@ -27,8 +27,9 @@ type shared struct {
 func newShared(ctx context.Context, config engine.Config, candidates proxy.CandidatesConfig,
 	bindings []javascript.Binding, migration Option[state.State],
 ) (*shared, error) {
-	ingressCandidates := proxy.NewCandidates(candidates)
-	egressCandidates := proxy.NewCandidates(candidates)
+	quarantine := proxy.NewSharedQuarantine()
+	ingressCandidates := proxy.NewCandidates(candidates, quarantine)
+	egressCandidates := proxy.NewCandidates(candidates, quarantine)
 	ingressQuarantiner := newNodeQuarantiner(ingressCandidates, migration)
 	calls := proxy.NewCallCounter()
 	pairing, err := engine.NewEngine(ctx, config, bindings, ingressQuarantiner, egressCandidates, Some[engine.CallCounter](calls))

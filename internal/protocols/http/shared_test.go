@@ -33,9 +33,10 @@ type shared struct {
 
 func newShared(ctx context.Context, t *testing.T, engineConfig engine.Config, candidates proxy.CandidatesConfig) *shared {
 	t.Helper()
+	quarantine := proxy.NewSharedQuarantine()
 	built := &shared{
-		IngressCandidates: proxy.NewCandidates(candidates),
-		EgressCandidates:  proxy.NewCandidates(candidates),
+		IngressCandidates: proxy.NewCandidates(candidates, quarantine),
+		EgressCandidates:  proxy.NewCandidates(candidates, quarantine),
 		Calls:             proxy.NewCallCounter(),
 	}
 	binding, handle := script.New()

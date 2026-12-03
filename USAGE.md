@@ -254,8 +254,8 @@ without an ID quarantines the candidate, as [MySQL](#mysql) describes.
 Scripts declare dependency endpoints with `egress.http(pattern).match<Type>()`.
 Types come from `--schema-dir`; descriptors are only needed for protobuf traffic. A candidate call waits up to `--match-window` (5s by default) for an
 equivalent reference call and receives its recorded response. A candidate call
-without a match gets a `502` and stops all later candidate calls until the process
-restarts. Ingress then quarantines the candidate when its responses diverge.
+without a match gets a `502` and quarantines the candidate, which stops all later
+candidate traffic in both directions until the process restarts.
 
 A candidate call that waits the whole of `--match-window` without a match is
 compared with the reference's unmatched calls to the same endpoint for the same
@@ -844,8 +844,11 @@ A mirrored request that does not finish within `--candidate-timeout` quarantines
 the candidate as `unable`. The reason says whether the candidate or the reference
 was too slow, or whether the comparison did not finish.
 
-A quarantined candidate gets no more traffic until the mirror restarts. The
-reference and its clients are unaffected.
+A quarantined candidate gets no more traffic until the mirror restarts. A
+quarantine in either direction stops ingress and egress alike, and cancels the
+candidate's work in flight. Only the first quarantine is reported, so a response
+that the stopped candidate fails to answer never adds a second. The reference
+and its clients are unaffected.
 
 A cancelled reference request never quarantines the candidate. When a client
 cancels a request, or the reference's response is aborted, ingress stops the

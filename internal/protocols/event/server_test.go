@@ -101,8 +101,9 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 	// One ingress slot shows the candidate's run stream holds none, so its results are admitted.
 	ingressConfig := proxy.NewCandidatesConfig()
 	ingressConfig.CandidateMaxInFlight = 1
-	ingressCandidates := proxy.NewCandidates(ingressConfig)
-	egressCandidates := proxy.NewCandidates(proxy.NewCandidatesConfig())
+	quarantine := proxy.NewSharedQuarantine()
+	ingressCandidates := proxy.NewCandidates(ingressConfig, quarantine)
+	egressCandidates := proxy.NewCandidates(proxy.NewCandidatesConfig(), quarantine)
 	provider := event.NewProvider()
 	pairing, err := engine.NewEngine(ctx, config, []javascript.Binding{provider.Scripts()}, ingressCandidates, egressCandidates, None[engine.CallCounter]())
 	assert.NoError(t, err)

@@ -465,9 +465,9 @@ func (c *multiStatementHandshake) Write(data []byte) (n int, err error) {
 }
 
 // offering reports whether the candidate still takes units, so reference replies
-// are worth reading.
+// are worth reading. A quarantine in either direction stops it taking them.
 func (s *Server) offering() bool {
-	return !s.candidates.QuarantineStatus().Ok()
+	return !s.candidates.CandidateQuarantined()
 }
 
 // commands is what a normaliser sees of a database selection, or of each statement of a text command, read
