@@ -254,8 +254,8 @@ without an ID quarantines the candidate, as [MySQL](#mysql) describes.
 Scripts declare dependency endpoints with `egress.http(pattern).match<Type>()`.
 Types come from `--schema-dir`; descriptors are only needed for protobuf traffic. A candidate call waits up to `--match-window` (5s by default) for an
 equivalent reference call and receives its recorded response. A candidate call
-without a match gets a `502` and stops all later candidate calls until the process
-restarts. Ingress then quarantines the candidate when its responses diverge.
+without a match gets a `502` and quarantines the candidate, which stops all later
+candidate traffic in both directions until the process restarts.
 
 A candidate call that waits the whole of `--match-window` without a match is
 compared with the reference's unmatched calls to the same endpoint for the same
@@ -274,12 +274,11 @@ Calls to an endpoint that `replaces` another are never compared this way.
 A candidate call that gives up before it is answered, for example because its
 own client timed out, also quarantines the candidate, whether or not it matched a
 reference call. Giving up before a match is `unmatched`, without comparing requests, and giving up later, such
-as while waiting for the reference's response, is `unable`. Calls SPECTRE cancels
-itself, while shutting down or after a quarantine, never quarantine.
+as while waiting for the reference's response, is `unable`.
 
 A reference call for a mirrored request that no candidate call matches within
 `--match-window` also quarantines the candidate, because the candidate left it
-out. Reference calls left unmatched during shutdown never quarantine.
+out.
 
 When the candidate legitimately makes fewer calls to an endpoint than the
 reference, for example because it reads data the reference fetched again from a
@@ -844,8 +843,12 @@ A mirrored request that does not finish within `--candidate-timeout` quarantines
 the candidate as `unable`. The reason says whether the candidate or the reference
 was too slow, or whether the comparison did not finish.
 
-A quarantined candidate gets no more traffic until the mirror restarts. The
-reference and its clients are unaffected.
+A quarantined candidate gets no more traffic until the mirror restarts. A
+quarantine in either direction stops ingress and egress alike, and cancels the
+candidate's work in flight. Only the first quarantine is reported, so a response
+that the stopped candidate fails to answer never adds a second. Once the mirror
+starts shutting down, nothing quarantines the candidate, not even responses that
+differ or calls left unmatched. The reference and its clients are unaffected.
 
 A cancelled reference request never quarantines the candidate. When a client
 cancels a request, or the reference's response is aborted, ingress stops the
@@ -1142,7 +1145,7 @@ node is already migrated. It does not commit.
 ## SPECTRE server
 
 `spectre serve` collects the states that mirrors stream to it: each mirror's
-candidate revision, SPECTRE version, uptime, and quarantines. The server also records each quarantine as a
+candidate revision, SPECTRE version, uptime, and quarantine, if any. The server also records each quarantine as a
 divergence that outlives the mirror run. It listens on `127.0.0.1:50070` by
 default and keeps everything in memory, so a restart loses it. To keep them in Redis instead, pass a Redis URL to `--storage`, such as
 `--storage=redis://localhost:6379/0`. For a Redis Cluster, use the

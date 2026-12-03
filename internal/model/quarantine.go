@@ -1,8 +1,12 @@
 package model
 
 import (
+	"bytes"
+	"encoding/json"
 	"strings"
 	"time"
+
+	"github.com/alecthomas/errors"
 
 	. "github.com/alecthomas/types/optional"
 )
@@ -57,10 +61,23 @@ func (r QuarantineReason) Compared() string {
 	return "response differences"
 }
 
-// Quarantine is a quarantine in effect: why it began and when.
+// Quarantine is a quarantine in effect: the proxy that began it, why, and when. A mirror
+// has at most one, because a quarantine in either direction stops the candidate.
 type Quarantine struct { //nolint:singleusestruct // Proxies report quarantines on their own, outside any state.
-	Reason QuarantineReason `json:"reason"` //nolint:narrowdeps // Other packages read the whole reason.
-	Since  time.Time        `json:"since"`
+	Direction Direction        `json:"direction"`
+	Reason    QuarantineReason `json:"reason"` //nolint:narrowdeps // Other packages read the whole reason.
+	Since     time.Time        `json:"since"`
+}
+
+// Quarantine sets the state's quarantine, which the mirror sends as it begins.
+func (Quarantine) update() {}
+
+// UnmarshalJSON retains strict decoding when a quarantine is held in an Option.
+func (q *Quarantine) UnmarshalJSON(data []byte) error {
+	type plain Quarantine
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	return errors.Wrap(decoder.Decode((*plain)(q)), "decode quarantine")
 }
 
 // SupersededBy reports whether a later recorded quarantine or a clear at or

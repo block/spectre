@@ -16,7 +16,7 @@ type ServiceEnvironment struct {
 	Calls    CallHistory       `json:"calls,omitzero"`
 }
 
-// Observed replaces the live state and optionally records its quarantines.
+// Observed replaces the live state and optionally records its quarantine.
 func (e ServiceEnvironment) Observed(state State, at, callsSince time.Time, kind ReportKind) ServiceEnvironment {
 	e.Service, e.Environment = state.Service, state.Environment
 	e.State, e.Received = Some(state), at
@@ -25,7 +25,7 @@ func (e ServiceEnvironment) Observed(state State, at, callsSince time.Time, kind
 		e.Calls = e.Calls.Observed(state, at)
 	}
 	if kind == StateReport {
-		for _, divergence := range state.Divergences() {
+		if divergence, ok := state.Divergence().Get(); ok {
 			e = e.Recorded(divergence)
 		}
 	}
@@ -36,7 +36,7 @@ func (e ServiceEnvironment) Observed(state State, at, callsSince time.Time, kind
 // It leaves shared slices unchanged.
 func (e ServiceEnvironment) Recorded(divergence Divergence) ServiceEnvironment {
 	index := slices.IndexFunc(e.Divergences, func(stored Divergence) bool {
-		return stored.Direction == divergence.Direction
+		return stored.Quarantine.Direction == divergence.Quarantine.Direction
 	})
 	stored := None[Quarantine]()
 	if index >= 0 {

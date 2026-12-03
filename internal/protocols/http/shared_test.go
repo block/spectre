@@ -33,9 +33,10 @@ type shared struct {
 
 func newShared(ctx context.Context, t *testing.T, engineConfig engine.Config, candidates proxy.CandidatesConfig) *shared {
 	t.Helper()
+	quarantine := proxy.NewSharedQuarantine()
 	built := &shared{
-		IngressCandidates: proxy.NewCandidates(candidates),
-		EgressCandidates:  proxy.NewCandidates(candidates),
+		IngressCandidates: proxy.NewCandidates(candidates, model.Ingress, quarantine),
+		EgressCandidates:  proxy.NewCandidates(candidates, model.Egress, quarantine),
 		Calls:             proxy.NewCallCounter(),
 	}
 	binding, handle := script.New()
@@ -92,7 +93,6 @@ func httpKinds(t *testing.T) state.Kinds {
 
 // Close stops candidate work before the servers stop, as the mirror does.
 func (s *shared) Close() {
-	s.Engine.Close()
 	s.IngressCandidates.Close()
 	s.EgressCandidates.Close()
 }

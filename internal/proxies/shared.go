@@ -8,14 +8,16 @@ import (
 
 	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/engine"
+	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/proxy"
 	"github.com/block/spectre/internal/state"
 )
 
-// shared is what every protocol shares: one engine, candidate admission per direction,
-// and the ingress call counter. The mirror closes and shuts it down, never a protocol.
+// shared is what every protocol shares: one engine, candidate admission per direction under one
+// quarantine, and the ingress call counter. The mirror closes and shuts it down, never a protocol.
 type shared struct {
 	Engine             *engine.Engine
+	Quarantined        <-chan model.Quarantine
 	IngressCandidates  *proxy.Candidates
 	EgressCandidates   *proxy.Candidates
 	IngressQuarantiner *nodeQuarantiner
@@ -27,8 +29,9 @@ type shared struct {
 func newShared(ctx context.Context, config engine.Config, candidates proxy.CandidatesConfig,
 	bindings []javascript.Binding, migration Option[state.State],
 ) (*shared, error) {
-	ingressCandidates := proxy.NewCandidates(candidates)
-	egressCandidates := proxy.NewCandidates(candidates)
+	quarantine := proxy.NewSharedQuarantine()
+	ingressCandidates := proxy.NewCandidates(candidates, model.Ingress, quarantine)
+	egressCandidates := proxy.NewCandidates(candidates, model.Egress, quarantine)
 	ingressQuarantiner := newNodeQuarantiner(ingressCandidates, migration)
 	calls := proxy.NewCallCounter()
 	pairing, err := engine.NewEngine(ctx, config, bindings, ingressQuarantiner, egressCandidates, Some[engine.CallCounter](calls))
@@ -37,6 +40,7 @@ func newShared(ctx context.Context, config engine.Config, candidates proxy.Candi
 	}
 	return &shared{
 		Engine:             pairing,
+		Quarantined:        quarantine.Quarantined(),
 		IngressCandidates:  ingressCandidates,
 		EgressCandidates:   egressCandidates,
 		IngressQuarantiner: ingressQuarantiner,
@@ -44,10 +48,9 @@ func newShared(ctx context.Context, config engine.Config, candidates proxy.Candi
 	}, nil
 }
 
-// close stops candidate work without waiting, so servers do not wait on it as they
-// stop. Call it before cancelling the servers.
+// close stops candidate work without waiting, so servers do not wait on it as they stop.
+// Call it before cancelling the servers, so the work they cancel never quarantines.
 func (s *shared) close() {
-	s.Engine.Close()
 	s.IngressCandidates.Close()
 	s.EgressCandidates.Close()
 }

@@ -213,7 +213,7 @@ func (m *Mirror) startAll(ctx context.Context, listeners Listeners) error {
 	}
 	m.serveHealth(ctx, "health", listeners.Health, m.ready)
 	m.serveHealth(ctx, "egress-health", listeners.EgressHealth, egress)
-	m.startReporter(ctx, built)
+	m.startReporter(ctx, built.Calls.Calls, built.Quarantined)
 	return nil
 }
 
@@ -290,13 +290,10 @@ func (m *Mirror) serveHealth(ctx context.Context, name string, listener net.List
 	})
 }
 
-// startReporter streams the mirror's state, with ingress call counts and both
-// directions' quarantines, to the SPECTRE server. Reporting never stops the mirror.
-func (m *Mirror) startReporter(ctx context.Context, shared *shared) {
-	reporter := reporter.New(m.config.Server, client.New(m.config.Server.Client), shared.Calls.Calls,
-		reporter.Source{Direction: model.Ingress, Quarantined: shared.IngressCandidates.Quarantined()},
-		reporter.Source{Direction: model.Egress, Quarantined: shared.EgressCandidates.Quarantined()},
-	)
+// startReporter streams the mirror's state, with ingress call counts and its
+// quarantine, to the SPECTRE server. Reporting never stops the mirror.
+func (m *Mirror) startReporter(ctx context.Context, calls func() model.Calls, quarantined <-chan model.Quarantine) {
+	reporter := reporter.New(m.config.Server, client.New(m.config.Server.Client), calls, quarantined)
 	go reporter.Run(logger.WithLogger(ctx, m.log))
 	m.log.InfoContext(ctx, "Reporting to the SPECTRE server", "url", m.config.Server.Client.URL)
 }
@@ -310,8 +307,8 @@ func (m *Mirror) serve(ctx context.Context, name string, serve func() error) {
 	m.log.InfoContext(ctx, "Started proxy", "name", name)
 }
 
-// stop marks proxies unready, closes the engine and candidates, then cancels the
-// proxies and waits for them, then waits for what outlives them. The order avoids quarantines.
+// stop marks proxies unready, closes the candidates, then cancels the proxies and
+// waits for them, then waits for what outlives them. The order avoids quarantines.
 func (m *Mirror) stop(ctx context.Context) {
 	for _, handler := range m.ready {
 		handler.SetReady(false)

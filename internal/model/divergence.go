@@ -3,14 +3,12 @@ package model
 import . "github.com/alecthomas/types/optional"
 
 // Divergence is the latest quarantine that the mirror of a service environment
-// reported for one of its directions. It outlives the mirror run.
+// reported in one direction. It outlives the mirror run.
 type Divergence struct {
 	Service     string `json:"service"`
 	Environment string `json:"environment"`
 	// Revision is the commit of the candidate the mirror ran.
-	Revision string `json:"revision"`
-	// Direction is the proxy that quarantined the candidate.
-	Direction  Direction  `json:"direction"`
+	Revision   string     `json:"revision"`
 	Quarantine Quarantine `json:"quarantine"`
 }
 
@@ -33,7 +31,7 @@ func (f DivergenceFilter) Matches(divergence Divergence) bool {
 }
 
 // MatchesState reports whether state passes every field of the filter. A node
-// filter needs one of its quarantines to match.
+// filter needs its quarantine to match.
 func (f DivergenceFilter) MatchesState(state State) bool {
 	if !matches(f.Service, Some(state.Service)) ||
 		!matches(f.Environment, Some(state.Environment)) ||
@@ -43,12 +41,8 @@ func (f DivergenceFilter) MatchesState(state State) bool {
 	if _, ok := f.Node.Get(); !ok {
 		return true
 	}
-	for _, quarantine := range state.Quarantines {
-		if matches(f.Node, quarantine.Reason.Node) {
-			return true
-		}
-	}
-	return false
+	quarantine, ok := state.Quarantine.Get()
+	return ok && matches(f.Node, quarantine.Reason.Node)
 }
 
 // MatchesServiceEnvironment selects totals, which span revisions and directions.

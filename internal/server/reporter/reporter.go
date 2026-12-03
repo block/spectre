@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/alecthomas/errors"
+	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal"
 	"github.com/block/spectre/internal/logger"
@@ -44,51 +45,40 @@ const (
 	maxRetryDelay = time.Minute
 )
 
-// Source is a proxy whose quarantine a mirror reports.
-type Source struct {
-	Direction model.Direction
-	// Quarantined receives the proxy's quarantine once, when it begins.
-	Quarantined <-chan model.Quarantine
-}
-
 // Reporter streams a mirror's state to the SPECTRE server.
 type Reporter struct {
-	config  Config
-	client  *client.Client
-	sources []Source
+	config Config
+	client *client.Client
+	// quarantined receives the mirror's quarantine once, when it begins.
+	quarantined <-chan model.Quarantine
 	// calls returns the requests the ingress proxy has received on each route.
 	calls   func() model.Calls
 	started time.Time
 	run     string
-	// quarantines belongs to the goroutine that runs streams.
-	quarantines map[model.Direction]model.Quarantine
+	// quarantine belongs to the goroutine that runs streams.
+	quarantine Option[model.Quarantine]
 }
 
-// New reports the state of a mirror, its call counts, and its sources through server.
-func New(config Config, server *client.Client, calls func() model.Calls, sources ...Source) *Reporter {
+// New reports the state of a mirror, its call counts, and the quarantine that
+// quarantined receives, through server.
+func New(config Config, server *client.Client, calls func() model.Calls, quarantined <-chan model.Quarantine) *Reporter {
 	return &Reporter{
 		config:      config,
 		client:      server,
-		sources:     sources,
+		quarantined: quarantined,
 		calls:       calls,
 		started:     time.Now(),
 		run:         rand.Text(),
-		quarantines: map[model.Direction]model.Quarantine{},
 	}
 }
 
 // Run keeps a stream open until ctx ends, replacing it when it fails, with
 // backoff, or when it ages. Failures are only logged.
 func (r *Reporter) Run(ctx context.Context) {
-	// Each source sends once, so sending never blocks.
-	quarantines := make(chan model.QuarantineUpdate, len(r.sources))
-	for _, source := range r.sources {
-		go forward(ctx, source, quarantines)
-	}
 	delay := minRetryDelay
 	for {
 		opened := time.Now()
-		err := r.stream(ctx, quarantines)
+		err := r.stream(ctx)
 		if ctx.Err() != nil {
 			return
 		}
@@ -112,7 +102,7 @@ func (r *Reporter) Run(ctx context.Context) {
 
 // stream sends on one stream until it fails or ctx ends. It returns nil once
 // the stream ages and the server accepts it closing.
-func (r *Reporter) stream(ctx context.Context, quarantines <-chan model.QuarantineUpdate) error {
+func (r *Reporter) stream(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	updates, err := r.client.OpenUpdates(ctx)
@@ -143,10 +133,10 @@ func (r *Reporter) stream(ctx context.Context, quarantines <-chan model.Quaranti
 			} else {
 				err = updates.Keepalive()
 			}
-		case update := <-quarantines:
+		case quarantine := <-r.quarantined:
 			// Recorded first, so the next stream's state holds it if this send fails.
-			r.quarantines[update.Direction] = update.Quarantine
-			err = updates.Send(update)
+			r.quarantine = Some(quarantine)
+			err = updates.Send(quarantine)
 		}
 		if err != nil {
 			return failed(updates, err)
@@ -164,17 +154,8 @@ func (r *Reporter) state() model.State {
 		SpectreVersion: internal.Version,
 		Uptime:         time.Since(r.started),
 		Run:            r.run,
-		Quarantines:    r.quarantines,
+		Quarantine:     r.quarantine,
 		Calls:          r.calls(),
-	}
-}
-
-// forward sends the source's quarantine to quarantines once it begins.
-func forward(ctx context.Context, source Source, quarantines chan<- model.QuarantineUpdate) {
-	select {
-	case quarantine := <-source.Quarantined:
-		quarantines <- model.QuarantineUpdate{Direction: source.Direction, Quarantine: quarantine}
-	case <-ctx.Done():
 	}
 }
 

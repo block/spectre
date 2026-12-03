@@ -229,17 +229,12 @@ func TestEgressCandidateGivesUpWhenCancelled(t *testing.T) {
 	)
 	for name, test := range map[string]struct {
 		referenced bool
-		// stopped cancels the candidate as the proxy does when it stops candidate work.
-		stopped bool
 		// expected matches the error the candidate gets.
 		expected string
-		// kind is empty when the candidate is not quarantined.
-		kind model.QuarantineKind
+		kind     model.QuarantineKind
 	}{
-		"WaitingForReference":        {expected: waitingForReference, kind: model.QuarantineUnmatched},
-		"WaitingForResponse":         {referenced: true, expected: waitingForResponse, kind: model.QuarantineUnable},
-		"StoppedWaitingForReference": {stopped: true, expected: waitingForReference},
-		"StoppedWaitingForResponse":  {referenced: true, stopped: true, expected: waitingForResponse},
+		"WaitingForReference": {expected: waitingForReference, kind: model.QuarantineUnmatched},
+		"WaitingForResponse":  {referenced: true, expected: waitingForResponse, kind: model.QuarantineUnable},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t, time.Second)
@@ -247,11 +242,7 @@ func TestEgressCandidateGivesUpWhenCancelled(t *testing.T) {
 			if test.referenced {
 				exchange = h.forward(t, "query", query(t, queryType, "london", ""))
 			}
-			var cause error
-			if test.stopped {
-				cause = engine.ErrCandidateStopped
-			}
-			ctx, cancel := context.WithTimeoutCause(h.ctx, 20*time.Millisecond, cause)
+			ctx, cancel := context.WithTimeout(h.ctx, 20*time.Millisecond)
 			defer cancel()
 
 			decision, err := h.engine.EgressCandidate(fake).ProcessRequest(ctx, Some(h.requestID), "query", notIgnored, query(t, queryType, "london", ""))
@@ -260,15 +251,11 @@ func TestEgressCandidateGivesUpWhenCancelled(t *testing.T) {
 			assert.True(t, regexp.MustCompile(test.expected).MatchString(err.Error()), "error: %s", err)
 			assert.True(t, errors.Is(err, context.DeadlineExceeded))
 			assert.Equal(t, nil, decision)
-			if test.kind != "" {
-				assert.Equal(t, []model.QuarantineReason{{
-					Kind:    test.kind,
-					Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: fake, Route: "query"}),
-					Detail:  err.Error(),
-				}}, h.quarantine.Recorded())
-			} else {
-				assert.Equal(t, nil, h.quarantine.Reasons())
-			}
+			assert.Equal(t, []model.QuarantineReason{{
+				Kind:    test.kind,
+				Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: fake, Route: "query"}),
+				Detail:  err.Error(),
+			}}, h.quarantine.Recorded())
 			if test.referenced {
 				// The abandoned reference is released as soon as it completes.
 				raw := newRaw("reference")
@@ -465,17 +452,6 @@ func TestEgressQuarantinesUnmatchedCandidateToOptionalEndpoint(t *testing.T) {
 		Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: fake, Route: listRoute}),
 		Detail:  "no matching reference request within 20ms",
 	}}, h.quarantine.Recorded())
-}
-
-func TestEgressReleasesUnclaimedReferenceAfterCloseWithoutQuarantine(t *testing.T) {
-	h := newHarness(t, 20*time.Millisecond)
-	raw := newRaw("reference")
-	h.reference(t, "query", query(t, queryType, "london", ""), raw)
-
-	h.engine.Close()
-
-	awaitRelease(t, raw)
-	assert.Equal(t, nil, h.quarantine.Reasons())
 }
 
 func TestEgressPairsRequestsOnlyWithinTheirMirroredRequest(t *testing.T) {

@@ -13,34 +13,40 @@ import (
 	"github.com/block/spectre/internal/model"
 )
 
-// Candidates admits candidate work and tracks it so quarantine and shutdown can
-// cancel everything in flight. Quarantine lasts for the process lifetime.
+// Candidates admits one direction's candidate work and tracks it so quarantine and
+// shutdown can cancel everything in flight. Quarantine lasts for the process lifetime.
 type Candidates struct {
 	maxInFlight int
+	// direction is the proxy whose work these are, which a quarantine names.
+	direction model.Direction
+	shared    *SharedQuarantine
+	// unfollow stops closing these candidates when shared is quarantined.
+	unfollow func() bool
 
 	// mu serializes admission with quarantine and shutdown.
-	mu         sync.Mutex
-	closing    bool
-	quarantine Option[model.Quarantine]
-	// quarantined receives the quarantine once, when it begins. It is buffered,
-	// so quarantine never waits for its single consumer.
-	quarantined chan model.Quarantine
-	runs        map[*CandidateRun]struct{}
+	mu      sync.Mutex
+	closing bool
+	runs    map[*CandidateRun]struct{}
 	// inFlight counts the runs that Start admitted, which alone count toward maxInFlight.
 	inFlight int
 	idle     chan struct{}
 }
 
-// NewCandidates tracks candidate work, quarantining beyond the configured concurrent runs.
-func NewCandidates(config CandidatesConfig) *Candidates {
+// NewCandidates tracks the candidate work of direction, quarantining beyond the configured
+// concurrent runs. It follows shared, so a quarantine in any direction of shared stops it too.
+func NewCandidates(config CandidatesConfig, direction model.Direction, shared *SharedQuarantine) *Candidates {
 	idle := make(chan struct{})
 	close(idle)
-	return &Candidates{
+	candidates := &Candidates{
 		maxInFlight: config.CandidateMaxInFlight,
-		quarantined: make(chan model.Quarantine, 1),
+		direction:   direction,
+		shared:      shared,
 		runs:        make(map[*CandidateRun]struct{}),
 		idle:        idle,
 	}
+	// Each direction closes itself, on its own goroutine, once any direction quarantines.
+	candidates.unfollow = context.AfterFunc(shared.Context(), candidates.Close)
+	return candidates
 }
 
 // CandidateRun is one admitted unit of candidate work. Its pointer gives the
@@ -83,7 +89,7 @@ func (c *Candidates) Subscribe(cancel context.CancelFunc) Option[*CandidateRun] 
 func (c *Candidates) admit(cancel context.CancelFunc, counted bool) (run Option[*CandidateRun], capacityExceeded bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closing || c.quarantine.Ok() {
+	if c.closing || c.shared.Status().Ok() {
 		return None[*CandidateRun](), false
 	}
 	if counted && c.inFlight >= c.maxInFlight {
@@ -117,43 +123,29 @@ func (c *Candidates) Finish(run *CandidateRun) {
 	}
 }
 
-// Quarantine refuses all further candidate work and cancels active runs. Only
-// the first reason is kept.
+// Quarantine stops the candidate work of every direction sharing the quarantine. Only the
+// first reason is kept, and none once closing, as stopped work is not the candidate's fault.
 func (c *Candidates) Quarantine(ctx context.Context, reason model.QuarantineReason) {
 	// Publish quarantine before cancelling active runs so concurrent admission
 	// cannot send more traffic to the candidate.
 	c.mu.Lock()
-	if c.quarantine.Ok() {
+	status := model.Quarantine{Direction: c.direction, Reason: reason, Since: time.Now()}
+	if c.closing || !c.shared.Quarantine(status) {
 		c.mu.Unlock()
 		return
 	}
-	status := model.Quarantine{Reason: reason, Since: time.Now()}
-	c.quarantine = Some(status)
-	c.quarantined <- status
-	runs := c.snapshot()
 	c.mu.Unlock()
 
-	// Cancellation and logging may acquire transport or output locks, so keep
-	// them off the reference request path that detected the quarantine.
+	// Logging may acquire output locks, so keep it off the reference request path
+	// that detected the quarantine. Each direction cancels its runs on its own goroutine.
 	go func() {
-		for _, run := range runs {
-			run.cancel()
-		}
 		logger.FromContext(ctx).ErrorContext(context.WithoutCancel(ctx), "Candidate quarantined", "event", logger.EventQuarantine, "reason", reason.String())
 	}()
 }
 
-// QuarantineStatus reports the quarantine in effect, if any.
+// QuarantineStatus reports the candidate's quarantine, in whichever direction it began.
 func (c *Candidates) QuarantineStatus() Option[model.Quarantine] {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.quarantine
-}
-
-// Quarantined returns a channel that receives the quarantine once, when it
-// begins. Only one receiver gets it, so it has a single consumer.
-func (c *Candidates) Quarantined() <-chan model.Quarantine {
-	return c.quarantined
+	return c.shared.Status()
 }
 
 // Close refuses further candidate work and cancels active runs without waiting.
@@ -163,6 +155,7 @@ func (c *Candidates) Close() {
 
 // Shutdown refuses further candidate work and waits for active runs to finish.
 func (c *Candidates) Shutdown(ctx context.Context) error {
+	c.unfollow()
 	idle := c.close()
 	select {
 	case <-idle:

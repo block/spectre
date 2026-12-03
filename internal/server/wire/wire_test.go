@@ -33,24 +33,29 @@ func TestStateRoundTrip(t *testing.T) {
 			Revision:       "abc123",
 			SpectreVersion: "v0.47.0",
 			Uptime:         time.Minute,
-			Quarantines: map[model.Direction]model.Quarantine{
-				model.Ingress: {Since: since, Reason: model.QuarantineReason{
-					Kind:    model.QuarantineDivergent,
-					Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: "fake", Route: "GET /v1/users"}),
-					Node:    Some("users"),
-					Differences: []model.Difference{
-						{Path: "$.name", Change: model.ChangeChanged, Count: 1},
-						{Path: "$.emails[*]", Change: model.ChangeMissing, Count: 2},
-						{Path: "$.owner", Change: model.ChangeRetyped, Retype: Some(model.Retype{Reference: model.JSONObject, Candidate: model.JSONNull}), Count: 1},
-						{Path: "$status", Change: model.ChangeChanged, Statuses: Some(model.Statuses{Reference: "200", Candidate: "500"}), Count: 1},
-					},
-					Truncated: true,
-				}},
-				model.Egress: {Since: since, Reason: model.QuarantineReason{
-					Kind:   model.QuarantineCapacity,
-					Detail: "candidate concurrency limit exceeded",
-				}},
-			},
+			Quarantine: Some(model.Quarantine{Direction: model.Ingress, Since: since, Reason: model.QuarantineReason{
+				Kind:    model.QuarantineDivergent,
+				Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: "fake", Route: "GET /v1/users"}),
+				Node:    Some("users"),
+				Differences: []model.Difference{
+					{Path: "$.name", Change: model.ChangeChanged, Count: 1},
+					{Path: "$.emails[*]", Change: model.ChangeMissing, Count: 2},
+					{Path: "$.owner", Change: model.ChangeRetyped, Retype: Some(model.Retype{Reference: model.JSONObject, Candidate: model.JSONNull}), Count: 1},
+					{Path: "$status", Change: model.ChangeChanged, Statuses: Some(model.Statuses{Reference: "200", Candidate: "500"}), Count: 1},
+				},
+				Truncated: true,
+			}}),
+		}},
+		{name: "QuarantinedWithoutTraffic", state: model.State{
+			Service:        "users",
+			Environment:    "staging",
+			Revision:       "abc123",
+			SpectreVersion: "v0.47.0",
+			Uptime:         time.Minute,
+			Quarantine: Some(model.Quarantine{Direction: model.Egress, Since: since, Reason: model.QuarantineReason{
+				Kind:   model.QuarantineCapacity,
+				Detail: "candidate concurrency limit exceeded",
+			}}),
 		}},
 		{name: "Called", state: model.State{
 			Service:        "users",
@@ -71,9 +76,6 @@ func TestStateRoundTrip(t *testing.T) {
 }
 
 func TestStateFromMessageRejectsInvalid(t *testing.T) {
-	quarantine := func(direction pb.Direction) *pb.Quarantine {
-		return &pb.Quarantine{Direction: direction, Since: timestamppb.Now(), Kind: pb.Quarantine_KIND_UNMATCHED}
-	}
 	valid := func() *pb.State {
 		return &pb.State{Service: "users", Environment: "production", Revision: "abc123", Uptime: durationpb.New(time.Minute)}
 	}
@@ -82,13 +84,11 @@ func TestStateFromMessageRejectsInvalid(t *testing.T) {
 	withoutUptime := valid()
 	withoutUptime.Uptime = nil
 	withoutDirection := valid()
-	withoutDirection.Quarantines = []*pb.Quarantine{quarantine(pb.Direction_DIRECTION_UNSPECIFIED)}
-	duplicate := valid()
-	duplicate.Quarantines = []*pb.Quarantine{quarantine(pb.Direction_DIRECTION_INGRESS), quarantine(pb.Direction_DIRECTION_INGRESS)}
+	withoutDirection.Quarantine = &pb.Quarantine{Since: timestamppb.Now(), Kind: pb.Quarantine_KIND_UNMATCHED}
 	withoutSince := valid()
-	withoutSince.Quarantines = []*pb.Quarantine{{Direction: pb.Direction_DIRECTION_INGRESS, Kind: pb.Quarantine_KIND_UNMATCHED}}
+	withoutSince.Quarantine = &pb.Quarantine{Direction: pb.Direction_DIRECTION_INGRESS, Kind: pb.Quarantine_KIND_UNMATCHED}
 	withoutKind := valid()
-	withoutKind.Quarantines = []*pb.Quarantine{{Direction: pb.Direction_DIRECTION_INGRESS, Since: timestamppb.Now()}}
+	withoutKind.Quarantine = &pb.Quarantine{Direction: pb.Direction_DIRECTION_INGRESS, Since: timestamppb.Now()}
 	withoutRoute := valid()
 	withoutRoute.Calls = &pb.Calls{Routes: map[string]uint64{"": 1}}
 	tests := []struct {
@@ -99,7 +99,6 @@ func TestStateFromMessageRejectsInvalid(t *testing.T) {
 		{name: "WithoutRevision", state: withoutCommit, err: "state needs a service, environment, and revision"},
 		{name: "WithoutUptime", state: withoutUptime, err: "state needs an uptime"},
 		{name: "UnspecifiedDirection", state: withoutDirection, err: "quarantine: unknown direction DIRECTION_UNSPECIFIED"},
-		{name: "DuplicateDirection", state: duplicate, err: "state holds more than one ingress quarantine"},
 		{name: "WithoutSince", state: withoutSince, err: "quarantine: quarantine needs its start time"},
 		{name: "UnspecifiedKind", state: withoutKind, err: "quarantine: unknown quarantine kind KIND_UNSPECIFIED"},
 		{name: "CallsWithoutRoute", state: withoutRoute, err: "call counts need a route"},
@@ -141,8 +140,7 @@ func TestListRoundTrip(t *testing.T) {
 		Service:     "users",
 		Environment: "production",
 		Revision:    "abc123",
-		Direction:   model.Egress,
-		Quarantine: model.Quarantine{Since: time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC), Reason: model.QuarantineReason{
+		Quarantine: model.Quarantine{Direction: model.Egress, Since: time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC), Reason: model.QuarantineReason{
 			Kind:    model.QuarantineUnmatched,
 			Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: "fake", Route: "POST api.example/v1/charges"}),
 			Detail:  "no matching reference call",

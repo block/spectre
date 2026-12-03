@@ -26,17 +26,13 @@ func StateMessage(state model.State) *pb.State {
 	if len(state.Calls.Routes) > 0 || state.Calls.Other > 0 {
 		message.Calls = CallsMessage(state.Calls)
 	}
-	// Ingress first, so a state always encodes the same way.
-	for _, direction := range []model.Direction{model.Ingress, model.Egress} {
-		if quarantine, ok := state.Quarantines[direction]; ok {
-			message.Quarantines = append(message.Quarantines, QuarantineMessage(direction, quarantine))
-		}
+	if quarantine, ok := state.Quarantine.Get(); ok {
+		message.Quarantine = QuarantineMessage(quarantine)
 	}
 	return message
 }
 
-// StateFromMessage restores a reported state, checking that it identifies its
-// mirror and holds at most one quarantine per direction.
+// StateFromMessage restores a reported state, checking that it identifies its mirror.
 func StateFromMessage(message *pb.State) (model.State, error) {
 	if message.GetService() == "" || message.GetEnvironment() == "" || message.GetRevision() == "" {
 		return model.State{}, errors.New("state needs a service, environment, and revision")
@@ -57,19 +53,12 @@ func StateFromMessage(message *pb.State) (model.State, error) {
 		return model.State{}, err
 	}
 	state.Calls = calls
-	quarantines := message.GetQuarantines()
-	if len(quarantines) > 0 {
-		state.Quarantines = make(map[model.Direction]model.Quarantine, len(quarantines))
-	}
-	for _, quarantine := range quarantines {
-		direction, restored, err := QuarantineFromMessage(quarantine)
+	if quarantine := message.GetQuarantine(); quarantine != nil {
+		restored, err := QuarantineFromMessage(quarantine)
 		if err != nil {
 			return model.State{}, err
 		}
-		if _, ok := state.Quarantines[direction]; ok {
-			return model.State{}, errors.Errorf("state holds more than one %s quarantine", direction)
-		}
-		state.Quarantines[direction] = restored
+		state.Quarantine = Some(restored)
 	}
 	return state, nil
 }
@@ -79,8 +68,8 @@ func UpdateMessage(update model.Update) *pb.UpdateRequest {
 	switch update := update.(type) {
 	case model.State:
 		return &pb.UpdateRequest{Update: &pb.UpdateRequest_State{State: StateMessage(update)}}
-	case model.QuarantineUpdate:
-		return &pb.UpdateRequest{Update: &pb.UpdateRequest_Quarantine{Quarantine: QuarantineMessage(update.Direction, update.Quarantine)}}
+	case model.Quarantine:
+		return &pb.UpdateRequest{Update: &pb.UpdateRequest_Quarantine{Quarantine: QuarantineMessage(update)}}
 	case model.Calls:
 		return &pb.UpdateRequest{Update: &pb.UpdateRequest_Calls{Calls: CallsMessage(update)}}
 	}
@@ -93,11 +82,7 @@ func UpdateFromMessage(message *pb.UpdateRequest) (model.Update, error) {
 	case *pb.UpdateRequest_State:
 		return StateFromMessage(update.State)
 	case *pb.UpdateRequest_Quarantine:
-		direction, quarantine, err := QuarantineFromMessage(update.Quarantine)
-		if err != nil {
-			return nil, err
-		}
-		return model.QuarantineUpdate{Direction: direction, Quarantine: quarantine}, nil
+		return QuarantineFromMessage(update.Quarantine)
 	case *pb.UpdateRequest_Calls:
 		return CallsFromMessage(update.Calls)
 	case *pb.UpdateRequest_Keepalive:
@@ -141,7 +126,7 @@ func DivergenceMessage(divergence model.Divergence) *pb.Divergence {
 		Service:     divergence.Service,
 		Environment: divergence.Environment,
 		Revision:    divergence.Revision,
-		Quarantine:  QuarantineMessage(divergence.Direction, divergence.Quarantine),
+		Quarantine:  QuarantineMessage(divergence.Quarantine),
 	}
 }
 
@@ -154,7 +139,7 @@ func DivergenceFromMessage(message *pb.Divergence) (model.Divergence, error) {
 	if message.GetQuarantine() == nil {
 		return model.Divergence{}, errors.New("divergence needs a quarantine")
 	}
-	direction, quarantine, err := QuarantineFromMessage(message.GetQuarantine())
+	quarantine, err := QuarantineFromMessage(message.GetQuarantine())
 	if err != nil {
 		return model.Divergence{}, err
 	}
@@ -162,7 +147,6 @@ func DivergenceFromMessage(message *pb.Divergence) (model.Divergence, error) {
 		Service:     message.GetService(),
 		Environment: message.GetEnvironment(),
 		Revision:    message.GetRevision(),
-		Direction:   direction,
 		Quarantine:  quarantine,
 	}, nil
 }
@@ -246,10 +230,10 @@ func FilterFromMessage(request *pb.ListDivergencesRequest) model.DivergenceFilte
 
 // QuarantineMessage returns the message that reports the quarantine of the
 // proxy in direction.
-func QuarantineMessage(direction model.Direction, status model.Quarantine) *pb.Quarantine {
+func QuarantineMessage(status model.Quarantine) *pb.Quarantine {
 	reason := status.Reason
 	message := &pb.Quarantine{
-		Direction:   directionMessage(direction),
+		Direction:   directionMessage(status.Direction),
 		Since:       timestamppb.New(status.Since),
 		Kind:        kindMessage(reason.Kind),
 		Differences: differenceMessages(reason.Differences),
@@ -267,30 +251,21 @@ func QuarantineMessage(direction model.Direction, status model.Quarantine) *pb.Q
 	return message
 }
 
-// QuarantineFromMessage restores a reported quarantine and the direction of
-// the proxy that holds it.
-func QuarantineFromMessage(message *pb.Quarantine) (model.Direction, model.Quarantine, error) {
+// QuarantineFromMessage restores a reported quarantine, which must name the direction
+// of the proxy that began it and say when it began.
+func QuarantineFromMessage(message *pb.Quarantine) (model.Quarantine, error) {
 	direction, err := directionFromMessage(message.GetDirection())
 	if err != nil {
-		return "", model.Quarantine{}, errors.Wrap(err, "quarantine")
+		return model.Quarantine{}, errors.Wrap(err, "quarantine")
 	}
-	quarantine, err := quarantineFromMessage(message)
-	if err != nil {
-		return "", model.Quarantine{}, errors.Wrap(err, "quarantine")
-	}
-	return direction, quarantine, nil
-}
-
-// quarantineFromMessage restores a reported quarantine, which must say when it began.
-func quarantineFromMessage(message *pb.Quarantine) (model.Quarantine, error) {
 	if message.GetSince() == nil {
-		return model.Quarantine{}, errors.New("quarantine needs its start time")
+		return model.Quarantine{}, errors.Wrap(errors.New("quarantine needs its start time"), "quarantine")
 	}
 	reason, err := reasonFromMessage(message)
 	if err != nil {
-		return model.Quarantine{}, err
+		return model.Quarantine{}, errors.Wrap(err, "quarantine")
 	}
-	return model.Quarantine{Reason: reason, Since: message.GetSince().AsTime()}, nil
+	return model.Quarantine{Direction: direction, Reason: reason, Since: message.GetSince().AsTime()}, nil
 }
 
 // reasonFromMessage restores the reason a mirror reported. Protobuf getters

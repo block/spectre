@@ -414,7 +414,7 @@ type UpdateRequest_State struct {
 }
 
 type UpdateRequest_Quarantine struct {
-	// Quarantine adds the quarantine of its direction to the state.
+	// Quarantine sets the state's quarantine. A mirror sends at most one.
 	Quarantine *Quarantine `protobuf:"bytes,2,opt,name=quarantine,proto3,oneof"`
 }
 
@@ -1125,8 +1125,9 @@ type State struct {
 	// Uptime is how long the mirror has run. Quarantine lasts until the mirror
 	// restarts, so a mirror holding no quarantine has been healthy this long.
 	Uptime *durationpb.Duration `protobuf:"bytes,5,opt,name=uptime,proto3" json:"uptime,omitempty"`
-	// Quarantines holds at most one quarantine per direction.
-	Quarantines []*Quarantine `protobuf:"bytes,6,rep,name=quarantines,proto3" json:"quarantines,omitempty"`
+	// Quarantine is absent until the mirror quarantines its candidate. A quarantine
+	// in either direction stops the candidate, so a mirror has at most one.
+	Quarantine *Quarantine `protobuf:"bytes,9,opt,name=quarantine,proto3" json:"quarantine,omitempty"`
 	// Calls is cumulative when reporting, or the run's share of the listed total.
 	Calls *Calls `protobuf:"bytes,7,opt,name=calls,proto3" json:"calls,omitempty"`
 	// Run identifies a mirror process across reporting-stream reconnects.
@@ -1200,9 +1201,9 @@ func (x *State) GetUptime() *durationpb.Duration {
 	return nil
 }
 
-func (x *State) GetQuarantines() []*Quarantine {
+func (x *State) GetQuarantine() *Quarantine {
 	if x != nil {
-		return x.Quarantines
+		return x.Quarantine
 	}
 	return nil
 }
@@ -1444,16 +1445,18 @@ const file_spectre_v1_spectre_proto_rawDesc = "" +
 	"\aTraffic\x123\n" +
 	"\tdirection\x18\x01 \x01(\x0e2\x15.spectre.v1.DirectionR\tdirection\x12\x1a\n" +
 	"\bprotocol\x18\x02 \x01(\tR\bprotocol\x12\x14\n" +
-	"\x05route\x18\x03 \x01(\tR\x05route\"\xb0\x02\n" +
+	"\x05route\x18\x03 \x01(\tR\x05route\"\xc1\x02\n" +
 	"\x05State\x12\x18\n" +
 	"\aservice\x18\x01 \x01(\tR\aservice\x12 \n" +
 	"\venvironment\x18\x02 \x01(\tR\venvironment\x12\x1a\n" +
 	"\brevision\x18\x03 \x01(\tR\brevision\x12'\n" +
 	"\x0fspectre_version\x18\x04 \x01(\tR\x0espectreVersion\x121\n" +
-	"\x06uptime\x18\x05 \x01(\v2\x19.google.protobuf.DurationR\x06uptime\x128\n" +
-	"\vquarantines\x18\x06 \x03(\v2\x16.spectre.v1.QuarantineR\vquarantines\x12'\n" +
+	"\x06uptime\x18\x05 \x01(\v2\x19.google.protobuf.DurationR\x06uptime\x126\n" +
+	"\n" +
+	"quarantine\x18\t \x01(\v2\x16.spectre.v1.QuarantineR\n" +
+	"quarantine\x12'\n" +
 	"\x05calls\x18\a \x01(\v2\x11.spectre.v1.CallsR\x05calls\x12\x10\n" +
-	"\x03run\x18\b \x01(\tR\x03run\"\x8f\x01\n" +
+	"\x03run\x18\b \x01(\tR\x03runJ\x04\b\x06\x10\aR\vquarantines\"\x8f\x01\n" +
 	"\x05Calls\x125\n" +
 	"\x06routes\x18\x01 \x03(\v2\x1d.spectre.v1.Calls.RoutesEntryR\x06routes\x12\x14\n" +
 	"\x05other\x18\x02 \x01(\x04R\x05other\x1a9\n" +
@@ -1548,7 +1551,7 @@ var file_spectre_v1_spectre_proto_depIdxs = []int32{
 	15, // 16: spectre.v1.Difference.statuses:type_name -> spectre.v1.Statuses
 	0,  // 17: spectre.v1.Traffic.direction:type_name -> spectre.v1.Direction
 	22, // 18: spectre.v1.State.uptime:type_name -> google.protobuf.Duration
-	13, // 19: spectre.v1.State.quarantines:type_name -> spectre.v1.Quarantine
+	13, // 19: spectre.v1.State.quarantine:type_name -> spectre.v1.Quarantine
 	18, // 20: spectre.v1.State.calls:type_name -> spectre.v1.Calls
 	20, // 21: spectre.v1.Calls.routes:type_name -> spectre.v1.Calls.RoutesEntry
 	21, // 22: spectre.v1.CallTotal.since:type_name -> google.protobuf.Timestamp

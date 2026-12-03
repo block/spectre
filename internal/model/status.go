@@ -52,7 +52,7 @@ func (s Status) Filter(filter DivergenceFilter) Status {
 		return compareEnvironment(a.Service, a.Environment, b.Service, b.Environment)
 	})
 	slices.SortFunc(matching.Divergences, func(a, b Divergence) int {
-		return cmp.Or(compareEnvironment(a.Service, a.Environment, b.Service, b.Environment), cmp.Compare(b.Direction, a.Direction))
+		return cmp.Or(compareEnvironment(a.Service, a.Environment, b.Service, b.Environment), cmp.Compare(b.Quarantine.Direction, a.Quarantine.Direction))
 	})
 	return matching
 }

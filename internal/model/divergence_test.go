@@ -14,13 +14,13 @@ func TestDivergenceFilterMatchesState(t *testing.T) {
 		Service:     "users",
 		Environment: "production",
 		Revision:    "abc123",
-		Quarantines: map[model.Direction]model.Quarantine{
-			model.Ingress: {Reason: model.QuarantineReason{Kind: model.QuarantineDivergent, Node: Some("users")}},
-			model.Egress:  {Reason: model.QuarantineReason{Kind: model.QuarantineUnmatched}},
-		},
+		Quarantine: Some(model.Quarantine{
+			Direction: model.Ingress,
+			Reason:    model.QuarantineReason{Kind: model.QuarantineDivergent, Node: Some("users")},
+		}),
 	}
 	healthy := state
-	healthy.Quarantines = nil
+	healthy.Quarantine = None[model.Quarantine]()
 	tests := []struct {
 		name    string
 		filter  model.DivergenceFilter
@@ -47,8 +47,10 @@ func TestDivergenceFilterMatches(t *testing.T) {
 		Service:     "users",
 		Environment: "production",
 		Revision:    "abc123",
-		Direction:   model.Ingress,
-		Quarantine:  model.Quarantine{Reason: model.QuarantineReason{Kind: model.QuarantineDivergent, Node: Some("users")}},
+		Quarantine: model.Quarantine{
+			Direction: model.Ingress,
+			Reason:    model.QuarantineReason{Kind: model.QuarantineDivergent, Node: Some("users")},
+		},
 	}
 	withoutNode := divergence
 	withoutNode.Quarantine.Reason.Node = None[string]()
