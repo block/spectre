@@ -32,6 +32,8 @@ type QuarantineStatus interface {
 type Side struct {
 	Reference engine.Acceptor
 	Candidate engine.Acceptor
+	// Bypassed counts reference requests that the provider sends without Reference.
+	Bypassed engine.Bypassed
 	// Candidates admits candidate work, and the mirror stops it before the provider.
 	Candidates *proxy.Candidates
 	// Quarantiner quarantines the candidate. Ingress reasons name the migration

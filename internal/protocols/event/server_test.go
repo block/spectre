@@ -86,6 +86,7 @@ type mirror struct {
 	candidate         string
 	ingressCandidates *proxy.Candidates
 	egressCandidates  *proxy.Candidates
+	requests          *proxy.RequestCounter
 }
 
 func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Duration) *mirror {
@@ -104,7 +105,9 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 	ingressCandidates := proxy.NewCandidates(ingressConfig)
 	egressCandidates := proxy.NewCandidates(proxy.NewCandidatesConfig())
 	provider := event.NewProvider()
-	pairing, err := engine.NewEngine(ctx, config, []javascript.Binding{provider.Scripts()}, ingressCandidates, egressCandidates, None[engine.CallCounter](), None[engine.RequestCounter]())
+	requests := proxy.NewRequestCounter()
+	pairing, err := engine.NewEngine(ctx, config, []javascript.Binding{provider.Scripts()}, ingressCandidates, egressCandidates,
+		None[engine.CallCounter](), Some[engine.RequestCounter](requests))
 	assert.NoError(t, err)
 	noSource := func(model.Route) Option[schema.TypeRef] { return None[schema.TypeRef]() }
 	runtime := protocols.Runtime{
@@ -112,12 +115,12 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 		Scripts: pairing.Scripts(),
 		Ingress: Some(protocols.Side{
 			Reference: pairing.IngressReference(script.Protocol), Candidate: pairing.IngressCandidate(script.Protocol),
-			Candidates: ingressCandidates, Quarantiner: ingressCandidates,
+			Bypassed: pairing.Bypassed(model.Ingress, script.Protocol), Candidates: ingressCandidates, Quarantiner: ingressCandidates,
 			Health: health.New(http.NotFoundHandler()), Nodes: nodes, SourceResponse: noSource,
 		}),
 		Egress: Some(protocols.Side{
 			Reference: pairing.EgressReference(script.Protocol), Candidate: pairing.EgressCandidate(script.Protocol),
-			Candidates: egressCandidates, Quarantiner: egressCandidates,
+			Bypassed: pairing.Bypassed(model.Egress, script.Protocol), Candidates: egressCandidates, Quarantiner: egressCandidates,
 			Health: health.New(http.NotFoundHandler()), SourceResponse: noSource,
 		}),
 	}
@@ -148,6 +151,7 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 		candidate:         "http://" + candidateListener.Addr().String(),
 		ingressCandidates: ingressCandidates,
 		egressCandidates:  egressCandidates,
+		requests:          requests,
 	}
 }
 
@@ -562,7 +566,13 @@ func TestMigrationState(t *testing.T) {
 		m.receive(t)
 		status, _ := m.report(t, m.reference, refresh, None[engine.RequestID]())
 		assert.Equal(t, http.StatusNoContent, status)
+		assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "RecordAudit", tick, None[engine.RequestID]()))
 		m.assertNotQuarantined(t)
+		// The reference's events count even though the candidate gets none of them.
+		reference := func(route model.Route) map[model.Protocol]model.RouteRequests {
+			return map[model.Protocol]model.RouteRequests{script.Protocol: {Routes: map[model.Route]model.SideCounts{route: {Reference: 1}}}}
+		}
+		assert.Equal(t, model.Requests{Ingress: reference("RefreshRates"), Egress: reference("RecordAudit")}, m.requests.Requests())
 	})
 	t.Run("UnlistedTypeQuarantines", func(t *testing.T) {
 		m := newMirror(t, Some([]state.KindNode{}), runTimeout)

@@ -87,6 +87,11 @@ func (e *Engine) EgressCandidate(protocol model.Protocol) Acceptor {
 	return e.counted(newEgressCandidate(e.egress, protocol), model.Egress, model.Candidate, protocol)
 }
 
+// Bypassed returns what counts protocol's reference requests in direction that skip the engine.
+func (e *Engine) Bypassed(direction model.Direction, protocol model.Protocol) Bypassed {
+	return newBypassed(e.requests, direction, protocol)
+}
+
 // Close stops quarantining the candidate for reference requests it leaves out,
 // because the server is stopping candidate work. Call it before stopping candidates.
 func (e *Engine) Close() {

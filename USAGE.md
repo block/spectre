@@ -1432,7 +1432,10 @@ travels along it as the count grows. A quarantined proxy or target is marked.
 Below the diagram, ingress and each egress target chart their requests by
 route, with the reference's and the candidate's side by side, and mark the
 route that quarantined them. A quarantine stops mirroring, so the candidate's
-paths show as stopped and neither side's counts grow after it. A run counts at
+paths show as stopped and its counts stop growing. The reference's counts
+include every request it gets, mirrored or not, so they keep growing. MySQL is
+the exception: after a quarantine the proxy stops reading the reference's
+statements, so it no longer counts them. A run counts at
 most 100 routes for each protocol in each direction and adds the rest to
 `other routes`.
 

@@ -372,6 +372,11 @@ func TestComparisonDoesNotDelayReferenceAndDivergenceQuarantines(t *testing.T) {
 	}}, logRecords[comparisonRecord](t, logs, "Response comparison completed"))
 	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodGet, "http://proxy.example/compared/second", nil))
 	assert.Equal(t, int32(1), candidateCalls.Load())
+	// The reference's requests still count once the candidate gets none.
+	assert.Equal(t, model.Requests{Ingress: map[model.Protocol]model.RouteRequests{"http": {Routes: map[model.Route]model.SideCounts{
+		"GET /compared/a%2Fb":  {Reference: 1, Candidate: 1},
+		"GET /compared/second": {Reference: 1},
+	}}}}, handler.Requests())
 	assert.NoError(t, handler.Shutdown(t.Context()))
 }
 
