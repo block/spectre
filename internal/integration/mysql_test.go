@@ -134,14 +134,19 @@ func TestMySQLCandidateStatementWithAMalformedRequestIDQuarantines(t *testing.T)
 	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, "SELECT", "statement carries a malformed SPECTRE request ID"))
 }
 
-// No candidate statement can pair with a reference statement that names no request, so it quarantines.
-func TestMySQLReferenceStatementWithoutARequestIDQuarantines(t *testing.T) {
+// A reference statement that names no request belongs to no mirrored work, so it reaches the server but is
+// never paired. A candidate statement that asks for the same rows then finds no reply.
+func TestMySQLReferenceStatementWithoutARequestIDIsNotPaired(t *testing.T) {
 	m := startOrdersMirror(t)
 
 	items, err := selectItemsOf(t.Context(), m.MySQL().Reference, func(statement string) string { return statement }, 7)
 	assert.NoError(t, err)
 	assert.Equal(t, []item{{ID: 1, SKU: Some("apple"), Quantity: 2}, {ID: 2, Quantity: 1}}, items)
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID"))
+	m.MySQL().ExpectStatements(map[string]uint64{selectItemsDigest: 1})
+
+	_, err = selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 7)
+	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT", "no matching reference request within 500ms"))
 }
 
 // SET statements only change session state, so neither side's are paired, and they need no request ID.
