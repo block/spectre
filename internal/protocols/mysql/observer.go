@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync"
 
-	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 	"github.com/go-mysql-org/go-mysql/mysql"
 
@@ -236,8 +235,9 @@ func (o *observer) offered(command normaliser.Command, statement session.Stateme
 	named Option[engine.RequestID], malformed Option[error],
 ) ([]scopedUnit, model.Route) {
 	route, pairs := normaliser.CommandRoute(command), false
-	requestID, units, conflict := o.transactions.scope(statement.Span, named, func(requestID Option[engine.RequestID]) []normaliser.Unit {
-		pairs = statement.Paired(requestID)
+	_, units, conflict := o.transactions.scope(statement.Span, named, func(requestID Option[engine.RequestID]) []normaliser.Unit {
+		// A statement of no request belongs to no mirrored work, so it is forwarded but never paired.
+		pairs = requestID.Ok() && statement.Paired(requestID)
 		units, err := o.session.Reference(o.ctx, command, reply)
 		if err != nil {
 			logger.FromContext(o.ctx).WarnContext(o.ctx, "Reference command is not offered", "event", logger.EventCorrelation, "reason", err)
@@ -265,8 +265,6 @@ func (o *observer) offered(command normaliser.Command, statement session.Stateme
 	case isUnknown:
 		o.server.unable(o.ctx, route, unknown.String())
 		return nil, route
-	case !o.pairs(requestID, route):
-		return nil, route
 	}
 	for index := range units {
 		units[index].Route, units[index].pairing = pairedBy(statement, units[index].Route, units[index].pairing)
@@ -283,12 +281,12 @@ func (o *observer) follow(sent sentCommand) (deliver func()) {
 }
 
 // followCommands follows statements whose replies are not offered, as if they succeeded, and quarantines the
-// candidate for those it cannot answer: ones with an invalid request ID, unsupported ones, and paired ones that name no request.
+// candidate for those it cannot answer: ones with an invalid request ID and unsupported ones.
 func (o *observer) followCommands(text string, commands []normaliser.Command, named Option[engine.RequestID], malformed Option[error]) {
 	o.server.eachStatement(o.state.ParserMode, text, commands, func(_ int, command normaliser.Command) bool {
 		//nolint:errcheck // run never fails, so neither does Execute.
 		_, _ = o.state.Execute(command, func(statement session.Statement) (normaliser.Reply, error) {
-			requestID, conflict := o.transactions.follow(statement.Span, named)
+			_, conflict := o.transactions.follow(statement.Span, named)
 			if statement.ChangesDefaults {
 				// Whether it succeeded is not read, so the facts are read again in case it did.
 				o.server.forgetFacts()
@@ -297,8 +295,6 @@ func (o *observer) followCommands(text string, commands []normaliser.Command, na
 			case o.invalid(malformed, conflict, unsupportedRoute):
 			case statement.Kind == session.Unsupported:
 				o.server.unable(o.ctx, unsupportedRoute, statement.Unsupported)
-			case statement.Paired(requestID):
-				o.pairs(requestID, unsupportedRoute)
 			}
 			return normaliser.OK{}, nil
 		})
@@ -317,16 +313,6 @@ func (o *observer) invalid(malformed Option[error], conflict error, route model.
 		return true
 	}
 	return false
-}
-
-// pairs reports whether a paired statement names a request. One that names none quarantines
-// the candidate, because no candidate statement can pair with it.
-func (o *observer) pairs(requestID Option[engine.RequestID], route model.Route) (valid bool) {
-	if !requestID.Ok() {
-		o.server.unpaired(o.ctx, route, errors.New("reference statement carries no SPECTRE request ID"))
-		return false
-	}
-	return true
 }
 
 // requestID returns the request that a statement names, if any, or why its ID is malformed.
