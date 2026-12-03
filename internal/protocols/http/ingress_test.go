@@ -1568,16 +1568,9 @@ status = "migrated"
 				request.Header.Set("Content-Type", test.contentType)
 			}
 			handler.ServeHTTP(httptest.NewRecorder(), request)
-			select {
-			case <-handler.Candidates().Quarantined():
-			case <-time.After(time.Second):
-				t.Fatal("request did not quarantine the candidate")
-			}
-
-			status, _ := handler.Candidates().QuarantineStatus().Get()
 			expected := test.reason
 			expected.Traffic = Some(model.Traffic{Direction: model.Ingress, Protocol: script.Protocol, Route: model.Route(test.pattern)})
-			assert.Equal(t, expected, status.Reason)
+			assert.Equal(t, expected, awaitQuarantine(t, handler))
 			assert.NoError(t, handler.Shutdown(t.Context()))
 		})
 	}

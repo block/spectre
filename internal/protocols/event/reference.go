@@ -12,7 +12,6 @@ import (
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
-	"github.com/block/spectre/internal/proxy"
 	"github.com/block/spectre/internal/schema"
 )
 
@@ -27,18 +26,18 @@ type referenceService struct {
 	quarantiner engine.Quarantiner
 	// recorder is egress's reference point, which records triggers.
 	recorder engine.Acceptor
-	// directions are both directions' candidate admission, either of which may quarantine.
-	directions []*proxy.Candidates
-	runs       *runs
+	// quarantineStatus reports the candidate's quarantine, in whichever direction it began.
+	quarantineStatus func() Option[model.Quarantine]
+	runs             *runs
 }
 
 func newReferenceService(
 	mapper *mapper, rules rules, migration Option[map[string]stateType], quarantiner engine.Quarantiner,
-	recorder engine.Acceptor, directions []*proxy.Candidates, runs *runs,
+	recorder engine.Acceptor, quarantineStatus func() Option[model.Quarantine], runs *runs,
 ) *referenceService {
 	return &referenceService{
 		mapper: mapper, rules: rules, migration: migration, quarantiner: quarantiner,
-		recorder: recorder, directions: directions, runs: runs,
+		recorder: recorder, quarantineStatus: quarantineStatus, runs: runs,
 	}
 }
 
@@ -117,7 +116,7 @@ func (r *referenceService) shadows(ctx context.Context, eventType string) bool {
 			return false
 		}
 	}
-	return !quarantined(r.directions...)
+	return !r.quarantineStatus().Ok()
 }
 
 // record reports a trigger to egress in the candidate's terms, so the candidate's trigger in

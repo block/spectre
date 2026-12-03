@@ -290,11 +290,11 @@ func (e *Egress) upstream(request *nethttp.Request) Option[*httputil.ReverseProx
 }
 
 // serveCandidate replays the matching reference response. The engine quarantines
-// the candidate when no reference matches, unless the proxy stopped it.
+// the candidate when no reference matches.
 func (e *Egress) serveCandidate(writer nethttp.ResponseWriter, request *nethttp.Request) {
-	ctx, cancel := context.WithCancelCause(request.Context())
-	defer cancel(nil)
-	run, admitted := e.candidates.Start(ctx, func() { cancel(engine.ErrCandidateStopped) }).Get()
+	ctx, cancel := context.WithCancel(request.Context())
+	defer cancel()
+	run, admitted := e.candidates.Start(ctx, cancel).Get()
 	if !admitted {
 		nethttp.Error(writer, "candidate requests are refused", nethttp.StatusServiceUnavailable)
 		return

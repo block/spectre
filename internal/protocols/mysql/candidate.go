@@ -180,9 +180,9 @@ func (c *candidateConn) run(command normaliser.Command, statement session.Statem
 		return nil, c.unsupported(statement.Unsupported)
 	case session.Data, session.Setting, session.SettingsRead, session.Begin, session.End, session.Savepoint:
 	}
-	ctx, cancel := context.WithCancelCause(c.ctx)
-	defer cancel(nil)
-	finish, admitted := c.server.admit(ctx, func() { cancel(engine.ErrCandidateStopped) })
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+	finish, admitted := c.server.admit(ctx, cancel)
 	if !admitted {
 		return nil, refusal("candidate commands are refused")
 	}
