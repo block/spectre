@@ -1,0 +1,5 @@
+/node_modules/
+/src/gen/
+# Keep the embedded directory's placeholder even where dist/ is ignored globally.
+!/dist/
+/dist/site/

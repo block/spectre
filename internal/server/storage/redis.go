@@ -11,6 +11,7 @@ import (
 	. "github.com/alecthomas/types/optional"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
 )
 
@@ -33,6 +34,10 @@ const clusterSuffix = "-cluster"
 
 // environmentsKey stores one JSON aggregate per service environment.
 const environmentsKey = "spectre:environments"
+
+// changesChannel announces each committed update, so every server sharing the
+// store can refresh its watchers. A message's payload names the changed field.
+const changesChannel = "spectre:changes"
 
 // replaceIfUnchanged compares one field, so unrelated environments do not conflict.
 const replaceIfUnchanged = `
@@ -138,6 +143,10 @@ func (r *Redis) Update(ctx context.Context, service, environment string, change 
 			return errors.Wrap(err, "replace service environment")
 		}
 		if changed == 1 {
+			// The update is committed, so a lost announcement only delays watchers.
+			if err := r.client.Publish(ctx, changesChannel, field).Err(); err != nil {
+				logger.FromContext(ctx).WarnContext(ctx, "Could not announce a storage change", "error", err)
+			}
 			return nil
 		}
 	}
@@ -158,6 +167,34 @@ func (r *Redis) List(ctx context.Context) ([]model.ServiceEnvironment, error) {
 		environments = append(environments, environment)
 	}
 	return environments, nil
+}
+
+// Changes subscribes to the updates every server announces. The subscription
+// reconnects on its own, missing what was announced while it was down.
+func (r *Redis) Changes(ctx context.Context) (<-chan struct{}, error) {
+	subscription := r.client.Subscribe(ctx, changesChannel)
+	if _, err := subscription.Receive(ctx); err != nil {
+		_ = subscription.Close() //nolint:errcheck // Subscribing failed; close the unused connection.
+		return nil, errors.Wrap(err, "subscribe to storage changes")
+	}
+	messages := subscription.Channel()
+	changes := make(chan struct{}, 1)
+	go func() {
+		defer close(changes)
+		defer subscription.Close() //nolint:errcheck // The watcher has gone, so nobody reads the error.
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case _, ok := <-messages:
+				if !ok {
+					return
+				}
+				notify(changes)
+			}
+		}
+	}()
+	return changes, nil
 }
 
 // Close disconnects from Redis.

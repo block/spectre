@@ -51,6 +51,11 @@ type CallCounter interface {
 	Count(route model.Route)
 }
 
+// RequestCounter counts the requests each acceptor receives, by route.
+type RequestCounter interface {
+	CountRequest(direction model.Direction, side model.Side, protocol model.Protocol, route model.Route)
+}
+
 // Raw is a server's own record of a response, which an intercept replays.
 // Release frees it, and must be safe to call more than once.
 type Raw interface {

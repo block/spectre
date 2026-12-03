@@ -40,7 +40,7 @@ func newShared(ctx context.Context, t *testing.T, engineConfig engine.Config, ca
 	}
 	binding, handle := script.New()
 	built.HTTP = handle
-	pairing, err := engine.NewEngine(ctx, engineConfig, []javascript.Binding{binding}, built.IngressCandidates, built.EgressCandidates, Some[engine.CallCounter](built.Calls))
+	pairing, err := engine.NewEngine(ctx, engineConfig, []javascript.Binding{binding}, built.IngressCandidates, built.EgressCandidates, Some[engine.CallCounter](built.Calls), None[engine.RequestCounter]())
 	assert.NoError(t, err)
 	built.Engine = pairing
 	return built

@@ -29,6 +29,9 @@ const (
 	// SpectreServiceListDivergencesProcedure is the procedure name of the SpectreService's
 	// ListDivergences RPC.
 	SpectreServiceListDivergencesProcedure = "/spectre.v1.SpectreService/ListDivergences"
+	// SpectreServiceWatchDivergencesProcedure is the procedure name of the SpectreService's
+	// WatchDivergences RPC.
+	SpectreServiceWatchDivergencesProcedure = "/spectre.v1.SpectreService/WatchDivergences"
 	// SpectreServiceClearDivergencesProcedure is the procedure name of the SpectreService's
 	// ClearDivergences RPC.
 	SpectreServiceClearDivergencesProcedure = "/spectre.v1.SpectreService/ClearDivergences"
@@ -49,6 +52,13 @@ var (
 			Procedure:  SpectreServiceListDivergencesProcedure,
 		}
 	})
+	spectreServiceWatchDivergencesSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeServer,
+			Schema:     spectrepb.File_spectre_v1_spectre_proto.Services().ByName("SpectreService").Methods().ByName("WatchDivergences"),
+			Procedure:  SpectreServiceWatchDivergencesProcedure,
+		}
+	})
 	spectreServiceClearDivergencesSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -66,6 +76,9 @@ type SpectreServiceClient interface {
 	// ListDivergences returns the state of each mirror the server still
 	// considers current, and the latest divergence each mirror reported.
 	ListDivergences(context.Context, *spectrepb.ListDivergencesRequest) (*spectrepb.ListDivergencesResponse, error)
+	// WatchDivergences streams what ListDivergences returns: the current
+	// snapshot first, then each changed snapshot until the client cancels.
+	WatchDivergences(context.Context, *spectrepb.WatchDivergencesRequest) (SpectreServiceWatchDivergencesClientStream, error)
 	// ClearDivergences removes the divergences of one service environment, and
 	// ignores quarantines that began before it.
 	ClearDivergences(context.Context, *spectrepb.ClearDivergencesRequest) (*spectrepb.ClearDivergencesResponse, error)
@@ -106,6 +119,27 @@ func (s SpectreServiceUpdateClientStream) CloseAndReceive() (*spectrepb.UpdateRe
 	return &res, nil
 }
 
+// SpectreServiceWatchDivergencesClientStream is the client stream for the SpectreService's
+// WatchDivergences RPC.
+type SpectreServiceWatchDivergencesClientStream struct {
+	stream connect.ClientStream
+}
+
+// Receive returns the next response message from the server.
+func (s SpectreServiceWatchDivergencesClientStream) Receive() (*spectrepb.WatchDivergencesResponse, error) {
+	var res spectrepb.WatchDivergencesResponse
+	if err := s.stream.Receive(&res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// Close releases the stream's resources. It is idempotent and is typically deferred to clean up a
+// stream abandoned before io.EOF.
+func (s SpectreServiceWatchDivergencesClientStream) Close() error {
+	return s.stream.Close()
+}
+
 // SpectreServiceHandler is an implementation of the spectre.v1.SpectreService service.
 type SpectreServiceHandler interface {
 	// Update streams a mirror's state for as long as the mirror runs. Each
@@ -114,6 +148,9 @@ type SpectreServiceHandler interface {
 	// ListDivergences returns the state of each mirror the server still
 	// considers current, and the latest divergence each mirror reported.
 	ListDivergences(context.Context, *spectrepb.ListDivergencesRequest) (*spectrepb.ListDivergencesResponse, error)
+	// WatchDivergences streams what ListDivergences returns: the current
+	// snapshot first, then each changed snapshot until the client cancels.
+	WatchDivergences(context.Context, *spectrepb.WatchDivergencesRequest, SpectreServiceWatchDivergencesServerStream) error
 	// ClearDivergences removes the divergences of one service environment, and
 	// ignores quarantines that began before it.
 	ClearDivergences(context.Context, *spectrepb.ClearDivergencesRequest) (*spectrepb.ClearDivergencesResponse, error)
@@ -126,6 +163,7 @@ func RegisterSpectreServiceHandler(server *connect.Server, svc SpectreServiceHan
 	server.Register(
 		connect.Method{Spec: spectreServiceUpdateSpec(), Handler: adapter.update},
 		connect.Method{Spec: spectreServiceListDivergencesSpec(), Handler: adapter.listDivergences},
+		connect.Method{Spec: spectreServiceWatchDivergencesSpec(), Handler: adapter.watchDivergences},
 		connect.Method{Spec: spectreServiceClearDivergencesSpec(), Handler: adapter.clearDivergences},
 	)
 }
@@ -144,6 +182,22 @@ func (s SpectreServiceUpdateServerStream) Receive() (*spectrepb.UpdateRequest, e
 	return &req, nil
 }
 
+// SpectreServiceWatchDivergencesServerStream is the server stream for the SpectreService's
+// WatchDivergences RPC.
+type SpectreServiceWatchDivergencesServerStream struct {
+	stream connect.ServerStream
+}
+
+// SendHeaders flushes the response headers without a message. The first Send does this implicitly.
+func (s SpectreServiceWatchDivergencesServerStream) SendHeaders() error {
+	return s.stream.SendHeaders()
+}
+
+// Send sends a response message to the client.
+func (s SpectreServiceWatchDivergencesServerStream) Send(res *spectrepb.WatchDivergencesResponse) error {
+	return s.stream.Send(res)
+}
+
 // UnimplementedSpectreServiceHandler returns CodeUnimplemented from all methods.
 type UnimplementedSpectreServiceHandler struct{}
 
@@ -153,6 +207,10 @@ func (UnimplementedSpectreServiceHandler) Update(context.Context, SpectreService
 
 func (UnimplementedSpectreServiceHandler) ListDivergences(context.Context, *spectrepb.ListDivergencesRequest) (*spectrepb.ListDivergencesResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "spectre.v1.SpectreService.ListDivergences is not implemented")
+}
+
+func (UnimplementedSpectreServiceHandler) WatchDivergences(context.Context, *spectrepb.WatchDivergencesRequest, SpectreServiceWatchDivergencesServerStream) error {
+	return connect.NewError(connect.CodeUnimplemented, "spectre.v1.SpectreService.WatchDivergences is not implemented")
 }
 
 func (UnimplementedSpectreServiceHandler) ClearDivergences(context.Context, *spectrepb.ClearDivergencesRequest) (*spectrepb.ClearDivergencesResponse, error) {
@@ -177,6 +235,14 @@ func (c *spectreServiceClient) ListDivergences(ctx context.Context, req *spectre
 		return nil, err
 	}
 	return &res, nil
+}
+
+func (c *spectreServiceClient) WatchDivergences(ctx context.Context, req *spectrepb.WatchDivergencesRequest) (SpectreServiceWatchDivergencesClientStream, error) {
+	stream, err := c.client.CallServerStream(ctx, spectreServiceWatchDivergencesSpec(), req)
+	if err != nil {
+		return SpectreServiceWatchDivergencesClientStream{}, err
+	}
+	return SpectreServiceWatchDivergencesClientStream{stream: stream}, nil
 }
 
 func (c *spectreServiceClient) ClearDivergences(ctx context.Context, req *spectrepb.ClearDivergencesRequest) (*spectrepb.ClearDivergencesResponse, error) {
@@ -207,6 +273,14 @@ func (h spectreServiceHandler) listDivergences(ctx context.Context, _ connect.Sp
 		return err
 	}
 	return stream.Send(res)
+}
+
+func (h spectreServiceHandler) watchDivergences(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req spectrepb.WatchDivergencesRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	return h.svc.WatchDivergences(ctx, &req, SpectreServiceWatchDivergencesServerStream{stream: stream})
 }
 
 func (h spectreServiceHandler) clearDivergences(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {

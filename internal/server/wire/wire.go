@@ -26,6 +26,9 @@ func StateMessage(state model.State) *pb.State {
 	if len(state.Calls.Routes) > 0 || state.Calls.Other > 0 {
 		message.Calls = CallsMessage(state.Calls)
 	}
+	if !state.Requests.Equal(model.Requests{}) {
+		message.Requests = RequestsMessage(state.Requests)
+	}
 	// Ingress first, so a state always encodes the same way.
 	for _, direction := range []model.Direction{model.Ingress, model.Egress} {
 		if quarantine, ok := state.Quarantines[direction]; ok {
@@ -57,6 +60,11 @@ func StateFromMessage(message *pb.State) (model.State, error) {
 		return model.State{}, err
 	}
 	state.Calls = calls
+	requests, err := RequestsFromMessage(message.GetRequests())
+	if err != nil {
+		return model.State{}, err
+	}
+	state.Requests = requests
 	quarantines := message.GetQuarantines()
 	if len(quarantines) > 0 {
 		state.Quarantines = make(map[model.Direction]model.Quarantine, len(quarantines))
@@ -83,6 +91,8 @@ func UpdateMessage(update model.Update) *pb.UpdateRequest {
 		return &pb.UpdateRequest{Update: &pb.UpdateRequest_Quarantine{Quarantine: QuarantineMessage(update.Direction, update.Quarantine)}}
 	case model.Calls:
 		return &pb.UpdateRequest{Update: &pb.UpdateRequest_Calls{Calls: CallsMessage(update)}}
+	case model.Requests:
+		return &pb.UpdateRequest{Update: &pb.UpdateRequest_Requests{Requests: RequestsMessage(update)}}
 	}
 	return &pb.UpdateRequest{}
 }
@@ -100,6 +110,8 @@ func UpdateFromMessage(message *pb.UpdateRequest) (model.Update, error) {
 		return model.QuarantineUpdate{Direction: direction, Quarantine: quarantine}, nil
 	case *pb.UpdateRequest_Calls:
 		return CallsFromMessage(update.Calls)
+	case *pb.UpdateRequest_Requests:
+		return RequestsFromMessage(update.Requests)
 	case *pb.UpdateRequest_Keepalive:
 		return nil, errors.New("a keepalive holds no update")
 	}
@@ -133,6 +145,88 @@ func CallsFromMessage(message *pb.Calls) (model.Calls, error) {
 		calls.Routes[model.Route(route)] = count //nolint:typeboundary // protobuf map keys are plain strings
 	}
 	return calls, nil
+}
+
+// RequestsMessage returns the message that reports request counts.
+func RequestsMessage(requests model.Requests) *pb.Requests {
+	return &pb.Requests{Ingress: protocolRequestsMessage(requests.Ingress), Egress: protocolRequestsMessage(requests.Egress)}
+}
+
+func protocolRequestsMessage(protocols map[model.Protocol]model.RouteRequests) map[string]*pb.RouteRequests {
+	if len(protocols) == 0 {
+		return nil
+	}
+	message := make(map[string]*pb.RouteRequests, len(protocols))
+	for protocol, requests := range protocols {
+		message[string(protocol)] = routeRequestsMessage(requests)
+	}
+	return message
+}
+
+func routeRequestsMessage(requests model.RouteRequests) *pb.RouteRequests {
+	message := &pb.RouteRequests{Other: sideCountsMessage(requests.Other)}
+	if len(requests.Routes) > 0 {
+		message.Routes = make(map[string]*pb.SideCounts, len(requests.Routes))
+	}
+	for route, counts := range requests.Routes {
+		message.Routes[string(route)] = sideCountsMessage(counts)
+	}
+	return message
+}
+
+func sideCountsMessage(counts model.SideCounts) *pb.SideCounts {
+	return &pb.SideCounts{Reference: counts.Reference, Candidate: counts.Candidate}
+}
+
+// RequestsFromMessage restores reported request counts, checking that each
+// names its protocol and route. An absent message counts no requests.
+func RequestsFromMessage(message *pb.Requests) (model.Requests, error) {
+	ingress, err := protocolRequestsFromMessage(message.GetIngress())
+	if err != nil {
+		return model.Requests{}, err
+	}
+	egress, err := protocolRequestsFromMessage(message.GetEgress())
+	if err != nil {
+		return model.Requests{}, err
+	}
+	return model.Requests{Ingress: ingress, Egress: egress}, nil
+}
+
+func protocolRequestsFromMessage(message map[string]*pb.RouteRequests) (map[model.Protocol]model.RouteRequests, error) {
+	var protocols map[model.Protocol]model.RouteRequests
+	if len(message) > 0 {
+		protocols = make(map[model.Protocol]model.RouteRequests, len(message))
+	}
+	for protocol, routes := range message {
+		if protocol == "" {
+			return nil, errors.New("request counts need a protocol")
+		}
+		requests, err := routeRequestsFromMessage(routes)
+		if err != nil {
+			return nil, err
+		}
+		protocols[model.Protocol(protocol)] = requests //nolint:typeboundary // protobuf map keys are plain strings
+	}
+	return protocols, nil
+}
+
+func routeRequestsFromMessage(message *pb.RouteRequests) (model.RouteRequests, error) {
+	requests := model.RouteRequests{Other: sideCountsFromMessage(message.GetOther())}
+	routes := message.GetRoutes()
+	if len(routes) > 0 {
+		requests.Routes = make(map[model.Route]model.SideCounts, len(routes))
+	}
+	for route, counts := range routes {
+		if route == "" {
+			return model.RouteRequests{}, errors.New("request counts need a route")
+		}
+		requests.Routes[model.Route(route)] = sideCountsFromMessage(counts) //nolint:typeboundary // protobuf map keys are plain strings
+	}
+	return requests, nil
+}
+
+func sideCountsFromMessage(message *pb.SideCounts) model.SideCounts {
+	return model.SideCounts{Reference: message.GetReference(), Candidate: message.GetCandidate()}
 }
 
 // DivergenceMessage returns the message that reports divergence.
@@ -233,8 +327,12 @@ func FilterMessage(filter model.DivergenceFilter) *pb.ListDivergencesRequest {
 	}
 }
 
-// FilterFromMessage restores the filter of a list request.
+// FilterFromMessage restores the filter of a list request. An absent request,
+// such as a watch request's unset filter, matches everything.
 func FilterFromMessage(request *pb.ListDivergencesRequest) model.DivergenceFilter {
+	if request == nil { //nolint:optionalnil // Protobuf leaves an unset message field nil.
+		return model.DivergenceFilter{}
+	}
 	// Getters hide whether an optional field is set, so presence is a nil check.
 	return model.DivergenceFilter{
 		Service:     From(request.GetService(), request.Service != nil),

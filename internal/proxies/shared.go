@@ -13,13 +13,14 @@ import (
 )
 
 // shared is what every protocol shares: one engine, candidate admission per direction,
-// and the ingress call counter. The mirror closes and shuts it down, never a protocol.
+// and the counters. The mirror closes and shuts it down, never a protocol.
 type shared struct {
 	Engine             *engine.Engine
 	IngressCandidates  *proxy.Candidates
 	EgressCandidates   *proxy.Candidates
 	IngressQuarantiner *nodeQuarantiner
 	Calls              *proxy.CallCounter
+	Requests           *proxy.RequestCounter
 }
 
 // newShared loads the scripts once and builds the engine, which quarantines each
@@ -30,8 +31,9 @@ func newShared(ctx context.Context, config engine.Config, candidates proxy.Candi
 	ingressCandidates := proxy.NewCandidates(candidates)
 	egressCandidates := proxy.NewCandidates(candidates)
 	ingressQuarantiner := newNodeQuarantiner(ingressCandidates, migration)
-	calls := proxy.NewCallCounter()
-	pairing, err := engine.NewEngine(ctx, config, bindings, ingressQuarantiner, egressCandidates, Some[engine.CallCounter](calls))
+	calls, requests := proxy.NewCallCounter(), proxy.NewRequestCounter()
+	pairing, err := engine.NewEngine(ctx, config, bindings, ingressQuarantiner, egressCandidates,
+		Some[engine.CallCounter](calls), Some[engine.RequestCounter](requests))
 	if err != nil {
 		return nil, errors.Wrap(err, "configure engine")
 	}
@@ -41,6 +43,7 @@ func newShared(ctx context.Context, config engine.Config, candidates proxy.Candi
 		EgressCandidates:   egressCandidates,
 		IngressQuarantiner: ingressQuarantiner,
 		Calls:              calls,
+		Requests:           requests,
 	}, nil
 }
 

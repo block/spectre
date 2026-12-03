@@ -104,7 +104,7 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 	ingressCandidates := proxy.NewCandidates(ingressConfig)
 	egressCandidates := proxy.NewCandidates(proxy.NewCandidatesConfig())
 	provider := event.NewProvider()
-	pairing, err := engine.NewEngine(ctx, config, []javascript.Binding{provider.Scripts()}, ingressCandidates, egressCandidates, None[engine.CallCounter]())
+	pairing, err := engine.NewEngine(ctx, config, []javascript.Binding{provider.Scripts()}, ingressCandidates, egressCandidates, None[engine.CallCounter](), None[engine.RequestCounter]())
 	assert.NoError(t, err)
 	noSource := func(model.Route) Option[schema.TypeRef] { return None[schema.TypeRef]() }
 	runtime := protocols.Runtime{

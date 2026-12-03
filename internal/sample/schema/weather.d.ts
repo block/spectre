@@ -29,6 +29,16 @@ declare module "weather" {
     message?: string;
   }
 
+  export interface GetDivergeRequest {}
+
+  export interface GetDivergeResponse {
+    nonce?: string;
+  }
+
+  export interface GetDivergeMySQLRequest {}
+
+  export interface GetDivergeMySQLResponse {}
+
   export interface Forecast {
     location?: string;
     days?: DailyForecast[];

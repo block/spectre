@@ -39,6 +39,8 @@ func TestStores(t *testing.T) {
 		{name: "RecordsConcurrently", test: testRecordsConcurrently},
 		{name: "CallTotals", test: testCallTotals},
 		{name: "CountsConcurrently", test: testCountsConcurrently},
+
+		{name: "AnnouncesChanges", test: testAnnouncesChanges},
 	}
 	for _, backend := range backends {
 		t.Run(backend.name, func(t *testing.T) {
@@ -161,6 +163,43 @@ func TestRedisReadsAggregateHistory(t *testing.T) {
 
 // openRedis opens a store on a fresh miniredis, which acts as a cluster of one
 // node owning every slot when the scheme selects a cluster client.
+func testAnnouncesChanges(t *testing.T, store *storage.Repository) {
+	ctx, cancel := context.WithCancel(t.Context())
+	changes, err := store.Changes(ctx)
+	assert.NoError(t, err)
+	assert.NoError(t, store.Observe(t.Context(), state("production", time.Minute), time.Now(), time.Time{}, model.CallsReport))
+	awaitChange(t, changes)
+	cancel()
+	for range changes { //nolint:revive // Draining waits for the channel to close.
+	}
+}
+
+func TestRedisAnnouncesChangesToOtherServers(t *testing.T) {
+	server := miniredis.RunT(t)
+	open := func() *storage.Repository {
+		store, err := storage.NewRedis(t.Context(), parseURL(t, "redis://"+server.Addr()))
+		assert.NoError(t, err)
+		repository := storage.NewRepository(store)
+		t.Cleanup(func() { assert.NoError(t, repository.Close()) })
+		return repository
+	}
+	watching, writing := open(), open()
+	changes, err := watching.Changes(t.Context())
+	assert.NoError(t, err)
+	assert.NoError(t, writing.Clear(t.Context(), "users", "production", time.Now(), time.Time{}))
+	awaitChange(t, changes)
+}
+
+func awaitChange(t *testing.T, changes <-chan struct{}) {
+	t.Helper()
+	select {
+	case _, ok := <-changes:
+		assert.True(t, ok, "changes closed before announcing a change")
+	case <-time.After(5 * time.Second):
+		t.Fatal("no change announced")
+	}
+}
+
 func openRedis(scheme string) func(t *testing.T) storage.Store {
 	return func(t *testing.T) storage.Store {
 		t.Helper()

@@ -16,6 +16,9 @@ service SpectreService {
   // ListDivergences returns the state of each mirror the server still
   // considers current, and the latest divergence each mirror reported.
   rpc ListDivergences(ListDivergencesRequest) returns (ListDivergencesResponse);
+  // WatchDivergences streams what ListDivergences returns: the current
+  // snapshot first, then each changed snapshot until the client cancels.
+  rpc WatchDivergences(WatchDivergencesRequest) returns (stream WatchDivergencesResponse);
   // ClearDivergences removes the divergences of one service environment, and
   // ignores quarantines that began before it.
   rpc ClearDivergences(ClearDivergencesRequest) returns (ClearDivergencesResponse);
@@ -40,6 +43,8 @@ message UpdateRequest {
     Keepalive keepalive = 3;
     // Calls replaces the state's call counts.
     Calls calls = 4;
+    // Requests replaces the state's request counts.
+    Requests requests = 5;
   }
 }
 
@@ -62,6 +67,16 @@ message ListDivergencesResponse {
   repeated State states = 1;
   repeated Divergence divergences = 2;
   repeated CallTotal call_totals = 3;
+}
+
+// WatchDivergencesRequest filters the watched snapshots as ListDivergences does.
+message WatchDivergencesRequest {
+  ListDivergencesRequest filter = 1;
+}
+
+// WatchDivergencesResponse is a whole snapshot, never a change to the last one.
+message WatchDivergencesResponse {
+  ListDivergencesResponse snapshot = 1;
 }
 
 // ClearDivergencesRequest names the service environment whose divergences to clear.
@@ -189,6 +204,29 @@ message State {
   Calls calls = 7;
   // Run identifies a mirror process across reporting-stream reconnects.
   string run = 8;
+  // Requests counts the requests the mirror's proxies mirrored in this run.
+  Requests requests = 9;
+}
+
+// Requests counts the requests each side sent through each of a mirror's
+// proxies while they mirrored, whether or not they were compared. Each
+// direction maps a protocol, such as "http" or "mysql", to its requests.
+message Requests {
+  map<string, RouteRequests> ingress = 1;
+  map<string, RouteRequests> egress = 2;
+}
+
+// RouteRequests counts one protocol's requests through a proxy on each route.
+message RouteRequests {
+  map<string, SideCounts> routes = 1;
+  // Other counts requests to routes beyond the most a mirror counts.
+  SideCounts other = 2;
+}
+
+// SideCounts counts the requests from the reference and from the candidate.
+message SideCounts {
+  uint64 reference = 1;
+  uint64 candidate = 2;
 }
 
 // Calls counts the requests on each route whose responses the mirror's ingress

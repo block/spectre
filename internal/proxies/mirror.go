@@ -290,10 +290,10 @@ func (m *Mirror) serveHealth(ctx context.Context, name string, listener net.List
 	})
 }
 
-// startReporter streams the mirror's state, with ingress call counts and both
-// directions' quarantines, to the SPECTRE server. Reporting never stops the mirror.
+// startReporter streams the mirror's state, with its counts and both directions'
+// quarantines, to the SPECTRE server. Reporting never stops the mirror.
 func (m *Mirror) startReporter(ctx context.Context, shared *shared) {
-	reporter := reporter.New(m.config.Server, client.New(m.config.Server.Client), shared.Calls.Calls,
+	reporter := reporter.New(m.config.Server, client.New(m.config.Server.Client), shared.Calls.Calls, shared.Requests.Requests,
 		reporter.Source{Direction: model.Ingress, Quarantined: shared.IngressCandidates.Quarantined()},
 		reporter.Source{Direction: model.Egress, Quarantined: shared.EgressCandidates.Quarantined()},
 	)

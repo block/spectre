@@ -140,6 +140,35 @@ func TestUpdateKeepsLatestState(t *testing.T) {
 	assert.Equal(t, time.Minute, uptimes[1])
 }
 
+func TestWatchDivergencesSendsEachChangedSnapshot(t *testing.T) {
+	rpc := newRPC(t)
+	watch, err := rpc.WatchDivergences(t.Context(), &pb.WatchDivergencesRequest{Filter: &pb.ListDivergencesRequest{Environment: proto.String("production")}})
+	assert.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, watch.Close()) })
+	snapshot := receive(t, watch)
+	assert.True(t, proto.Equal(&pb.ListDivergencesResponse{}, snapshot), "%v", snapshot)
+
+	// The filter leaves staging's state out, so only production's sends a snapshot.
+	assert.NoError(t, update(t, rpc, whole(state("staging", time.Minute))))
+	assert.NoError(t, update(t, rpc, whole(state("production", time.Minute))))
+	snapshot = receive(t, watch)
+	expected := &pb.ListDivergencesResponse{States: []*pb.State{withoutUptime(state("production", time.Minute))}}
+	assert.True(t, proto.Equal(expected, snapshot), "%v", snapshot)
+}
+
+// receive returns a watch's next snapshot without uptimes or call totals, as list does.
+func receive(t *testing.T, watch spectrepbconnect.SpectreServiceWatchDivergencesClientStream) *pb.ListDivergencesResponse {
+	t.Helper()
+	response, err := watch.Receive()
+	assert.NoError(t, err)
+	snapshot := response.GetSnapshot()
+	for _, listedState := range snapshot.GetStates() {
+		listedState.Uptime = nil
+	}
+	snapshot.CallTotals = nil
+	return snapshot
+}
+
 func TestDivergencesOutliveRestartUntilCleared(t *testing.T) {
 	rpc := newRPC(t)
 	quarantine := &pb.Quarantine{Direction: pb.Direction_DIRECTION_EGRESS, Since: timestamppb.Now(), Kind: pb.Quarantine_KIND_UNMATCHED}

@@ -12,91 +12,56 @@ See [USAGE.md](USAGE.md) for how to run and configure SPECTRE, and the [design d
 
 ## Try it
 
-The builtin sample service uses the normaliser scripts in `internal/sample/scripts/`. `bit sample` generates the sample's descriptor set. Then `proctor` runs the whole exemplar over unix domain sockets under `dist/sockets/`:
+The repository runs a whole mirror of a sample service locally with
+`proctor`, as the [`Procfile`](Procfile) describes. Each part runs as its own
+process, over unix sockets under `dist/sockets/`:
 
-- `forecasts`, a forecast provider that stands in for a downstream dependency.
-- `egress`, the Spectre egress proxy between the samples and the forecast provider.
-- `reference` and `candidate`, two sample backends that fetch forecasts through egress.
-- `ingress`, the Spectre ingress proxy that mirrors client requests to both backends.
+- `reference` and `candidate`, two copies of the sample service. They serve
+  users from MySQL over gRPC, and forecasts over HTTP.
+- `forecasts`, an HTTP forecast provider that the samples depend on.
+- `mysql`, a MySQL server in Docker, seeded with the sample users.
+- `proxy`, SPECTRE's mirror. It sends each client request to both samples,
+  compares their responses, and intercepts their calls to the forecast
+  provider and MySQL.
+- `server`, the SPECTRE server, which the mirror reports to. It serves a web
+  page of what it hears at http://127.0.0.1:50070/.
 
-```
-$ bit sample
-$ proctor
-    setup ● exit 0
-forecasts │ INF Sample forecast provider listening address=.../dist/sockets/forecasts.sock
-forecasts ● ready
-   egress │ INF Proxy listening address=.../dist/sockets/egress-reference.sock
-   egress │ INF Proxy listening address=.../dist/sockets/egress-candidate.sock
-   egress │ INF Proxy listening address=.../dist/sockets/egress-health.sock
-   egress ● ready
-reference │ INF Sample Connect server listening address=.../dist/sockets/reference.sock
-candidate │ INF Sample Connect server listening address=.../dist/sockets/candidate.sock
-reference ● ready
-candidate ● ready
-  ingress │ INF Proxy listening address=.../dist/sockets/ingress.sock
-  ingress ● ready
+Docker must be running. Start everything in one terminal:
+
+```sh
+bit sample
+proctor
 ```
 
-In another terminal issue a gRPC request over the ingress socket. `grpcurl -unix` needs an absolute socket path:
+Then run this in another terminal, step by step, with the web page open:
 
-```
-$ grpcurl -unix -plaintext -d '{}' "$(pwd)/dist/sockets/ingress.sock" spectre.sample.v1.UserService/ListUsers
-...
-```
+```sh
+# 1. Send traffic. The client gets the reference's answer, and the candidate's
+#    is compared with it. The candidate's MySQL statements and forecast call are
+#    answered with the reference's results, so it never reaches either.
+grpcurl -unix -plaintext -d '{}' "$(pwd)/dist/sockets/ingress.sock" spectre.sample.v1.UserService/ListUsers
+grpcurl -unix -plaintext -d '{"id":"user-2"}' "$(pwd)/dist/sockets/ingress.sock" spectre.sample.v1.UserService/GetUser
+curl --unix-socket dist/sockets/ingress.sock 'http://ingress/v2/forecast?location=london'
 
-The first terminal should then output something like this:
+# 2. Within a second, the page charts each route's requests for both sides,
+#    in ingress and egress, and the mirror is healthy. The CLI shows the same.
+spectre status --server-url=http://127.0.0.1:50070
 
+# 3. Make the responses diverge. /_diverge answers each request with a random
+#    value, so the reference and candidate disagree, and SPECTRE quarantines
+#    the candidate: it stops sending it traffic until the mirror restarts.
+curl --unix-socket dist/sockets/ingress.sock http://ingress/_diverge
+spectre status --server-url=http://127.0.0.1:50070    # ingress is quarantined as divergent, on ~ $.nonce
 
-```
-reference │ INF HTTP request method=POST path=/spectre.sample.v1.UserService/ListUsers status=200 duration=941.25µs
-reference │ INF HTTP request method=POST path=/grpc.reflection.v1.ServerReflection/ServerReflectionInfo status=200 duration=3.49ms
-candidate │ INF HTTP request method=POST path=/spectre.sample.v1.UserService/ListUsers status=200 duration=1.01725ms
-candidate │ INF HTTP request method=POST path=/grpc.reflection.v1.ServerReflection/ServerReflectionInfo status=200 duration=3.748417ms
-  ingress │ INF HTTP request method=POST path=/spectre.sample.v1.UserService/ListUsers status=200 duration=1.13775ms
-  ingress │ INF HTTP request method=POST path=/grpc.reflection.v1.ServerReflection/ServerReflectionInfo status=200 duration=4.2135ms
-  ingress │ DBG Response comparison completed path=/grpc.reflection.v1.ServerReflection/ServerReflectionInfo outcome=skipped reason="gRPC namespace is excluded from response comparison"
-  ingress │ DBG Response comparison skipped reason="gRPC namespace is excluded from response comparison"
-  ingress │ DBG Payload normaliser completed kind=field target=spectre.sample.v1.User.roles side=reference payload_path=$.users[0].roles
-  ingress │ DBG Payload normaliser completed kind=field target=spectre.sample.v1.User.roles side=reference payload_path=$.users[1].roles
-  ingress │ DBG Payload normaliser completed kind=field target=spectre.sample.v1.User.roles side=reference payload_path=$.users[2].roles
-  ingress │ DBG Payload normaliser completed kind=field target=spectre.sample.v1.ListUsersResponse.generated_at side=reference payload_path=$.generatedAt
-  ingress │ DBG Payload normalisation completed message=spectre.sample.v1.ListUsersResponse side=reference normalisers=4
-  ingress │ DBG Payload normaliser completed kind=field target=spectre.sample.v1.User.roles side=candidate payload_path=$.users[0].roles
-  ingress │ DBG Payload normaliser completed kind=field target=spectre.sample.v1.User.roles side=candidate payload_path=$.users[1].roles
-  ingress │ DBG Payload normaliser completed kind=field target=spectre.sample.v1.User.roles side=candidate payload_path=$.users[2].roles
-  ingress │ DBG Payload normaliser completed kind=field target=spectre.sample.v1.ListUsersResponse.generated_at side=candidate payload_path=$.generatedAt
-  ingress │ DBG Payload normalisation completed message=spectre.sample.v1.ListUsersResponse side=candidate normalisers=4
-  ingress │ DBG Response comparison completed path=/spectre.sample.v1.UserService/ListUsers outcome=equivalent
-```
+# 4. Reset: stop proctor with Ctrl-C and start it again, then clear the
+#    recorded divergence.
+spectre status clear --server-url=http://127.0.0.1:50070 --service=sample --environment=local
 
-This shows the registered normalisers sorting roles and removing the generation timestamp in each backend's response, then structural comparison succeeding.
-
-The sample also serves raw HTTP JSON endpoints modelled on a legacy weather service. They have no RPC paths, so `internal/sample/scripts/weather.js` maps each one to a method of the synthetic `WeatherService` in `internal/sample/proto/weather.proto`. Issue one with `curl`:
-
-```
-$ curl --unix-socket dist/sockets/ingress.sock 'http://localhost/v2/forecast?location=london'
-{"forecast":{"location":"london", ...}, "alerts":[{"id":"alert-1", ...}, ...]}
+# 5. Make the MySQL statements diverge. Each sample looks up a random user ID,
+#    so the candidate's statement matches none of the reference's. After the
+#    match window, about 5s, SPECTRE quarantines the candidate's egress and
+#    fails its statement, so the candidate answers 502 and ingress diverges too.
+curl --unix-socket dist/sockets/ingress.sock http://ingress/_diverge/mysql
+spectre status --server-url=http://127.0.0.1:50070    # egress is quarantined on SELECT, ingress on $status 200 → 502
 ```
 
-Each backend fetches the forecast from the forecast provider through egress. `internal/sample/scripts/forecasts.js` types that dependency call so egress can match the candidate's call with the reference's. Egress forwards only the reference's call to the provider, then replays the recorded response to the candidate. The first terminal should show one provider request, two egress requests with their normalisation, the candidate's request matching the reference's, and the alerts being sorted before comparison. No normalisers are registered for the forecast request, so egress hashes it unchanged:
-
-```
-forecasts │ INF HTTP request method=GET path=/v1/forecasts/london status=200 duration=850.416µs
-   egress │ INF HTTP request method=GET path=/v1/forecasts/london status=200 duration=4.520709ms
-   egress │ DBG Payload normalisation completed message=spectre.sample.v1.FetchForecastRequest side=reference normalisers=0
-   egress │ DBG Payload normalisation completed message=spectre.sample.v1.FetchForecastRequest side=candidate normalisers=0
-   egress │ DBG Candidate request matched a reference request host=forecasts.example path=/v1/forecasts/london
-   egress │ INF HTTP request method=GET path=/v1/forecasts/london status=200 duration=5.972042ms
-reference │ INF HTTP request method=GET path=/v2/forecast status=200 duration=2.718583ms
-candidate │ INF HTTP request method=GET path=/v2/forecast status=200 duration=2.736917ms
-  ingress │ INF HTTP request method=GET path=/v2/forecast status=200 duration=3.01225ms
-  ingress │ DBG Payload normaliser completed kind=field target=spectre.sample.v1.GetForecastV2Response.alerts side=reference payload_path=$.alerts
-  ingress │ DBG Payload normalisation completed message=spectre.sample.v1.GetForecastV2Response side=reference normalisers=1
-  ingress │ DBG Payload normaliser completed kind=field target=spectre.sample.v1.GetForecastV2Response.alerts side=candidate payload_path=$.alerts
-  ingress │ DBG Payload normalisation completed message=spectre.sample.v1.GetForecastV2Response side=candidate normalisers=1
-  ingress │ DBG Response comparison completed path=/v2/forecast outcome=equivalent
-```
-
-If the candidate makes a dependency call that the reference did not, egress answers it with a `502` and stops serving the candidate. The candidate's responses then diverge, and ingress quarantines it.
-
-`/api/v1/forecast?location=sydney` and `/_status` are also available.

@@ -29,6 +29,24 @@ spectre-proto = buf.generate {
   template = "proto/buf.gen.yaml"
 }
 
+# The web frontend's dependencies, which include its protobuf generator.
+web-deps = pnpm.install { dir = "internal/server/web" }
+
+# Generate the frontend's protocol bindings, which git ignores.
+web-proto = buf.generate {
+  input = "proto"
+  template = "internal/server/web/buf.gen.yaml"
+  depends_on = [web-deps]
+}
+
+# Build the frontend into the directory the spectre binary embeds.
+web = pnpm.run {
+  dir = "internal/server/web"
+  script = "build"
+  outputs = "dist/site"
+  depends_on = [web-proto]
+}
+
 # Concurrent cold builds each compile the TypeScript compiler, so warm the cache once first.
 typescript-compiler = go.build { package = "./internal/schema" }
 
@@ -53,6 +71,28 @@ test-go[go-module](package = "./...", run = ".") = go.test {
   flags = ["-timeout=30s", "-run=#{run}"]
   depends_on = [sample-schema, typescript-compiler]
   report = "tests"
+}
+test-web = pnpm.test {
+  dir = "internal/server/web"
+  depends_on = [web-proto]
+}
+
+# Biome reads its configuration from the frontend's directory, so it runs there.
+let web-sources = ["biome.json", "*.{html,json,ts}", "src/**", "../../../bin/biome"]
+fmt-web = exec {
+  dir = "internal/server/web"
+  command = "biome check --write --linter-enabled=false ."
+  inputs = web-sources
+}
+lint-web = exec.test {
+  dir = "internal/server/web"
+  command = "biome check --error-on-warnings ."
+  inputs = web-sources
+}
+lint-web-types = pnpm.test {
+  dir = "internal/server/web"
+  script = "typecheck"
+  depends_on = [web-proto]
 }
 test-launcher = exec.test {
   command = "spectre.test.sh"
@@ -160,7 +200,7 @@ explicit sample-forecasts-bin = go.exe {
 explicit spectre-bin = go.exe {
   package = "./cmd/spectre"
   output = "dist/spectre"
-  depends_on = [spectre-proto, typescript-compiler]
+  depends_on = [spectre-proto, typescript-compiler, web]
 }
 # Matches the release binaries' flags in .goreleaser.yaml.
 explicit image-bin[image-goarch, image-command](version : string) = go.exe {
@@ -169,7 +209,7 @@ explicit image-bin[image-goarch, image-command](version : string) = go.exe {
   goos = "linux"
   goarch = image-goarch
   flags = ["-ldflags=-s -w -buildid= -X github.com/block/spectre/internal.Version=#{version}"]
-  depends_on = [spectre-proto, sample-proto, typescript-compiler]
+  depends_on = [spectre-proto, sample-proto, typescript-compiler, web]
 }
 explicit local-image(version = "dev") = docker.image {
   tag = "spectre:#{version}"
@@ -211,10 +251,10 @@ group demo = [demo-image]
 group publish-container(registry : string, image-tag : string, version : string) = [publish-release-image(registry = registry, image-tag = image-tag, version = version)]
 
 # Run all tests
-group test = [test-go, test-launcher, test-release-version, test-container-images, test-tsk]
+group test = [test-go, test-web, test-launcher, test-release-version, test-container-images, test-tsk]
 
 # Lint everything
-group lint = [lint-go-modules, lint-tsk, lint-proto, lint-actions, lint-action-pins, lint-dockerfile, lint-release, lint-scripts, fmt-check-go]
+group lint = [lint-go-modules, lint-tsk, lint-proto, lint-actions, lint-action-pins, lint-dockerfile, lint-release, lint-scripts, fmt-check-go, lint-web, lint-web-types]
 
 # Format everything
-group fmt = [fmt-go, fmt-action-pins, fmt-toml, fmt-tsk]
+group fmt = [fmt-go, fmt-action-pins, fmt-toml, fmt-tsk, fmt-web]

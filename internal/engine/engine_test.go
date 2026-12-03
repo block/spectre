@@ -76,7 +76,7 @@ func TestNewEngineRejectsNoQuarantiner(t *testing.T) {
 		"NoEgress":  {ingress: recording},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := engine.NewEngine(t.Context(), newConfig(t, fakeScript, time.Second), []javascript.Binding{javascripttest.Binding()}, test.ingress, test.egress, None[engine.CallCounter]())
+			_, err := engine.NewEngine(t.Context(), newConfig(t, fakeScript, time.Second), []javascript.Binding{javascripttest.Binding()}, test.ingress, test.egress, None[engine.CallCounter](), None[engine.RequestCounter]())
 			assert.EqualError(t, err, "quarantiner is required")
 		})
 	}
@@ -84,13 +84,13 @@ func TestNewEngineRejectsNoQuarantiner(t *testing.T) {
 
 func TestNewEngineRejectsInvalidMatchWindow(t *testing.T) {
 	recording := &recordingQuarantiner{}
-	_, err := engine.NewEngine(t.Context(), newConfig(t, fakeScript, 0), []javascript.Binding{javascripttest.Binding()}, recording, recording, None[engine.CallCounter]())
+	_, err := engine.NewEngine(t.Context(), newConfig(t, fakeScript, 0), []javascript.Binding{javascripttest.Binding()}, recording, recording, None[engine.CallCounter](), None[engine.RequestCounter]())
 	assert.EqualError(t, err, "match window must be positive")
 }
 
 func TestEngineQuarantinesThroughTheQuarantinerOfItsDirection(t *testing.T) {
 	ingress, egress := &recordingQuarantiner{}, &recordingQuarantiner{}
-	pairing, err := engine.NewEngine(t.Context(), newConfig(t, fakeScript, time.Second), []javascript.Binding{javascripttest.Binding()}, ingress, egress, None[engine.CallCounter]())
+	pairing, err := engine.NewEngine(t.Context(), newConfig(t, fakeScript, time.Second), []javascript.Binding{javascripttest.Binding()}, ingress, egress, None[engine.CallCounter](), None[engine.RequestCounter]())
 	assert.NoError(t, err)
 
 	_, err = pairing.IngressCandidate(fake).ProcessRequest(t.Context(), None[engine.RequestID](), "compared", notIgnored, unreadPayload(t))
@@ -113,6 +113,7 @@ type harness struct {
 	engine     *engine.Engine
 	quarantine *recordingQuarantiner
 	calls      *proxy.CallCounter
+	requests   *proxy.RequestCounter
 	logs       *lockedBuffer
 	// requestID is the mirrored request that egress requests belong to, unless a test says otherwise.
 	requestID engine.RequestID
@@ -127,12 +128,13 @@ func newScriptHarness(t *testing.T, script string, window time.Duration) *harnes
 	t.Helper()
 	logs := &lockedBuffer{}
 	quarantine := &recordingQuarantiner{}
-	calls := proxy.NewCallCounter()
+	calls, requests := proxy.NewCallCounter(), proxy.NewRequestCounter()
 	ctx := logger.WithLogger(t.Context(), slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
-	pairing, err := engine.NewEngine(ctx, newConfig(t, script, window), []javascript.Binding{javascripttest.Binding()}, quarantine, quarantine, Some[engine.CallCounter](calls))
+	pairing, err := engine.NewEngine(ctx, newConfig(t, script, window), []javascript.Binding{javascripttest.Binding()}, quarantine, quarantine,
+		Some[engine.CallCounter](calls), Some[engine.RequestCounter](requests))
 	assert.NoError(t, err)
 	return &harness{
-		ctx: ctx, engine: pairing, quarantine: quarantine, calls: calls, logs: logs,
+		ctx: ctx, engine: pairing, quarantine: quarantine, calls: calls, requests: requests, logs: logs,
 		requestID: newRequestID(),
 	}
 }
@@ -240,4 +242,18 @@ func (b *lockedBuffer) Bytes() []byte {
 
 func newRequestID() engine.RequestID {
 	return typeid.Must(typeid.New[engine.RequestID]())
+}
+
+func TestEngineCountsEachSidesRequests(t *testing.T) {
+	h := newHarness(t, time.Second)
+	h.mirror(t, "compared", notIgnored)
+	// A candidate request the engine refuses still counts.
+	_, err := h.engine.IngressCandidate(fake).ProcessRequest(h.ctx, None[engine.RequestID](), "compared", notIgnored, unreadPayload(t))
+	assert.Error(t, err)
+	h.forward(t, "query", query(t, queryType, "london", ""))
+
+	assert.Equal(t, model.Requests{
+		Ingress: map[model.Protocol]model.RouteRequests{fake: {Routes: map[model.Route]model.SideCounts{"compared": {Reference: 1, Candidate: 2}}}},
+		Egress:  map[model.Protocol]model.RouteRequests{fake: {Routes: map[model.Route]model.SideCounts{"query": {Reference: 1}}}},
+	}, h.requests.Requests())
 }
