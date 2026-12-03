@@ -105,7 +105,7 @@ func TestRedisRejectsUnknownFields(t *testing.T) {
 			name:  "State",
 			key:   "spectre:environments",
 			field: `"users" "production"`,
-			value: `{"state":{"service":"users","quarantines":{"ingress":{"reason":{"kind":"divergent","traffic":{"direction":"ingress","method":"GET"}}}}}}`,
+			value: `{"state":{"service":"users","quarantine":{"direction":"ingress","reason":{"kind":"divergent","traffic":{"direction":"ingress","method":"GET"}}}}}`,
 			list: func(ctx context.Context, store *storage.Repository) error {
 				_, err := states(ctx, store, time.Time{})
 				return err
