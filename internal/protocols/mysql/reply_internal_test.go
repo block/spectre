@@ -160,9 +160,9 @@ func TestRepliesBeyondTheBudgetQuarantineAndReturnIt(t *testing.T) {
 	assert.True(t, budget.Reserve(budget.Limit()))
 }
 
-// Reference statements that name no valid request quarantine the candidate, as prepared statements
-// do, unless they are not paired. Either way, their replies give back what they held.
-func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testing.T) {
+// Reference statements that name no request are forwarded but never paired. Malformed IDs and statements
+// the proxy cannot follow still quarantine. Either way, their replies give back what they held.
+func TestReferenceStatementsOfNoRequestAreNotPaired(t *testing.T) {
 	inProcedure := normaliser.Rows{Columns: items.Columns}
 	for name, test := range map[string]struct {
 		command byte
@@ -172,10 +172,7 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 		opens    bool
 		expected Option[model.QuarantineReason]
 	}{
-		"NoRequest": {
-			command: mysql.COM_QUERY, text: "SELECT id, sku FROM items",
-			expected: Some(egressReason(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID")),
-		},
+		"NoRequest": {command: mysql.COM_QUERY, text: "SELECT id, sku FROM items", expected: None[model.QuarantineReason]()},
 		"Malformed": {
 			command: mysql.COM_QUERY, text: "SELECT id, sku FROM items /* srid_nonsense */",
 			expected: Some(egressReason(model.QuarantinePairing, "SELECT", "statement carries a malformed SPECTRE request ID")),
@@ -225,12 +222,12 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 		"SetAndOther": {
 			command: mysql.COM_QUERY, text: "SET @mark = 1; SELECT id, sku FROM items",
 			results:  []normaliser.Reply{normaliser.OK{}, items},
-			expected: Some(egressReason(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID")),
+			expected: None[model.QuarantineReason](),
 		},
 		// A procedure's results are not one for each statement, so they are followed but not offered.
 		"Procedure": {
 			command: mysql.COM_QUERY, text: "CALL items_of(7)", results: []normaliser.Reply{inProcedure, normaliser.OK{}},
-			expected: Some(egressReason(model.QuarantinePairing, "command", "reference statement carries no SPECTRE request ID")),
+			expected: None[model.QuarantineReason](),
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -305,11 +302,7 @@ func TestReferenceTransactionsPairByTheirRequest(t *testing.T) {
 			statuses:         []uint16{inTransaction, inTransaction, outsideTransaction},
 			expectedRequests: []Option[engine.RequestID]{Some(requestID), Some(requestID)},
 		},
-		"Savepoint": {
-			statements:         []string{"BEGIN", "SAVEPOINT mark"},
-			statuses:           []uint16{inTransaction, inTransaction},
-			expectedQuarantine: Some(egressReason(model.QuarantinePairing, "SAVEPOINT", "reference statement carries no SPECTRE request ID")),
-		},
+		"Savepoint": {statements: []string{"BEGIN", "SAVEPOINT mark"}, statuses: []uint16{inTransaction, inTransaction}},
 		"SetOfAnotherRequest": {
 			statements:         []string{"BEGIN", "SELECT id, sku FROM items" + named, "SET @mark = 1" + other},
 			statuses:           []uint16{inTransaction, inTransaction, inTransaction},
@@ -357,7 +350,7 @@ func TestConnectionResetsEndTheTransactionsRequest(t *testing.T) {
 			reply:              frame(1, ok(0, 0, outsideTransaction, 0)),
 			status:             outsideTransaction,
 			expectedRequests:   []Option[engine.RequestID]{Some(requestID)},
-			expectedQuarantine: Some(egressReason(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID")),
+			expectedQuarantine: None[model.QuarantineReason](),
 		},
 		"Refused": {
 			reply:              frame(1, errorPayload(mysql.NewError(mysql.ER_UNKNOWN_ERROR, "refused"))),

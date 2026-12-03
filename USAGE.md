@@ -250,9 +250,8 @@ A candidate call without a request ID gets a `502` and quarantines the candidate
 as `pairing`, as does one whose ID is malformed. A reference call with the ID of
 a request that ingress did not mirror belongs to no mirrored request, and so
 does one without an ID, such as a call for background work that is not
-shadowed. Either is forwarded but never paired, so it never quarantines. MySQL
-statements are the exception: a reference statement without an ID quarantines
-the candidate, as [MySQL](#mysql) describes.
+shadowed. Either is forwarded but never paired, so it never quarantines. The
+same holds for MySQL statements, as [MySQL](#mysql) describes.
 
 Scripts declare dependency endpoints with `egress.http(pattern).match<Type>()`.
 Types come from `--schema-dir`; descriptors are only needed for protobuf traffic. A candidate call waits up to `--match-window` (5s by default) for an
@@ -560,8 +559,8 @@ outside any transaction. A transaction's ending pairs by whether it commits or
 rolls back, whatever statement ends it, so a `SET autocommit = 1` or a `BEGIN`
 that commits the open transaction pairs with a `COMMIT`. A savepoint statement
 pairs by what it does and by the savepoint's depth in the transaction, so client
-stacks may name their savepoints differently. Work in a transaction of no request on either side
-still goes unmatched. Whether statements run in a transaction is still compared,
+stacks may name their savepoints differently. Statements in a transaction of no
+request count as statements without a request ID. Whether statements run in a transaction is still compared,
 because the first paired statement of a transaction pairs only with the first of
 another. A statement that names another request than the rest of its
 transaction, as one left open on a pooled connection would, quarantines the
@@ -572,14 +571,15 @@ before it.
 
 A candidate statement without a request ID gets an error and quarantines the
 candidate as `pairing`, as does one whose ID is malformed or that names
-different IDs. A reference statement without a valid request ID still reaches
-the server, but no candidate statement can pair with it, so it quarantines the
-candidate as `pairing` too. A reference statement with the ID of a request that
-ingress did not mirror reaches the server and pairs with nothing, without
-quarantining, so a service can migrate one route at a time. Only statements that are not paired need no ID:
-`SET` statements, settings reads, transaction starts, endings of transactions
-that belong to no request, and database selections. A malformed ID quarantines
-the candidate even on one of these.
+different IDs. A reference statement without a request ID belongs to no
+mirrored request, such as one a service sends while it starts. It reaches the
+server but is never paired, so it never quarantines, unless the proxy cannot
+follow it. A reference statement with the ID of a request that ingress did not
+mirror reaches the server and pairs with nothing, without quarantining, so a
+service can migrate one route at a time. If the reference loses the ID of a
+mirrored request, the candidate's statement for it finds no reply and
+quarantines the candidate as `unmatched`. A malformed ID quarantines the
+candidate on any statement.
 
 Each reference statement answers one candidate statement of the same request.
 A candidate statement that no reference statement matches within

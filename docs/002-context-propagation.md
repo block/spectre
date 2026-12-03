@@ -27,7 +27,7 @@ Carry the request ID in a SQL comment on each statement, rather than in query at
 - Comments are read outside strings, quoted names, optimiser hints and executable comments, with MySQL's default quoting rules. A session that turns off backslash escapes, or uses a character set such as GBK, could have its strings misread.
 - A statement without an ID inside a transaction belongs to the transaction's request, so a commit or rollback that a driver sends itself still pairs.
 - `SET` statements and database selections only change session state. They are never paired and need no ID.
-- Unlike operations of other protocols, every other reference statement without a valid ID quarantines the candidate, because no candidate statement could pair with it and it would go uncompared.
+- As for other protocols, a reference statement without an ID belongs to no mirrored request, so it is forwarded but never paired. A reference that loses a mirrored request's ID shows when the candidate's statement for it finds no reply. A malformed ID quarantines the candidate.
 - Prepared statements are not supported, because a comment cannot carry fresh context on each execution of a reused server-side prepared statement. The candidate cannot send them, and a reference prepared statement quarantines the candidate. Client-side prepared statements, which Connector/J uses by default, reach the server as text statements and work.
 
 | Client | Approach |
