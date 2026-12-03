@@ -393,25 +393,34 @@ func TestEgressNearMatchesReferenceThatArrivesWhileCandidateWaits(t *testing.T) 
 func TestEgressDoesNotGuessBetweenSeveralNearMatches(t *testing.T) {
 	const window = 50 * time.Millisecond
 	h := newHarness(t, window)
+	reporting, release := make(chan struct{}), make(chan struct{})
+	h.quarantine.hold = Some(func(reason model.QuarantineReason) {
+		if strings.HasSuffix(reason.Detail, "so none is compared") {
+			close(reporting)
+			<-release
+		}
+	})
 	london, berlin := newRaw("london"), newRaw("berlin")
 	h.reference(t, "query", query(t, queryType, "london", ""), london)
 	h.reference(t, "query", query(t, queryType, "berlin", ""), berlin)
 
-	_, err := h.engine.EgressCandidate(fake).ProcessRequest(h.ctx, Some(h.requestID), "query", notIgnored, query(t, queryType, "paris", ""))
+	decided := h.candidate(t, query(t, queryType, "paris", ""))
+	<-reporting
+	// The references' extended window ends while the candidate is still reporting.
+	time.Sleep(2 * window)
+	close(release)
+	outcome := <-decided
 
-	assert.EqualError(t, err, "no matching reference request within 50ms: 2 unclaimed reference requests on the route, so none is compared")
-	// Neither reference was claimed, so the candidate left both out.
+	assert.EqualError(t, outcome.err, "no matching reference request within 50ms: 2 unclaimed reference requests on the route, so none is compared")
+	// Neither reference was claimed, so the candidate left both out, but only after reporting its own reason.
 	awaitRelease(t, london)
 	awaitRelease(t, berlin)
-	// A held reference may expire as the candidate gives up, so reasons arrive in either order.
-	recorded := h.quarantine.Recorded()
-	slices.SortFunc(recorded, func(a, b model.QuarantineReason) int { return strings.Compare(a.Detail, b.Detail) })
 	traffic := Some(model.Traffic{Direction: model.Egress, Protocol: fake, Route: "query"})
 	assert.Equal(t, []model.QuarantineReason{
+		{Kind: model.QuarantineUnmatched, Traffic: traffic, Detail: outcome.err.Error()},
 		{Kind: model.QuarantineUnmatched, Traffic: traffic, Detail: "no matching candidate request within 50ms"},
 		{Kind: model.QuarantineUnmatched, Traffic: traffic, Detail: "no matching candidate request within 50ms"},
-		{Kind: model.QuarantineUnmatched, Traffic: traffic, Detail: err.Error()},
-	}, recorded)
+	}, h.quarantine.Recorded())
 }
 
 func TestEgressNeverNearMatchesAcrossMirroredRequests(t *testing.T) {
