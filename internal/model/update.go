@@ -5,11 +5,3 @@ package model
 //
 //sumtype:decl
 type Update interface{ update() }
-
-// QuarantineUpdate adds the quarantine of the proxy in Direction to the state.
-type QuarantineUpdate struct {
-	Direction  Direction
-	Quarantine Quarantine
-}
-
-func (QuarantineUpdate) update() {}

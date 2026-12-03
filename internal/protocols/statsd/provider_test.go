@@ -91,7 +91,7 @@ func TestServeQuarantinesACandidateThatLeavesOutAComparedMetric(t *testing.T) {
 	dir := shortSocketDir(t)
 	agent := listen(t, dir+"/agent.sock")
 	provider := statsd.NewProvider()
-	runtime, candidates := egressRuntime(t, provider, `
+	runtime, shared := egressRuntime(t, provider, `
 		egress.statsd("framework.actions.**").map((m) => ({ name: "framework.http.response_codes" }));
 		egress.statsd("framework.http.response_codes").compare({ total: { upper: 0.1, lower: 0.1 } });
 		egress.statsd("jvm.**").ignore();
@@ -112,7 +112,7 @@ func TestServeQuarantinesACandidateThatLeavesOutAComparedMetric(t *testing.T) {
 	assert.Equal(t, "framework.http.response_codes:5|c", read(t, agent))
 
 	select {
-	case quarantine := <-candidates.Quarantined():
+	case quarantine := <-shared.Quarantined():
 		assert.Equal(t, model.QuarantineUnmatched, quarantine.Reason.Kind)
 		assert.Equal(t, Some(model.Traffic{Direction: model.Egress, Protocol: "statsd", Route: "framework.http.response_codes"}), quarantine.Reason.Traffic)
 		assert.Contains(t, quarantine.Reason.Detail, "candidate left out counter framework.http.response_codes that the reference sent: running total below the 10% lower bound")
@@ -140,7 +140,7 @@ func relayListeners(t *testing.T, dir string) protocols.Listeners {
 }
 
 // egressRuntime loads script with egress imported, and returns the egress side of a mirror with it.
-func egressRuntime(t *testing.T, provider *statsd.Provider, script string) (protocols.Runtime, *proxy.Candidates) {
+func egressRuntime(t *testing.T, provider *statsd.Provider, script string) (protocols.Runtime, *proxy.SharedQuarantine) {
 	t.Helper()
 	config := comparison.NewConfig()
 	config.ScriptsDir, config.Schema.SchemaDir = t.TempDir(), t.TempDir()
@@ -148,9 +148,10 @@ func egressRuntime(t *testing.T, provider *statsd.Provider, script string) (prot
 	assert.NoError(t, os.WriteFile(filepath.Join(config.ScriptsDir, "statsd.ts"), []byte(source), 0o600))
 	loaded, err := comparison.New(t.Context(), config, []javascript.Binding{provider.Scripts()})
 	assert.NoError(t, err)
-	candidates := proxy.NewCandidates(proxy.NewCandidatesConfig())
+	quarantine := proxy.NewSharedQuarantine()
+	candidates := proxy.NewCandidates(proxy.NewCandidatesConfig(), model.Egress, quarantine)
 	side := protocols.Side{Candidates: candidates, Quarantiner: candidates, Quarantines: candidates, Health: health.New(http.NotFoundHandler())}
-	return protocols.Runtime{Schema: loaded.Schema(), Scripts: loaded, Egress: Some(side)}, candidates
+	return protocols.Runtime{Schema: loaded.Schema(), Scripts: loaded, Egress: Some(side)}, quarantine
 }
 
 // awaitReady waits until handler is ready.

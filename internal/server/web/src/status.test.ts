@@ -35,7 +35,7 @@ const ingress = create(QuarantineSchema, {
 
 describe("environments", () => {
   test("groups states, divergences and totals by service environment, in order", () => {
-    const production = create(StateSchema, { service: "users", environment: "production", quarantines: [ingress] });
+    const production = create(StateSchema, { service: "users", environment: "production", quarantine: ingress });
     const divergence = create(DivergenceSchema, { service: "users", environment: "production", quarantine: ingress });
     const staging = create(CallTotalSchema, { service: "users", environment: "staging" });
     const orders = create(StateSchema, { service: "orders", environment: "production" });
@@ -55,20 +55,20 @@ describe("environments", () => {
 describe("health", () => {
   test.each([
     { name: "healthy", state: create(StateSchema), expected: "healthy" },
-    { name: "quarantined", state: create(StateSchema, { quarantines: [ingress] }), expected: "quarantined" },
+    { name: "quarantined", state: create(StateSchema, { quarantine: ingress }), expected: "quarantined" },
     { name: "not reporting", state: undefined, expected: "not-reporting" },
   ])("$name", ({ state, expected }) => {
     expect(health({ service: "users", environment: "production", state, divergences: [] })).toBe(expected);
   });
 });
 
-test("earlierDivergences leaves out the reporting mirror's own quarantines", () => {
+test("earlierDivergences leaves out the reporting mirror's own quarantine", () => {
   const current = create(DivergenceSchema, { revision: "abc123", quarantine: ingress });
   const earlier = create(DivergenceSchema, {
     revision: "def456",
     quarantine: { ...ingress, since: create(TimestampSchema, { seconds: since.seconds - 60n }) },
   });
-  const state = create(StateSchema, { quarantines: [ingress] });
+  const state = create(StateSchema, { quarantine: ingress });
   expect(
     earlierDivergences({ service: "users", environment: "production", state, divergences: [current, earlier] }),
   ).toEqual([earlier]);
@@ -137,9 +137,9 @@ describe("mirrorRequests", () => {
     traffic: { direction: Direction.EGRESS, protocol: "http", route: "GET forecasts.example/v1/forecasts/{location}" },
   });
 
-  test("groups egress by target, marking the quarantined routes", () => {
+  test("groups egress by target, marking the quarantined route", () => {
     const state = create(StateSchema, {
-      quarantines: [ingress, egress],
+      quarantine: egress,
       requests: {
         ingress: {
           http: {
@@ -165,13 +165,13 @@ describe("mirrorRequests", () => {
     expect(mirrorRequests(state)).toEqual({
       ingress: {
         title: "ingress",
-        quarantine: ingress,
+        quarantine: undefined,
         most: 5n,
         reference: 8n,
         candidate: 4n,
         rows: [
           { route: "DELETE /v1/users", reference: 1n, candidate: 1n },
-          { route: "GET /v1/users", reference: 5n, candidate: 3n, quarantine: ingress },
+          { route: "GET /v1/users", reference: 5n, candidate: 3n },
           { route: "other routes", reference: 2n, candidate: 0n },
         ],
       },

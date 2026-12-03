@@ -531,7 +531,7 @@ func budgetedServer() (*Server, *proxy.Budget) {
 	budget := proxy.NewBudget(replySize(items) + 100)
 	return &Server{
 		budget: budget, parser: normaliser.NewParser(),
-		candidates: proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1}, proxy.NewSharedQuarantine()),
+		candidates: proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1}, model.Egress, proxy.NewSharedQuarantine()),
 	}, budget
 }
 

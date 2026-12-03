@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/alecthomas/assert/v2"
+	. "github.com/alecthomas/types/optional"
+
 	"github.com/block/spectre/internal/model"
 )
 
@@ -22,8 +24,7 @@ func TestCallHistoryCompactsCheckpointsWithoutLosingTotals(t *testing.T) {
 func TestClearOverridesQuarantineClockSkew(t *testing.T) {
 	at := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
 	state := model.State{Service: "users", Environment: "production", Run: "a"}
-	//nolint:exhaustive // Only ingress quarantined.
-	state.Quarantines = map[model.Direction]model.Quarantine{model.Ingress: {Since: at.Add(time.Hour)}}
+	state.Quarantine = Some(model.Quarantine{Direction: model.Ingress, Since: at.Add(time.Hour)})
 	environment := (model.ServiceEnvironment{}).Observed(state, at, time.Time{}, model.StateReport)
 	assert.Equal(t, at, environment.Calls.Updated)
 	environment = environment.ClearedAt(at.Add(time.Minute), time.Time{})
@@ -33,10 +34,9 @@ func TestClearOverridesQuarantineClockSkew(t *testing.T) {
 func TestQuarantineWithoutRunIdentityDoesNotBlockLaterReports(t *testing.T) {
 	at := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
 	state := model.State{Service: "users", Environment: "production"}
-	//nolint:exhaustive // Only ingress quarantined.
-	state.Quarantines = map[model.Direction]model.Quarantine{model.Ingress: {Since: at}}
+	state.Quarantine = Some(model.Quarantine{Direction: model.Ingress, Since: at})
 	e := (model.ServiceEnvironment{}).Observed(state, at, time.Time{}, model.StateReport)
-	state.Quarantines, state.Calls = nil, model.Calls{Other: 2}
+	state.Quarantine, state.Calls = None[model.Quarantine](), model.Calls{Other: 2}
 	e = e.Observed(state, at.Add(time.Minute), time.Time{}, model.CallsReport)
 	assert.Equal(t, model.Calls{Other: 2}, e.Calls.Total.Calls)
 }

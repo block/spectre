@@ -61,9 +61,6 @@ type egressQueue struct {
 	// replacing holds waiters that also accept a source reference, by source key. add hands each
 	// one reference and removes it from both maps under mu, so a match is never decided late.
 	replacing map[egressKey][]*egressWaiter
-	// closed means the server is stopping candidate work, so references that
-	// expire unclaimed are no longer the candidate's fault.
-	closed bool
 }
 
 func newEgressQueue(scripts *comparison.Scripts, window time.Duration, quarantine Quarantiner) *egressQueue {
@@ -132,13 +129,6 @@ func (q *egressQueue) arrive() uint64 {
 	defer q.mu.Unlock()
 	q.arrivals++
 	return q.arrivals
-}
-
-// close stops quarantining for references that expire unclaimed.
-func (q *egressQueue) close() {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.closed = true
 }
 
 // shutdown waits until no reference is being hashed.
@@ -298,22 +288,15 @@ func (q *egressQueue) awaited(request RequestID, declared endpoint) bool {
 	return false
 }
 
-// refuse quarantines the candidate for a request that cannot be answered, unless
-// the reference cancelled the request it matched or the candidate is not to blame.
+// refuse quarantines the candidate for a request that cannot be answered, unless the
+// reference cancelled the request it matched. Candidates ignore it for work they stopped.
 func (q *egressQueue) refuse(ctx context.Context, kind model.QuarantineKind, protocol model.Protocol, route model.Route, err error) {
-	switch {
-	case errors.Is(err, errReferenceCancelled):
+	if errors.Is(err, errReferenceCancelled) {
 		logger.FromContext(ctx).InfoContext(ctx, "Candidate request matched a cancelled reference request",
 			"event", logger.EventCorrelation, "protocol", protocol, "route", route)
-	case blamesCandidate(ctx):
-		q.quarantine.Quarantine(ctx, egressReason(kind, protocol, route, err))
+		return
 	}
-}
-
-// blamesCandidate reports whether a failed match quarantines the candidate. A candidate that
-// gives up was never answered as the reference was, so only work the proxy stopped is excused.
-func blamesCandidate(ctx context.Context) bool {
-	return !errors.Is(context.Cause(ctx), ErrCandidateStopped)
+	q.quarantine.Quarantine(ctx, egressReason(kind, protocol, route, err))
 }
 
 // answer answers a candidate request to a replacing endpoint with an equivalent reference
@@ -606,7 +589,7 @@ func (q *egressQueue) expire(ctx context.Context, key egressKey, pending *egress
 	if index >= 0 {
 		q.setUnused(key, slices.Delete(unused, index, index+1))
 	}
-	leftOut := index >= 0 && !pending.isMatched() && !q.closed
+	leftOut := index >= 0 && !pending.isMatched()
 	if leftOut && q.awaited(key.request, pending.endpoint()) {
 		// A waiting candidate decides within its own window whether this is its near match.
 		q.unused[key] = insertByArrival(q.unused[key], pending)

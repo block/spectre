@@ -61,22 +61,24 @@ export function health(view: EnvironmentView): Health {
   if (view.state === undefined) {
     return "not-reporting";
   }
-  return view.state.quarantines.length === 0 ? "healthy" : "quarantined";
+  return view.state.quarantine === undefined ? "healthy" : "quarantined";
 }
 
-/** Ingress quarantines come before egress ones, as in `spectre status`. */
-export function currentQuarantines(state: State): Quarantine[] {
-  return [Direction.INGRESS, Direction.EGRESS].flatMap((direction) =>
-    state.quarantines.filter((quarantine) => quarantine.direction === direction),
-  );
+/** The mirror's quarantine, when it began in direction. */
+export function quarantineIn(state: State, direction: Direction): Quarantine | undefined {
+  return state.quarantine?.direction === direction ? state.quarantine : undefined;
 }
 
-/** Recorded divergences other than the reporting mirror's own quarantines. */
+/** Recorded divergences other than the reporting mirror's own quarantine. */
 export function earlierDivergences(view: EnvironmentView): Divergence[] {
   return view.divergences.filter((divergence) => {
     const quarantine = divergence.quarantine;
-    const current = view.state?.quarantines.find((q) => q.direction === quarantine?.direction);
-    return current === undefined || !sameTime(current.since, quarantine?.since);
+    const current = view.state?.quarantine;
+    return (
+      current === undefined ||
+      current.direction !== quarantine?.direction ||
+      !sameTime(current.since, quarantine?.since)
+    );
   });
 }
 
@@ -197,8 +199,7 @@ export interface MirrorRequests {
 
 // Groups a run's requests: ingress as one, egress by target in order.
 export function mirrorRequests(state: State): MirrorRequests {
-  const quarantine = (direction: Direction) => state.quarantines.find((q) => q.direction === direction);
-  const ingress = group("ingress", rowsOf(state.requests?.ingress ?? {}), quarantine(Direction.INGRESS));
+  const ingress = group("ingress", rowsOf(state.requests?.ingress ?? {}), quarantineIn(state, Direction.INGRESS));
   const targets = new Map<string, { protocol: string; host: string; rows: Array<[string, RouteRequestRow]> }>();
   for (const [key, row] of rowsOf(state.requests?.egress ?? {})) {
     const [protocol, route] = splitKey(key);
@@ -211,7 +212,7 @@ export function mirrorRequests(state: State): MirrorRequests {
     }
     target.rows.push([key, row]);
   }
-  const egressQuarantine = quarantine(Direction.EGRESS);
+  const egressQuarantine = quarantineIn(state, Direction.EGRESS);
   const egress = [...targets.entries()]
     .sort(([a], [b]) => compare(a, b))
     .map(([title, target]) => {

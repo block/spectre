@@ -27,10 +27,10 @@ const updateProcedure = "/spectre.v1.SpectreService/Update"
 type mirror struct {
 	spectre *client.Client
 	// streams counts the streams the reporter opened.
-	streams  *atomic.Int32
-	egress   chan model.Quarantine
-	calls    *proxy.CallCounter
-	requests *proxy.RequestCounter
+	streams     *atomic.Int32
+	quarantined chan model.Quarantine
+	calls       *proxy.CallCounter
+	requests    *proxy.RequestCounter
 }
 
 // run runs a reporter against a server that lists states received within ttl
@@ -58,14 +58,13 @@ func run(t *testing.T, ttl time.Duration, failures int32, keepalive, maxAge time
 		StreamMaxAge:      maxAge,
 	}
 	spectre := client.New(config.Client)
-	egress := make(chan model.Quarantine, 1)
-	ingress := make(chan model.Quarantine, 1)
+	quarantined := make(chan model.Quarantine, 1)
 	calls, requests := proxy.NewCallCounter(), proxy.NewRequestCounter()
-	reporting := reporter.New(config, spectre, calls.Calls, requests.Requests, reporter.Source{Direction: model.Ingress, Quarantined: ingress}, reporter.Source{Direction: model.Egress, Quarantined: egress})
+	reporting := reporter.New(config, spectre, calls.Calls, requests.Requests, quarantined)
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	go reporting.Run(ctx)
-	return mirror{spectre: spectre, streams: streams, egress: egress, calls: calls, requests: requests}
+	return mirror{spectre: spectre, streams: streams, quarantined: quarantined, calls: calls, requests: requests}
 }
 
 // eventually fails the test unless done returns true within timeout.
@@ -90,12 +89,12 @@ func (m mirror) states(t *testing.T) ([]model.State, []model.Divergence) {
 
 func TestReporterReconnectsWithQuarantine(t *testing.T) {
 	m := run(t, time.Hour, 1, 10*time.Millisecond, time.Hour)
-	quarantine := model.Quarantine{Since: time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC), Reason: model.QuarantineReason{
+	quarantine := model.Quarantine{Direction: model.Egress, Since: time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC), Reason: model.QuarantineReason{
 		Kind:    model.QuarantineUnmatched,
 		Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: "fake", Route: "POST api.example/v1/charges"}),
 		Detail:  "no matching reference call",
 	}}
-	m.egress <- quarantine
+	m.quarantined <- quarantine
 
 	// Whichever stream the quarantine reaches, the next one begins with it.
 	eventually(t, 10*time.Second, func() bool {
@@ -112,11 +111,10 @@ func TestReporterReconnectsWithQuarantine(t *testing.T) {
 		Revision:       "abc123",
 		SpectreVersion: internal.Version,
 		Run:            states[0].Run,
-		//nolint:exhaustive // Only the egress proxy quarantined.
-		Quarantines: map[model.Direction]model.Quarantine{model.Egress: quarantine},
+		Quarantine:     Some(quarantine),
 	}}
 	assert.Equal(t, expected, states, assert.Exclude[time.Duration]())
-	recorded := []model.Divergence{{Service: "users", Environment: "production", Revision: "abc123", Direction: model.Egress, Quarantine: quarantine}}
+	recorded := []model.Divergence{{Service: "users", Environment: "production", Revision: "abc123", Quarantine: quarantine}}
 	assert.Equal(t, recorded, divergences)
 }
 

@@ -458,7 +458,7 @@ func (m *Mirror) Dependency(host string) *Counter {
 func (m *Mirror) ExpectCalls(expected Calls) {
 	m.t.Helper()
 	state := m.waitForState(fmt.Sprintf("compared calls %v", expected), func(state model.State) bool {
-		if len(state.Quarantines) > 0 {
+		if state.Quarantine.Ok() {
 			return true
 		}
 		for route, count := range expected {
@@ -468,12 +468,12 @@ func (m *Mirror) ExpectCalls(expected Calls) {
 		}
 		return true
 	})
-	assert.Equal(m.t, map[model.Direction]model.Quarantine(nil), state.Quarantines)
+	assert.Equal(m.t, None[model.Quarantine](), state.Quarantine)
 	assert.Equal(m.t, model.Calls{Routes: expected}, state.Calls)
 }
 
-// ExpectQuarantine waits until the proxy reports a quarantine in the direction
-// of the expected reason's traffic, and checks its reason.
+// ExpectQuarantine waits until the proxy reports a quarantine, and checks it began
+// in the direction of the expected reason's traffic, for that reason.
 func (m *Mirror) ExpectQuarantine(expected model.QuarantineReason) {
 	m.t.Helper()
 	assert.Equal(m.t, expected, m.awaitQuarantine(expected.Traffic))
@@ -489,20 +489,20 @@ func (m *Mirror) ExpectQuarantineDetailPrefix(expected model.QuarantineReason, p
 	assert.Equal(m.t, expected, reason)
 }
 
-// awaitQuarantine waits until the proxy reports a quarantine in the direction of
-// traffic, and returns its reason.
+// awaitQuarantine waits until the proxy reports a quarantine, checks it began in
+// the direction of traffic, and returns its reason.
 func (m *Mirror) awaitQuarantine(traffic Option[model.Traffic]) model.QuarantineReason {
 	m.t.Helper()
 	found, hasTraffic := traffic.Get()
 	if !hasTraffic {
 		m.t.Fatal("expect a quarantine reason with traffic")
 	}
-	direction := found.Direction
-	state := m.waitForState(fmt.Sprintf("an %s quarantine", direction), func(state model.State) bool {
-		_, ok := state.Quarantines[direction]
-		return ok
+	state := m.waitForState("a quarantine", func(state model.State) bool {
+		return state.Quarantine.Ok()
 	})
-	return state.Quarantines[direction].Reason
+	quarantine, _ := state.Quarantine.Get()
+	assert.Equal(m.t, found.Direction, quarantine.Direction)
+	return quarantine.Reason
 }
 
 // waitForState waits until the state the proxy reported to the SPECTRE server

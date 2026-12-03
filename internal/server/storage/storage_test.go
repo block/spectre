@@ -144,18 +144,18 @@ func TestRedisReadsAggregateHistory(t *testing.T) {
 	assert.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, store.Close()) })
 	server.HSet("spectre:environments", `"users" "production"`,
-		`{"service":"users","environment":"production","divergences":[{"service":"users","environment":"production","revision":"abc123","direction":"egress",`+
-			`"quarantine":{"reason":{"kind":"unmatched","detail":"no matching reference call"},"since":"2026-10-01T12:00:00Z"}}]}`)
+		`{"service":"users","environment":"production","divergences":[{"service":"users","environment":"production","revision":"abc123",`+
+			`"quarantine":{"direction":"egress","reason":{"kind":"unmatched","detail":"no matching reference call"},"since":"2026-10-01T12:00:00Z"}}]}`)
 	divergences, err := divergences(t.Context(), storage.NewRepository(store))
 	assert.NoError(t, err)
 	expected := []model.Divergence{{
 		Service:     "users",
 		Environment: "production",
 		Revision:    "abc123",
-		Direction:   model.Egress,
 		Quarantine: model.Quarantine{
-			Since:  time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC),
-			Reason: model.QuarantineReason{Kind: model.QuarantineUnmatched, Detail: "no matching reference call"},
+			Direction: model.Egress,
+			Since:     time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC),
+			Reason:    model.QuarantineReason{Kind: model.QuarantineUnmatched, Detail: "no matching reference call"},
 		},
 	}}
 	assert.Equal(t, expected, divergences)
@@ -220,9 +220,9 @@ func parseURL(t *testing.T, raw string) *url.URL {
 func testReplacesState(t *testing.T, store *storage.Repository) {
 	received := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
 	latest := state("production", 2*time.Minute)
-	//nolint:exhaustive // Only the ingress proxy quarantined.
-	latest.Quarantines = map[model.Direction]model.Quarantine{model.Ingress: {
-		Since: received,
+	latest.Quarantine = Some(model.Quarantine{
+		Direction: model.Ingress,
+		Since:     received,
 		Reason: model.QuarantineReason{
 			Kind:    model.QuarantineDivergent,
 			Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: "fake", Route: "GET /v1/users"}),
@@ -235,7 +235,7 @@ func testReplacesState(t *testing.T, store *storage.Repository) {
 			},
 			Truncated: true,
 		},
-	}}
+	})
 	staging := state("staging", time.Minute)
 	assert.NoError(t, store.Observe(t.Context(), state("production", time.Minute), received, time.Time{}, model.CallsReport))
 	assert.NoError(t, store.Observe(t.Context(), latest, received.Add(time.Minute), time.Time{}, model.CallsReport))
@@ -376,8 +376,7 @@ func divergence(environment string, direction model.Direction, since time.Time) 
 		Service:     "users",
 		Environment: environment,
 		Revision:    "abc123",
-		Direction:   direction,
-		Quarantine:  model.Quarantine{Since: since, Reason: model.QuarantineReason{Kind: model.QuarantineCapacity}},
+		Quarantine:  model.Quarantine{Direction: direction, Since: since, Reason: model.QuarantineReason{Kind: model.QuarantineCapacity}},
 	}
 }
 
@@ -387,7 +386,7 @@ func assertRecorded(t *testing.T, store *storage.Repository, expected ...model.D
 	recorded, err := divergences(t.Context(), store)
 	assert.NoError(t, err)
 	bySource := func(a, b model.Divergence) int {
-		return cmp.Or(cmp.Compare(a.Environment, b.Environment), cmp.Compare(a.Direction, b.Direction))
+		return cmp.Or(cmp.Compare(a.Environment, b.Environment), cmp.Compare(a.Quarantine.Direction, b.Quarantine.Direction))
 	}
 	slices.SortFunc(recorded, bySource)
 	assert.Equal(t, slices.SortedFunc(slices.Values(expected), bySource), recorded)
@@ -397,8 +396,7 @@ func assertRecorded(t *testing.T, store *storage.Repository, expected ...model.D
 func record(ctx context.Context, store *storage.Repository, divergence model.Divergence) error {
 	return store.Observe(ctx, model.State{
 		Service: divergence.Service, Environment: divergence.Environment, Revision: divergence.Revision,
-		//nolint:exhaustive // Only the reported direction quarantined.
-		Quarantines: map[model.Direction]model.Quarantine{divergence.Direction: divergence.Quarantine},
+		Quarantine: Some(divergence.Quarantine),
 	}, divergence.Quarantine.Since, time.Time{}, model.StateReport)
 }
 
@@ -470,8 +468,7 @@ func testCallTotals(t *testing.T, store *storage.Repository) {
 	check(5, 2, model.TotalFirstReport, at)
 	quarantined := state("production", time.Minute)
 	quarantined.Run = "b"
-	//nolint:exhaustive // Only ingress quarantined.
-	quarantined.Quarantines = map[model.Direction]model.Quarantine{model.Ingress: {Since: at.Add(2 * time.Minute)}}
+	quarantined.Quarantine = Some(model.Quarantine{Direction: model.Ingress, Since: at.Add(2 * time.Minute)})
 	assert.NoError(t, store.Observe(t.Context(), quarantined, at.Add(2*time.Minute), time.Time{}, model.StateReport))
 	check(0, 0, model.TotalQuarantine, at.Add(2*time.Minute))
 	report("a", 5, 3)

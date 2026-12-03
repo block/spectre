@@ -258,7 +258,6 @@ func (i *Ingress) serveProxy(writer nethttp.ResponseWriter, request *nethttp.Req
 		return
 	}
 	ignored, unsupported, decode := i.classify(request)
-	// Only admitted requests quarantine, so a stopping or quarantined candidate never does.
 	if reason, ok := unsupported.Get(); ok {
 		cancel()
 		i.candidates.Finish(run)

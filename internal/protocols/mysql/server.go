@@ -467,7 +467,7 @@ func (c *multiStatementHandshake) Write(data []byte) (n int, err error) {
 // offering reports whether the candidate still takes units, so reference replies
 // are worth reading. A quarantine in either direction stops it taking them.
 func (s *Server) offering() bool {
-	return !s.candidates.CandidateQuarantined()
+	return !s.candidates.QuarantineStatus().Ok()
 }
 
 // commands is what a normaliser sees of a database selection, or of each statement of a text command, read
@@ -578,12 +578,8 @@ func (s *Server) claim(ctx context.Context, claimed *[]*savedReply, requestID Op
 	return saved, nil
 }
 
-// unable quarantines the candidate for a command that cannot be answered, unless
-// the proxy stopped the candidate itself.
+// unable quarantines the candidate for a command that cannot be answered.
 func (s *Server) unable(ctx context.Context, route model.Route, reason string) {
-	if errors.Is(context.Cause(ctx), engine.ErrCandidateStopped) {
-		return
-	}
 	s.candidates.Quarantine(ctx, model.QuarantineReason{
 		Kind:    model.QuarantineUnable,
 		Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: route}),

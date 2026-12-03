@@ -12,11 +12,12 @@ import (
 )
 
 func TestCandidatesQuarantineStatus(t *testing.T) {
-	candidates := proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1}, proxy.NewSharedQuarantine())
+	shared := proxy.NewSharedQuarantine()
+	candidates := proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1}, model.Ingress, shared)
 
 	assert.False(t, candidates.QuarantineStatus().Ok())
 	select {
-	case <-candidates.Quarantined():
+	case <-shared.Quarantined():
 		t.Fatal("healthy candidates reported quarantine")
 	default:
 	}
@@ -26,21 +27,21 @@ func TestCandidatesQuarantineStatus(t *testing.T) {
 	// Only the first reason is kept.
 	candidates.Quarantine(context.Background(), model.QuarantineReason{Kind: model.QuarantineCapacity, Detail: "later"})
 
-	delivered := <-candidates.Quarantined()
+	delivered := <-shared.Quarantined()
 	status, quarantined := candidates.QuarantineStatus().Get()
 	assert.True(t, quarantined)
-	assert.Equal(t, model.Quarantine{Reason: gap}, status, assert.Exclude[time.Time]())
+	assert.Equal(t, model.Quarantine{Direction: model.Ingress, Reason: gap}, status, assert.Exclude[time.Time]())
 	assert.False(t, status.Since.IsZero())
 	assert.Equal(t, status, delivered)
 	select {
-	case <-candidates.Quarantined():
+	case <-shared.Quarantined():
 		t.Fatal("a later reason was delivered")
 	default:
 	}
 }
 
 func TestCandidatesConcurrencyLimitQuarantines(t *testing.T) {
-	candidates := proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1}, proxy.NewSharedQuarantine())
+	candidates := proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1}, model.Ingress, proxy.NewSharedQuarantine())
 
 	_, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -53,7 +54,7 @@ func TestCandidatesConcurrencyLimitQuarantines(t *testing.T) {
 }
 
 func TestCandidatesSubscriptionIsOutsideConcurrencyLimit(t *testing.T) {
-	candidates := proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1}, proxy.NewSharedQuarantine())
+	candidates := proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1}, model.Ingress, proxy.NewSharedQuarantine())
 	_, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -71,7 +72,7 @@ func TestCandidatesSubscriptionIsOutsideConcurrencyLimit(t *testing.T) {
 }
 
 func TestCandidatesQuarantineCancelsSubscriptions(t *testing.T) {
-	candidates := proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1}, proxy.NewSharedQuarantine())
+	candidates := proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1}, model.Ingress, proxy.NewSharedQuarantine())
 	stream, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	assert.True(t, candidates.Subscribe(cancel).Ok())
@@ -84,7 +85,7 @@ func TestCandidatesQuarantineCancelsSubscriptions(t *testing.T) {
 func TestCandidatePairQuarantineStopsBothDirections(t *testing.T) {
 	shared := proxy.NewSharedQuarantine()
 	config := proxy.CandidatesConfig{CandidateMaxInFlight: 1}
-	ingress, egress := proxy.NewCandidates(config, shared), proxy.NewCandidates(config, shared)
+	ingress, egress := proxy.NewCandidates(config, model.Ingress, shared), proxy.NewCandidates(config, model.Egress, shared)
 	ingressRun, cancelIngress := context.WithCancel(context.Background())
 	defer cancelIngress()
 	egressRun, cancelEgress := context.WithCancel(context.Background())
@@ -98,17 +99,27 @@ func TestCandidatePairQuarantineStopsBothDirections(t *testing.T) {
 	<-ingressRun.Done()
 	<-egressRun.Done()
 
-	assert.True(t, ingress.CandidateQuarantined())
 	assert.False(t, ingress.Start(context.Background(), cancelIngress).Ok())
 	assert.False(t, ingress.Subscribe(cancelIngress).Ok())
-	// The stopped direction never quarantines, so only the first reason is reported.
+	// The stopped direction never quarantines, so only the first reason is kept and reported.
 	ingress.Quarantine(context.Background(), model.QuarantineReason{Kind: model.QuarantineDivergent, Detail: "follow-up"})
-	assert.False(t, ingress.QuarantineStatus().Ok())
+	status, quarantined := ingress.QuarantineStatus().Get()
+	assert.True(t, quarantined)
+	assert.Equal(t, model.Quarantine{Direction: model.Egress, Reason: divergent}, status, assert.Exclude[time.Time]())
+	assert.Equal(t, status, <-shared.Quarantined())
 	select {
-	case <-ingress.Quarantined():
+	case <-shared.Quarantined():
 		t.Fatal("the stopped direction reported a quarantine")
 	default:
 	}
-	delivered := <-egress.Quarantined()
-	assert.Equal(t, model.Quarantine{Reason: divergent}, delivered, assert.Exclude[time.Time]())
+}
+
+func TestClosedCandidatesIgnoreQuarantine(t *testing.T) {
+	candidates := proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1}, model.Ingress, proxy.NewSharedQuarantine())
+	candidates.Close()
+
+	// Work the proxy stopped is not the candidate's fault, so it never quarantines.
+	candidates.Quarantine(context.Background(), model.QuarantineReason{Kind: model.QuarantineUnable, Detail: "stopped"})
+
+	assert.False(t, candidates.QuarantineStatus().Ok())
 }

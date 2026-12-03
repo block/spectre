@@ -29,13 +29,12 @@ func TestStatusCommands(t *testing.T) {
 	unmatched := model.QuarantineReason{Kind: model.QuarantineUnmatched, Detail: "no matching reference call"}
 	// Divergences from mirror runs that have since stopped or restarted.
 	for _, earlier := range []model.Divergence{
-		{Service: "users", Environment: "canary", Revision: "abc123", Direction: model.Egress, Quarantine: model.Quarantine{Since: first, Reason: unmatched}},
-		{Service: "users", Environment: "production", Revision: "abc123", Direction: model.Egress, Quarantine: model.Quarantine{Since: first, Reason: unmatched}},
+		{Service: "users", Environment: "canary", Revision: "abc123", Quarantine: model.Quarantine{Direction: model.Egress, Since: first, Reason: unmatched}},
+		{Service: "users", Environment: "production", Revision: "abc123", Quarantine: model.Quarantine{Direction: model.Egress, Since: first, Reason: unmatched}},
 	} {
 		assert.NoError(t, store.Observe(t.Context(), model.State{
 			Service: earlier.Service, Environment: earlier.Environment, Revision: earlier.Revision,
-			//nolint:exhaustive // Only the reported direction quarantined.
-			Quarantines: map[model.Direction]model.Quarantine{earlier.Direction: earlier.Quarantine},
+			Quarantine: Some(earlier.Quarantine),
 		}, time.Time{}, time.Time{}, model.StateReport))
 	}
 	quarantined := model.State{
@@ -44,9 +43,8 @@ func TestStatusCommands(t *testing.T) {
 		Revision:       "def456",
 		SpectreVersion: "v1.2.3",
 		Uptime:         90 * time.Minute,
-		//nolint:exhaustive // Only the ingress proxy quarantined in this run.
-		Quarantines: map[model.Direction]model.Quarantine{
-			model.Ingress: {Since: first.Add(time.Minute), Reason: model.QuarantineReason{
+		Quarantine: Some(model.Quarantine{
+			Direction: model.Ingress, Since: first.Add(time.Minute), Reason: model.QuarantineReason{
 				Kind:    model.QuarantineDivergent,
 				Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: "fake", Route: "GET /v1/users"}),
 				Node:    Some("users"),
@@ -57,8 +55,8 @@ func TestStatusCommands(t *testing.T) {
 					{Path: "$status", Change: model.ChangeChanged, Statuses: Some(model.Statuses{Reference: "200", Candidate: "500"}), Count: 1},
 				},
 				Truncated: true,
-			}},
-		},
+			},
+		}),
 		Calls: model.Calls{Routes: map[model.Route]uint64{"GET /v1/users": 1}},
 	}
 	healthy := model.State{
@@ -126,7 +124,7 @@ users def456 staging spectre v1.2.3, up 12m0s
 			"revision": "def456",
 			"spectreVersion": "v1.2.3",
 			"uptime": "5400s",
-			"quarantines": [`+quarantine+`]
+			"quarantine": `+quarantine+`
 		}],
 		"divergences": [{
 			"service": "users",

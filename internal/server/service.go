@@ -229,11 +229,11 @@ func nextState(state Option[model.State], message *pb.UpdateRequest) (model.Stat
 	switch update := update.(type) {
 	case model.State:
 		return update, nil
-	case model.QuarantineUpdate:
+	case model.Quarantine:
 		if !started {
 			return model.State{}, errors.New("an update stream must begin with the mirror's state")
 		}
-		return current.Quarantined(update.Direction, update.Quarantine), nil
+		return current.Quarantined(update), nil
 	case model.Calls:
 		if !started {
 			return model.State{}, errors.New("an update stream must begin with the mirror's state")

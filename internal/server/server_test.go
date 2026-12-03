@@ -34,15 +34,20 @@ func newRPC(t *testing.T) spectrepbconnect.SpectreServiceClient {
 	return spectrepbconnect.NewSpectreServiceClient(connect.NewClient(connecthttp.NewTransport(httpServer.Client(), httpServer.URL)))
 }
 
-func state(environment string, uptime time.Duration, quarantines ...*pb.Quarantine) *pb.State {
+func state(environment string, uptime time.Duration) *pb.State {
 	return &pb.State{
 		Service:        "users",
 		Environment:    environment,
 		Revision:       "abc123",
 		SpectreVersion: "v1.2.3",
 		Uptime:         durationpb.New(uptime),
-		Quarantines:    quarantines,
 	}
+}
+
+func quarantinedState(uptime time.Duration, quarantine *pb.Quarantine) *pb.State {
+	quarantined := state("production", uptime)
+	quarantined.Quarantine = quarantine
+	return quarantined
 }
 
 // update streams requests to the server, then closes the stream and returns
@@ -114,7 +119,7 @@ func TestUpdateKeepsLatestState(t *testing.T) {
 	assert.NoError(t, update(t, rpc, whole(state("production", time.Hour)), keepalive(), quarantined(quarantine), called(&pb.Calls{Other: 1}), called(calls), keepalive()))
 	assert.NoError(t, update(t, rpc, whole(staging)))
 
-	production := withoutUptime(state("production", time.Hour, quarantine))
+	production := withoutUptime(quarantinedState(time.Hour, quarantine))
 	production.Calls = nil
 	divergence := &pb.Divergence{Service: "users", Environment: "production", Revision: "abc123", Quarantine: quarantine}
 	tests := []struct {
@@ -184,7 +189,7 @@ func TestDivergencesOutliveRestartUntilCleared(t *testing.T) {
 	_, err := rpc.ClearDivergences(t.Context(), &pb.ClearDivergencesRequest{Service: "users", Environment: "production"})
 	assert.NoError(t, err)
 	// A mirror still running reports the cleared quarantine again.
-	assert.NoError(t, update(t, rpc, whole(state("production", time.Minute, quarantine))))
+	assert.NoError(t, update(t, rpc, whole(quarantinedState(time.Minute, quarantine))))
 	assert.NoError(t, update(t, rpc, whole(redeployed)))
 	listed, _ = list(t, rpc, &pb.ListDivergencesRequest{})
 	assert.True(t, proto.Equal(&pb.ListDivergencesResponse{States: []*pb.State{withoutUptime(redeployed)}}, listed), "%v", listed)
@@ -202,10 +207,10 @@ func TestUpdateRejectsInvalidStream(t *testing.T) {
 	withoutCommit.Revision = ""
 	withoutUptime := state("production", time.Minute)
 	withoutUptime.Uptime = nil
-	withoutKind := state("production", time.Minute, quarantine(pb.Direction_DIRECTION_INGRESS))
-	withoutKind.Quarantines[0].Kind = pb.Quarantine_KIND_UNSPECIFIED
-	withoutTrafficDirection := state("production", time.Minute, quarantine(pb.Direction_DIRECTION_INGRESS))
-	withoutTrafficDirection.Quarantines[0].Traffic = &pb.Traffic{Protocol: "http"}
+	withoutKind := quarantinedState(time.Minute, quarantine(pb.Direction_DIRECTION_INGRESS))
+	withoutKind.Quarantine.Kind = pb.Quarantine_KIND_UNSPECIFIED
+	withoutTrafficDirection := quarantinedState(time.Minute, quarantine(pb.Direction_DIRECTION_INGRESS))
+	withoutTrafficDirection.Quarantine.Traffic = &pb.Traffic{Protocol: "http"}
 	tests := []struct {
 		name     string
 		requests []*pb.UpdateRequest
@@ -218,8 +223,7 @@ func TestUpdateRejectsInvalidStream(t *testing.T) {
 		{name: "CallsWithoutRoute", requests: []*pb.UpdateRequest{whole(state("production", time.Minute)), called(&pb.Calls{Routes: map[string]uint64{"": 1}})}},
 		{name: "WithoutRevision", requests: []*pb.UpdateRequest{whole(withoutCommit)}},
 		{name: "WithoutUptime", requests: []*pb.UpdateRequest{whole(withoutUptime)}},
-		{name: "UnspecifiedQuarantineDirection", requests: []*pb.UpdateRequest{whole(state("production", time.Minute, quarantine(pb.Direction_DIRECTION_UNSPECIFIED)))}},
-		{name: "RepeatedDirection", requests: []*pb.UpdateRequest{whole(state("production", time.Minute, quarantine(pb.Direction_DIRECTION_INGRESS), quarantine(pb.Direction_DIRECTION_INGRESS)))}},
+		{name: "UnspecifiedQuarantineDirection", requests: []*pb.UpdateRequest{whole(quarantinedState(time.Minute, quarantine(pb.Direction_DIRECTION_UNSPECIFIED)))}},
 		{name: "UnspecifiedKind", requests: []*pb.UpdateRequest{whole(withoutKind)}},
 		{name: "UnspecifiedTrafficDirection", requests: []*pb.UpdateRequest{whole(withoutTrafficDirection)}},
 		{name: "InvalidQuarantine", requests: []*pb.UpdateRequest{whole(state("production", time.Minute)), quarantined(quarantine(pb.Direction_DIRECTION_UNSPECIFIED))}},

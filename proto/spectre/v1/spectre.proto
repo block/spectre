@@ -37,7 +37,7 @@ message UpdateRequest {
   oneof update {
     // State replaces the mirror's whole state. Every stream begins with it.
     State state = 1;
-    // Quarantine adds the quarantine of its direction to the state.
+    // Quarantine sets the state's quarantine. A mirror sends at most one.
     Quarantine quarantine = 2;
     // Keepalive shows the mirror still runs when nothing has changed.
     Keepalive keepalive = 3;
@@ -198,8 +198,11 @@ message State {
   // Uptime is how long the mirror has run. Quarantine lasts until the mirror
   // restarts, so a mirror holding no quarantine has been healthy this long.
   google.protobuf.Duration uptime = 5;
-  // Quarantines holds at most one quarantine per direction.
-  repeated Quarantine quarantines = 6;
+  reserved 6;
+  reserved "quarantines";
+  // Quarantine is absent until the mirror quarantines its candidate. A quarantine
+  // in either direction stops the candidate, so a mirror has at most one.
+  Quarantine quarantine = 10;
   // Calls is cumulative when reporting, or the run's share of the listed total.
   Calls calls = 7;
   // Run identifies a mirror process across reporting-stream reconnects.
