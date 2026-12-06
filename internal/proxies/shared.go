@@ -17,7 +17,7 @@ import (
 // quarantine, and the counters. The mirror closes and shuts it down, never a protocol.
 type shared struct {
 	Engine             *engine.Engine
-	Quarantined        <-chan model.Quarantine
+	Quarantine         *proxy.SharedQuarantine
 	IngressCandidates  *proxy.Candidates
 	EgressCandidates   *proxy.Candidates
 	IngressQuarantiner *nodeQuarantiner
@@ -42,7 +42,7 @@ func newShared(ctx context.Context, config engine.Config, candidates proxy.Candi
 	}
 	return &shared{
 		Engine:             pairing,
-		Quarantined:        quarantine.Quarantined(),
+		Quarantine:         quarantine,
 		IngressCandidates:  ingressCandidates,
 		EgressCandidates:   egressCandidates,
 		IngressQuarantiner: ingressQuarantiner,
@@ -54,6 +54,8 @@ func newShared(ctx context.Context, config engine.Config, candidates proxy.Candi
 // close stops candidate work without waiting, so servers do not wait on it as they stop.
 // Call it before cancelling the servers, so the work they cancel never quarantines.
 func (s *shared) close() {
+	// Stopping first keeps the work one direction cancels from quarantining through the other.
+	s.Quarantine.Stop()
 	s.IngressCandidates.Close()
 	s.EgressCandidates.Close()
 }

@@ -218,7 +218,7 @@ func (m *Mirror) startAll(ctx context.Context, listeners Listeners) error {
 	}
 	m.serveHealth(ctx, "health", listeners.Health, m.ready)
 	m.serveHealth(ctx, "egress-health", listeners.EgressHealth, egress)
-	m.startReporter(ctx, built.Calls.Calls, built.Requests.Requests, built.Quarantined)
+	m.startReporter(ctx, built.Calls.Calls, built.Requests.Requests, built.Quarantine.Quarantined())
 	return nil
 }
 

@@ -123,3 +123,20 @@ func TestClosedCandidatesIgnoreQuarantine(t *testing.T) {
 
 	assert.False(t, candidates.QuarantineStatus().Ok())
 }
+
+func TestStoppedQuarantineIgnoresEveryDirection(t *testing.T) {
+	shared := proxy.NewSharedQuarantine()
+	proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1}, model.Ingress, shared).Close()
+	egress := proxy.NewCandidates(proxy.CandidatesConfig{CandidateMaxInFlight: 1}, model.Egress, shared)
+	shared.Stop()
+
+	// Egress is not closed yet, but shutdown already cancelled the ingress work it pairs with.
+	egress.Quarantine(context.Background(), model.QuarantineReason{Kind: model.QuarantineUnmatched, Detail: "stopped"})
+
+	assert.False(t, egress.QuarantineStatus().Ok())
+	select {
+	case status := <-shared.Quarantined():
+		t.Fatalf("stopped quarantine reported %v", status)
+	default:
+	}
+}

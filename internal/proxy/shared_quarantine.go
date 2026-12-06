@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 
 	. "github.com/alecthomas/types/optional"
@@ -12,6 +13,9 @@ import (
 // SharedQuarantine is the quarantine of one candidate process, shared by the Candidates of
 // every direction that sends it work. It knows nothing of them; each direction follows it.
 type SharedQuarantine struct {
+	// mu orders Quarantine with Stop, so nothing quarantines once Stop returns.
+	mu      sync.Mutex
+	stopped bool
 	// status is the first quarantine of any direction, and is never replaced.
 	status atomic.Pointer[model.Quarantine]
 	// quarantined receives status once, when it is set. It is buffered, so
@@ -28,15 +32,25 @@ func NewSharedQuarantine() *SharedQuarantine {
 	return &SharedQuarantine{quarantined: make(chan model.Quarantine, 1), ctx: ctx, cancel: cancel}
 }
 
-// Quarantine keeps and reports status unless a direction already quarantined, reporting
-// whether it did. A direction calls it under its own lock.
+// Quarantine keeps and reports status unless a direction already quarantined or it is
+// stopped, reporting whether it did. A direction calls it under its own lock.
 func (q *SharedQuarantine) Quarantine(status model.Quarantine) (first bool) {
-	if !q.status.CompareAndSwap(nil, &status) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stopped || !q.status.CompareAndSwap(nil, &status) {
 		return false
 	}
 	q.quarantined <- status
 	q.cancel()
 	return true
+}
+
+// Stop ignores every later Quarantine, because work that shutdown cancels is not the
+// candidate's fault. Call it before cancelling any direction's work.
+func (q *SharedQuarantine) Stop() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.stopped = true
 }
 
 // Status reports the quarantine of any direction, if any. Every direction checks it
