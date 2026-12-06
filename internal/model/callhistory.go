@@ -39,7 +39,7 @@ func (h CallHistory) Observed(state State, at time.Time) CallHistory {
 		}
 	}
 	run := recent[state.Run]
-	quarantined := len(state.Quarantines) > 0
+	quarantined := state.Quarantine.Ok()
 	run.Blocked = run.Blocked || (state.Run != "" && quarantined)
 	if !run.Blocked && !quarantined {
 		delta := state.Calls.Minus(run.Latest)

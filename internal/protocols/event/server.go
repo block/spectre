@@ -7,7 +7,6 @@ import (
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
-	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/httpservice"
 	"github.com/block/spectre/internal/httpservice/health"
 	"github.com/block/spectre/internal/model"
@@ -47,8 +46,7 @@ func New(config Config, handle script.Handle, runtime protocols.Runtime, ingress
 	shadowed := newRuns(mapper, ingress, config.RunTimeout, config.RunQueue)
 	return &Server{
 		reference: newReferenceService(mapper, declaredRules, stateTypes(ingress.Nodes), ingress.Quarantiner,
-			egress.Reference, ingress.Bypassed, egress.Bypassed, []*proxy.Candidates{ingress.Candidates, egress.Candidates},
-			shadowed).handler(),
+			egress.Reference, ingress.Bypassed, egress.Bypassed, ingress.Candidates.QuarantineStatus, shadowed).handler(),
 		candidate: newCandidateService(mapper, declaredRules, ingress.Candidates, ingress.Quarantiner, egress, shadowed),
 		runs:      shadowed,
 		healths:   []*health.Handler{ingress.Health, egress.Health},
@@ -134,26 +132,16 @@ func subscribe(ctx context.Context, candidates *proxy.Candidates) (context.Conte
 func begin(
 	ctx context.Context, candidates *proxy.Candidates, start func(cancel context.CancelFunc) Option[*proxy.CandidateRun],
 ) (context.Context, func(), bool) {
-	ctx, cancel := context.WithCancelCause(ctx)
-	run, ok := start(func() { cancel(engine.ErrCandidateStopped) }).Get()
+	ctx, cancel := context.WithCancel(ctx)
+	run, ok := start(cancel).Get()
 	if !ok {
-		cancel(nil)
+		cancel()
 		return nil, nil, false
 	}
 	return ctx, func() {
 		candidates.Finish(run)
-		cancel(nil)
+		cancel()
 	}, true
-}
-
-// quarantined reports whether any direction has quarantined the candidate.
-func quarantined(directions ...*proxy.Candidates) bool {
-	for _, candidates := range directions {
-		if candidates.QuarantineStatus().Ok() {
-			return true
-		}
-	}
-	return false
 }
 
 func reason(kind model.QuarantineKind, direction model.Direction, eventType string, detail string) model.QuarantineReason {

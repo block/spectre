@@ -92,12 +92,6 @@ func (e *Engine) Bypassed(direction model.Direction, protocol model.Protocol) By
 	return newBypassed(e.requests, direction, protocol)
 }
 
-// Close stops quarantining the candidate for reference requests it leaves out,
-// because the server is stopping candidate work. Call it before stopping candidates.
-func (e *Engine) Close() {
-	e.egress.close()
-}
-
 // Shutdown waits for background work on requests that have already been forwarded.
 func (e *Engine) Shutdown(ctx context.Context) error {
 	return errors.WithStack(e.egress.shutdown(ctx))

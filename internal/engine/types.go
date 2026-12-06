@@ -6,7 +6,6 @@ import (
 	"context"
 	"time"
 
-	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 	"go.jetify.com/typeid"
 
@@ -36,10 +35,6 @@ func (exchangePrefix) Prefix() string { return "exchange" }
 type Exchange struct {
 	typeid.TypeID[exchangePrefix]
 }
-
-// ErrCandidateStopped is the cancellation cause of candidate work the proxy
-// stops, as opposed to work the candidate abandons.
-var ErrCandidateStopped = errors.New("candidate work stopped by the proxy")
 
 // Quarantiner stops all candidate traffic.
 type Quarantiner interface {

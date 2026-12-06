@@ -102,8 +102,9 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 	// One ingress slot shows the candidate's run stream holds none, so its results are admitted.
 	ingressConfig := proxy.NewCandidatesConfig()
 	ingressConfig.CandidateMaxInFlight = 1
-	ingressCandidates := proxy.NewCandidates(ingressConfig)
-	egressCandidates := proxy.NewCandidates(proxy.NewCandidatesConfig())
+	quarantine := proxy.NewSharedQuarantine()
+	ingressCandidates := proxy.NewCandidates(ingressConfig, model.Ingress, quarantine)
+	egressCandidates := proxy.NewCandidates(proxy.NewCandidatesConfig(), model.Egress, quarantine)
 	provider := event.NewProvider()
 	requests := proxy.NewRequestCounter()
 	pairing, err := engine.NewEngine(ctx, config, []javascript.Binding{provider.Scripts()}, ingressCandidates, egressCandidates,
@@ -139,7 +140,6 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 	}()
 	t.Cleanup(func() {
 		// Stop candidate work before the server, as the mirror does.
-		pairing.Close()
 		ingressCandidates.Close()
 		egressCandidates.Close()
 		cancel()
@@ -267,15 +267,13 @@ func next(t *testing.T, runs <-chan run) run {
 	}
 }
 
-// quarantine waits for either direction's quarantine.
+// quarantine waits for the quarantine, which both directions share.
 func (m *mirror) quarantine(t *testing.T) model.Quarantine {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		for _, candidates := range []*proxy.Candidates{m.ingressCandidates, m.egressCandidates} {
-			if quarantine, ok := candidates.QuarantineStatus().Get(); ok {
-				return quarantine
-			}
+		if quarantine, ok := m.ingressCandidates.QuarantineStatus().Get(); ok {
+			return quarantine
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -286,7 +284,6 @@ func (m *mirror) quarantine(t *testing.T) model.Quarantine {
 func (m *mirror) assertNotQuarantined(t *testing.T) {
 	t.Helper()
 	assert.False(t, m.ingressCandidates.QuarantineStatus().Ok())
-	assert.False(t, m.egressCandidates.QuarantineStatus().Ok())
 }
 
 // assertJSON compares JSON by value, because encoding sorts object keys.

@@ -8,7 +8,6 @@ import {
   type State,
 } from "./gen/spectre/v1/spectre_pb";
 import {
-  currentQuarantines,
   differenceLine,
   directionName,
   type EnvironmentView,
@@ -19,6 +18,7 @@ import {
   kindName,
   largest,
   mirrorRequests,
+  quarantineIn,
   type RequestGroup,
   summary,
   uptime,
@@ -110,10 +110,9 @@ function EnvironmentCard({ view }: { view: EnvironmentView }) {
       </h2>
       {state !== undefined && <About state={state} />}
       {state !== undefined && <Requests state={state} />}
-      {state !== undefined &&
-        currentQuarantines(state).map((quarantine) => (
-          <QuarantineBlock key={quarantine.direction} quarantine={quarantine} tone="current" />
-        ))}
+      {state !== undefined && state.quarantine !== undefined && (
+        <QuarantineBlock quarantine={state.quarantine} tone="current" />
+      )}
       {earlierDivergences(view).map((divergence) => (
         <EarlierDivergence key={divergenceKey(divergence)} divergence={divergence} reporting={state !== undefined} />
       ))}
@@ -138,8 +137,8 @@ function About({ state }: { state: State }) {
 // different requests stands out against its reference.
 function Requests({ state }: { state: State }) {
   const { ingress, egress } = mirrorRequests(state);
-  const stopped = state.quarantines.length > 0;
-  const quarantine = (direction: Direction) => state.quarantines.find((q) => q.direction === direction);
+  const stopped = state.quarantine !== undefined;
+  const quarantine = (direction: Direction) => quarantineIn(state, direction);
   return (
     <div className="requests">
       <div className="legend">

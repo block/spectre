@@ -12,24 +12,23 @@ import (
 
 func TestServiceEnvironmentPreservesSnapshots(t *testing.T) {
 	at := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
-	//nolint:exhaustive // Only ingress quarantined.
 	state := model.State{Service: "users", Environment: "production", Revision: "first",
-		Quarantines: map[model.Direction]model.Quarantine{model.Ingress: {Since: at}}}
+		Quarantine: Some(model.Quarantine{Direction: model.Ingress, Since: at})}
 	original := (model.ServiceEnvironment{}).Observed(state, at, time.Time{}, model.StateReport)
-	earlier := state.Divergences()
+	earlier := []model.Divergence{state.Divergence().MustGet()}
 	state.Revision = "second"
 	updated := original.Observed(state, at.Add(time.Minute), time.Time{}, model.StateReport)
 	assert.Equal(t, earlier, original.Divergences)
-	assert.Equal(t, state.Divergences(), updated.Divergences)
+	assert.Equal(t, []model.Divergence{state.Divergence().MustGet()}, updated.Divergences)
 	assert.Equal(t, Some(at), updated.ClearedAt(at, time.Time{}).Cleared)
-	assert.Equal(t, state.Divergences(), updated.Divergences)
+	assert.Equal(t, []model.Divergence{state.Divergence().MustGet()}, updated.Divergences)
 }
 
 func TestStatusEnvironmentsPreservesReports(t *testing.T) {
 	first := model.State{Service: "users", Environment: "production", Revision: "first"}
 	second := first
 	second.Revision = "second"
-	divergence := model.Divergence{Service: first.Service, Environment: first.Environment, Direction: model.Ingress}
+	divergence := model.Divergence{Service: first.Service, Environment: first.Environment, Quarantine: model.Quarantine{Direction: model.Ingress}}
 	status := model.Status{
 		States:      []model.State{first, second},
 		Divergences: []model.Divergence{divergence, divergence},

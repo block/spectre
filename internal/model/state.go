@@ -3,9 +3,10 @@ package model
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/alecthomas/errors"
-	"maps"
 	"time"
+
+	"github.com/alecthomas/errors"
+	. "github.com/alecthomas/types/optional"
 )
 
 // State is what the mirror of a service environment runs and holds, as its
@@ -16,40 +17,31 @@ type State struct {
 	// Revision is the commit of the candidate the mirror runs.
 	Revision       string `json:"revision"`
 	SpectreVersion string `json:"spectre_version"`
-	// Uptime is how long the mirror has run. Without quarantines, the candidate
+	// Uptime is how long the mirror has run. Without a quarantine, the candidate
 	// has been healthy that long, because quarantine lasts for the process.
-	Uptime time.Duration `json:"uptime"`
-	// Quarantines holds the quarantine of each direction whose proxy has one.
-	Quarantines map[Direction]Quarantine `json:"quarantines,omitempty"`
-	Calls       Calls                    `json:"calls,omitzero"`
-	Requests    Requests                 `json:"requests,omitzero"`
+	Uptime     time.Duration      `json:"uptime"`
+	Quarantine Option[Quarantine] `json:"quarantine,omitzero"`
+	Calls      Calls              `json:"calls,omitzero"`
+	Requests   Requests           `json:"requests,omitzero"`
 	// Run identifies a process across reporting-stream reconnects.
 	Run string `json:"run,omitzero"`
 }
 
 func (State) update() {}
 
-// Quarantined returns the state with the quarantine of the proxy in direction.
-func (s State) Quarantined(direction Direction, quarantine Quarantine) State {
-	quarantines := make(map[Direction]Quarantine, len(s.Quarantines)+1)
-	maps.Copy(quarantines, s.Quarantines)
-	quarantines[direction] = quarantine
-	s.Quarantines = quarantines
+// Quarantined returns the state with the mirror's quarantine.
+func (s State) Quarantined(quarantine Quarantine) State {
+	s.Quarantine = Some(quarantine)
 	return s
 }
 
-// Divergences returns each quarantine as a recorded divergence, ingress first.
-func (s State) Divergences() []Divergence {
-	divergences := make([]Divergence, 0, len(s.Quarantines))
-	for _, direction := range []Direction{Ingress, Egress} {
-		if quarantine, ok := s.Quarantines[direction]; ok {
-			divergences = append(divergences, Divergence{
-				Service: s.Service, Environment: s.Environment, Revision: s.Revision,
-				Direction: direction, Quarantine: quarantine,
-			})
-		}
+// Divergence returns the quarantine as a recorded divergence, if the state has one.
+func (s State) Divergence() Option[Divergence] {
+	quarantine, ok := s.Quarantine.Get()
+	if !ok {
+		return None[Divergence]()
 	}
-	return divergences
+	return Some(Divergence{Service: s.Service, Environment: s.Environment, Revision: s.Revision, Quarantine: quarantine})
 }
 
 // UnmarshalJSON retains strict decoding when a state is held in an Option.

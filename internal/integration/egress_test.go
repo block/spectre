@@ -51,6 +51,33 @@ func TestCandidateEgressDifferingFromReferenceReportsDifferences(t *testing.T) {
 	m.Dependency(forecastsHost).ExpectReceived("/v1/forecasts/paris", 0)
 }
 
+func TestEgressQuarantineStopsIngressMirroring(t *testing.T) {
+	m := it.Start(t,
+		it.Scripts(`
+			import { egress, ingress } from "spectre";
+			import type { FetchForecastRequest } from "forecasts";
+			import type { GetForecastV2Response } from "weather";
+
+			ingress.http("GET /v2/forecast").match<GetForecastV2Response>();
+			egress.http("GET forecasts.example/v1/forecasts/{location}").match<FetchForecastRequest>();
+		`),
+		it.Reference(sampleService()),
+		it.Candidate(sampleService()),
+		it.Dependency(forecastsHost, forecastProvider),
+	)
+
+	m.ReferenceEgress.Get(forecastsHost, "/v1/forecasts/london").ExpectStatus(http.StatusOK)
+	m.CandidateEgress.Get(forecastsHost, "/v1/forecasts/paris").ExpectStatus(http.StatusBadGateway)
+	m.ExpectQuarantine(it.DivergentEgress("GET forecasts.example/v1/forecasts/{location}",
+		model.Difference{Path: "$.location", Change: model.ChangeChanged, Count: 1}))
+
+	// The egress quarantine stops ingress too, so the request reaches only the reference
+	// and nothing compares it, which would report the candidate's refused call as an ingress divergence.
+	m.Ingress.Get("/v2/forecast?location=london").ExpectStatus(http.StatusOK)
+	m.Candidate.ExpectReceived("/v2/forecast", 0)
+	m.Dependency(forecastsHost).ExpectReceived("/v1/forecasts/london", 2)
+}
+
 func TestCandidateEgressOutsideMirroredRequestQuarantinesCandidate(t *testing.T) {
 	m := it.Start(t,
 		it.Scripts(`

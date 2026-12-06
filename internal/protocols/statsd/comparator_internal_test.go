@@ -166,7 +166,7 @@ func TestComparatorJudgesSettledWindowsAfterTheCandidateStarts(t *testing.T) {
 	config := NewConfig()
 	config.Window, config.Settle = time.Minute, 10*time.Second
 	config.FailingWindows, config.MinTotal = 1, 0
-	compare, err := newComparator(t.Context(), config, newTestResolver(t), quarantines, proxy.NewCandidates(proxy.NewCandidatesConfig()))
+	compare, err := newComparator(t.Context(), config, newTestResolver(t), quarantines, proxy.NewCandidates(proxy.NewCandidatesConfig(), model.Egress, proxy.NewSharedQuarantine()))
 	assert.NoError(t, err)
 	origin := compare.origin
 	at := func(offset time.Duration) time.Time { return origin.Add(offset) }
@@ -194,7 +194,7 @@ func TestComparatorComparesRunningTotals(t *testing.T) {
 	config := NewConfig()
 	config.Window, config.Settle, config.CandidateStartupTimeout = time.Minute, 0, 0
 	config.FailingWindows, config.MinTotal = 1, 15
-	compare, err := newComparator(t.Context(), config, newTestResolver(t), quarantines, proxy.NewCandidates(proxy.NewCandidatesConfig()))
+	compare, err := newComparator(t.Context(), config, newTestResolver(t), quarantines, proxy.NewCandidates(proxy.NewCandidatesConfig(), model.Egress, proxy.NewSharedQuarantine()))
 	assert.NoError(t, err)
 	send := func(minute int, reference, candidate int) {
 		at := compare.origin.Add(time.Duration(minute)*time.Minute + time.Second)
@@ -219,7 +219,7 @@ func TestComparatorQuarantinesOnlyAfterSuccessiveFailingWindows(t *testing.T) {
 	config := NewConfig()
 	config.Window, config.Settle, config.CandidateStartupTimeout = time.Minute, 0, 0
 	config.FailingWindows, config.MinTotal = 2, 0
-	compare, err := newComparator(t.Context(), config, newScriptResolver(t, `egress.statsd("depth").compare({ mean: {} });`), quarantines, proxy.NewCandidates(proxy.NewCandidatesConfig()))
+	compare, err := newComparator(t.Context(), config, newScriptResolver(t, `egress.statsd("depth").compare({ mean: {} });`), quarantines, proxy.NewCandidates(proxy.NewCandidatesConfig(), model.Egress, proxy.NewSharedQuarantine()))
 	assert.NoError(t, err)
 	send := func(minute int, reference, candidate int) {
 		at := compare.origin.Add(time.Duration(minute)*time.Minute + time.Second)
@@ -244,7 +244,7 @@ func TestComparatorJudgesASilentCandidateAfterItsStartupTimeout(t *testing.T) {
 	config := NewConfig()
 	config.Window, config.Settle, config.CandidateStartupTimeout = time.Minute, 0, 2*time.Minute
 	config.FailingWindows, config.MinTotal = 1, 0
-	compare, err := newComparator(t.Context(), config, newTestResolver(t), quarantines, proxy.NewCandidates(proxy.NewCandidatesConfig()))
+	compare, err := newComparator(t.Context(), config, newTestResolver(t), quarantines, proxy.NewCandidates(proxy.NewCandidatesConfig(), model.Egress, proxy.NewSharedQuarantine()))
 	assert.NoError(t, err)
 	reference := []byte("framework.http.response_codes:10|c|#controller:fees,action:show,code:200")
 	for minute := range 3 {
@@ -263,7 +263,7 @@ func TestComparatorStopsOnceTheCandidateIsQuarantined(t *testing.T) {
 	quarantines := &recordingQuarantiner{}
 	config := NewConfig()
 	config.Window, config.Settle, config.CandidateStartupTimeout = time.Minute, 0, 0
-	ingress := proxy.NewCandidates(proxy.NewCandidatesConfig())
+	ingress := proxy.NewCandidates(proxy.NewCandidatesConfig(), model.Ingress, proxy.NewSharedQuarantine())
 	compare, err := newComparator(t.Context(), config, newTestResolver(t), quarantines, ingress)
 	assert.NoError(t, err)
 	reference := []byte("framework.http.response_codes:10|c|#controller:fees,action:show,code:200")

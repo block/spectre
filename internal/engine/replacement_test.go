@@ -351,17 +351,6 @@ func TestEgressQuarantinesReplacingRequestThatGivesUp(t *testing.T) {
 	}}, h.quarantine.Recorded())
 }
 
-func TestEgressReplacingRequestStoppedByProxyIsNotQuarantined(t *testing.T) {
-	h := newScriptHarness(t, replacementScript, time.Second)
-	ctx, cancel := context.WithCancelCause(h.ctx)
-	cancel(engine.ErrCandidateStopped)
-
-	_, err := h.engine.EgressCandidate(fake).ProcessRequest(ctx, Some(h.requestID), getRoute, notIgnored, query(t, queryType, "london", ""))
-
-	assert.True(t, errors.Is(err, context.Canceled))
-	assert.Equal(t, nil, h.quarantine.Reasons())
-}
-
 func TestEgressQuarantinesReplacingRequestThatGivesUpOnSourceResponse(t *testing.T) {
 	h := newScriptHarness(t, replacementScript, time.Second)
 	h.forward(t, listRoute, query(t, queryType, "london", "reference"))

@@ -79,21 +79,18 @@ func (c *statusClearCommand) Run(ctx context.Context, servers *client.Servers) e
 }
 
 // renderMirror describes the mirror's state, then each recorded divergence that is
-// not one of its current quarantines.
+// not its current quarantine.
 func renderMirror(m model.EnvironmentStatus, palette terminal.Palette) string {
 	var text strings.Builder
 	state, reporting := m.State.Get()
 	if reporting {
 		about := fmt.Sprintf("spectre %s, up %s", state.SpectreVersion, state.Uptime.Round(time.Second))
 		fmt.Fprintf(&text, "%s %s %s %s\n", palette.Bold(m.Service), state.Revision, palette.Dim(m.Environment), palette.Dim(about))
-		if len(state.Quarantines) == 0 {
+		if quarantine, ok := state.Quarantine.Get(); ok {
+			renderReason(&text, palette.Red, quarantine.Direction, quarantine.Reason)
+			fmt.Fprintf(&text, "  %s\n", palette.Dim("quarantined "+timestamp(quarantine.Since)))
+		} else {
 			fmt.Fprintf(&text, "  %s\n", palette.Green("healthy"))
-		}
-		for _, direction := range []model.Direction{model.Ingress, model.Egress} {
-			if quarantine, ok := state.Quarantines[direction]; ok {
-				renderReason(&text, palette.Red, direction, quarantine.Reason)
-				fmt.Fprintf(&text, "  %s\n", palette.Dim("quarantined "+timestamp(quarantine.Since)))
-			}
 		}
 	} else {
 		fmt.Fprintf(&text, "%s %s %s\n", palette.Bold(m.Service), palette.Dim(m.Environment), palette.Dim("not reporting"))
@@ -104,15 +101,15 @@ func renderMirror(m model.EnvironmentStatus, palette terminal.Palette) string {
 		renderCalls(&text, state.Calls)
 	}
 	for _, divergence := range m.Divergences {
-		current, ok := state.Quarantines[divergence.Direction]
-		if ok && current.Since.Equal(divergence.Quarantine.Since) {
+		current, ok := state.Quarantine.Get()
+		if ok && current.Direction == divergence.Quarantine.Direction && current.Since.Equal(divergence.Quarantine.Since) {
 			continue
 		}
 		since := fmt.Sprintf("quarantined %s on %s", timestamp(divergence.Quarantine.Since), divergence.Revision)
 		if reporting {
 			since += ", in an earlier run"
 		}
-		renderReason(&text, palette.Yellow, divergence.Direction, divergence.Quarantine.Reason)
+		renderReason(&text, palette.Yellow, divergence.Quarantine.Direction, divergence.Quarantine.Reason)
 		fmt.Fprintf(&text, "  %s\n", palette.Dim(since))
 	}
 	return text.String()
