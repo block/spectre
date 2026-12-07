@@ -16,8 +16,8 @@ type Ignored struct {
 	digests []string
 }
 
-// NewIgnored reads the patterns of ignored statements, each of which must be one statement.
-func NewIgnored(texts ...string) (Ignored, error) {
+// newIgnored reads the patterns of ignored statements, each of which must be one statement.
+func newIgnored(texts ...string) (Ignored, error) {
 	statements := normaliser.NewParser()
 	digests := make([]string, 0, len(texts))
 	for _, text := range texts {

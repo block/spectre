@@ -39,12 +39,20 @@ type observer struct {
 	held int
 }
 
-func newObserver(ctx context.Context, server *Server, normalising normaliser.Session, ignored scripted.Ignored, state *session.Session,
-	capability uint32,
+// newObserver observes a reference connection whose statements the normaliser pairs, under the session state.
+func newObserver(ctx context.Context, server *Server, statements *scripted.Normaliser, state *session.Session, capability uint32,
 ) *observer {
 	return &observer{
-		ctx: ctx, server: server, capability: capability, session: normalising, ignored: ignored, state: state, framer: newFramer(),
+		ctx: ctx, server: server, capability: capability, session: statements.NewSession(), ignored: statements.Ignored(),
+		state: state, framer: newFramer(),
 		transactions: newReferenceTransactions(),
+	}
+}
+
+// loggedIn follows the database that the reference logged in with, which the database accepted as its default.
+func (o *observer) loggedIn(database string) {
+	if _, err := o.session.Reference(o.ctx, normaliser.UseDatabase{Name: database}, normaliser.OK{}); err != nil {
+		logger.FromContext(o.ctx).WarnContext(o.ctx, "Reference database is not followed", "error", err)
 	}
 }
 

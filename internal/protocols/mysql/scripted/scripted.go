@@ -63,7 +63,7 @@ func New(scripts *comparison.Scripts, handle Handle, fallback normaliser.Normali
 		}
 		rules = append(rules, rule{replacement: replacement, statements: statements, sources: sources})
 	}
-	ignored, err := NewIgnored(declared.Ignored...)
+	ignored, err := newIgnored(declared.Ignored...)
 	if err != nil {
 		return nil, err
 	}

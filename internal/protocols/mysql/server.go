@@ -187,17 +187,15 @@ func (s *Server) serveReference(ctx context.Context, conn net.Conn) {
 	}
 	release := s.threads.connect(thread, upstream.GetConnectionID())
 	defer release()
-	normalising := s.normaliser.NewSession()
 	database := None[string]()
 	if asked.database != "" {
 		database = Some(asked.database)
-		// The database accepted the login's database, so it is the default.
-		if _, err := normalising.Reference(ctx, normaliser.UseDatabase{Name: asked.database}, normaliser.OK{}); err != nil {
-			logger.FromContext(ctx).WarnContext(ctx, "Reference database is not followed", "error", err)
-		}
 	}
-	state := session.New(facts.defaults, asked.collation, database)
-	relay(ctx, s.threads, newObserver(ctx, s, normalising, s.normaliser.Ignored(), state, asked.capability), conn, from, upstream.Conn.Conn)
+	observer := newObserver(ctx, s, s.normaliser, session.New(facts.defaults, asked.collation, database), asked.capability)
+	if asked.database != "" {
+		observer.loggedIn(asked.database)
+	}
+	relay(ctx, s.threads, observer, conn, from, upstream.Conn.Conn)
 }
 
 // refusedConnection is the error a reference gets when the proxy cannot connect it:

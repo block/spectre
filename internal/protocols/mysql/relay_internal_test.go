@@ -12,7 +12,6 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
-	"github.com/block/spectre/internal/protocols/mysql/scripted"
 )
 
 func TestKillStatementsNameTheDatabaseThread(t *testing.T) {
@@ -55,12 +54,13 @@ func TestKillStatementsNameTheDatabaseThread(t *testing.T) {
 func TestRepliesReachTheReferenceWhileEarlierOnesAreOffered(t *testing.T) {
 	server, _ := budgetedServer()
 	session := newHeldSession()
+	statements := statementsOf(t, sessionsOf{session}, "")
 	referenceSide, reference := net.Pipe()
 	upstream, database := net.Pipe()
 	relayed := make(chan struct{})
 	go func() {
 		defer close(relayed)
-		observer := newObserver(t.Context(), server, session, scripted.Ignored{}, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+		observer := newObserver(t.Context(), server, statements, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 		relay(t.Context(), newThreads(normaliser.NewParser()), observer, referenceSide, referenceSide, upstream)
 	}()
 	// A broken relay fails the test instead of hanging it.
