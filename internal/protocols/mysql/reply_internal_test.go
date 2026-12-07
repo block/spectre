@@ -257,6 +257,52 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 	}
 }
 
+// Reference statements that scripts ignore are not paired outside any request, so they need no request
+// ID. With one, they are offered as usual.
+func TestIgnoredReferenceStatementsArePairedOnlyInRequests(t *testing.T) {
+	const named = " /* srid_01jx0000000000000000000000 */"
+	ignored, err := scripted.NewIgnored("SELECT id, sku FROM items WHERE id > ?", "CALL items_of(?)")
+	assert.NoError(t, err)
+	inProcedure := normaliser.Rows{Columns: items.Columns}
+	for name, test := range map[string]struct {
+		text     string
+		results  []normaliser.Reply
+		offered  int
+		expected Option[model.QuarantineReason]
+	}{
+		"Ignored":          {text: "select id,  sku FROM items WHERE id > 7 /* boot */", expected: None[model.QuarantineReason]()},
+		"IgnoredInRequest": {text: "SELECT id, sku FROM items WHERE id > 7" + named, offered: 1, expected: None[model.QuarantineReason]()},
+		"IgnoredFollowed": {
+			text: "CALL items_of(7)", results: []normaliser.Reply{inProcedure, normaliser.OK{}}, expected: None[model.QuarantineReason](),
+		},
+		"Other": {
+			text:     "SELECT id, sku FROM items WHERE id < 7",
+			expected: Some(egressReason(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID")),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, budget := budgetedServer()
+			reference := &recordingAcceptor{}
+			server.reference, server.ignored = reference, ignored
+			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			results := test.results
+			if len(results) == 0 {
+				results = []normaliser.Reply{items}
+			}
+
+			observer.sent(append([]byte{mysql.COM_QUERY}, test.text...), true)
+			receive(observer, resultsOf(results, outsideTransaction))
+			reason := None[model.QuarantineReason]()
+			if quarantine, ok := server.candidates.QuarantineStatus().Get(); ok {
+				reason = Some(quarantine.Reason)
+			}
+			assert.Equal(t, test.expected, reason)
+			assert.Equal(t, test.offered, len(reference.requests))
+			assert.True(t, budget.Reserve(budget.Limit()))
+		})
+	}
+}
+
 // A reference statement that may change the defaults of new sessions makes the next connection read them again.
 func TestReferenceChangesToTheServersDefaultsAreReadAgain(t *testing.T) {
 	failed := normaliser.Error{Code: 1227, State: "42000", Message: "Access denied"}

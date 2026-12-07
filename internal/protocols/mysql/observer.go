@@ -237,7 +237,7 @@ func (o *observer) offered(command normaliser.Command, statement session.Stateme
 ) ([]scopedUnit, model.Route) {
 	route, pairs := normaliser.CommandRoute(command), false
 	requestID, units, conflict := o.transactions.scope(statement.Span, named, func(requestID Option[engine.RequestID]) []normaliser.Unit {
-		pairs = statement.Paired(requestID)
+		pairs = o.paired(command, statement, requestID)
 		units, err := o.session.Reference(o.ctx, command, reply)
 		if err != nil {
 			logger.FromContext(o.ctx).WarnContext(o.ctx, "Reference command is not offered", "event", logger.EventCorrelation, "reason", err)
@@ -297,7 +297,7 @@ func (o *observer) followCommands(text string, commands []normaliser.Command, na
 			case o.invalid(malformed, conflict, unsupportedRoute):
 			case statement.Kind == session.Unsupported:
 				o.server.unable(o.ctx, unsupportedRoute, statement.Unsupported)
-			case statement.Paired(requestID):
+			case o.paired(command, statement, requestID):
 				o.pairs(requestID, unsupportedRoute)
 			}
 			return normaliser.OK{}, nil
@@ -317,6 +317,12 @@ func (o *observer) invalid(malformed Option[error], conflict error, route model.
 		return true
 	}
 	return false
+}
+
+// paired reports whether a statement is paired, given the request it belongs to. Scripts may let
+// the reference run a statement outside any request, where it is not.
+func (o *observer) paired(command normaliser.Command, statement session.Statement, requestID Option[engine.RequestID]) bool {
+	return statement.Paired(requestID) && (requestID.Ok() || !o.server.ignores(command))
 }
 
 // pairs reports whether a paired statement names a request. One that names none quarantines

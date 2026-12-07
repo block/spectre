@@ -20,6 +20,8 @@ type Handle = javascript.Handle[Declarations, Callbacks]
 type Declarations struct {
 	// Replacements are the statement replacements in declaration order.
 	Replacements []Replacement
+	// Ignored are the patterns of statements that the reference may run outside any request.
+	Ignored []string
 }
 
 // NewBinding returns the MySQL binding, which the script loader adds to its bindings, and the
