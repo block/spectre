@@ -61,9 +61,11 @@ type egressQueue struct {
 	// replacing holds waiters that also accept a source reference, by source key. add hands each
 	// one reference and removes it from both maps under mu, so a match is never decided late.
 	replacing map[egressKey][]*egressWaiter
+	// unmirrored names the requests whose calls pass through unpaired.
+	unmirrored *unmirroredRequests
 }
 
-func newEgressQueue(scripts *comparison.Scripts, window time.Duration, quarantine Quarantiner) *egressQueue {
+func newEgressQueue(scripts *comparison.Scripts, window time.Duration, quarantine Quarantiner, unmirrored *unmirroredRequests) *egressQueue {
 	replacements := map[endpoint]javascript.Replacement{}
 	sourceResponses := map[endpoint]schema.TypeRef{}
 	for _, replacement := range scripts.Replacements() {
@@ -89,6 +91,7 @@ func newEgressQueue(scripts *comparison.Scripts, window time.Duration, quarantin
 		sources:         map[egressKey][]*egressExchange{},
 		replacing:       map[egressKey][]*egressWaiter{},
 		idle:            closedChannel(),
+		unmirrored:      unmirrored,
 	}
 }
 
@@ -157,12 +160,12 @@ func (q *egressQueue) hash(ctx context.Context, protocol model.Protocol, route m
 }
 
 // forward registers a reference request and hashes it in the background. A request
-// that belongs to no mirrored request passes through unpaired.
+// that belongs to no mirrored request, or to an unmirrored one, passes through unpaired.
 func (q *egressQueue) forward(ctx context.Context, requestID Option[RequestID], protocol model.Protocol, route model.Route,
 	request func(ctx context.Context) (schema.Value, error),
 ) Decision {
-	id, mirrored := requestID.Get()
-	if !mirrored {
+	id, named := requestID.Get()
+	if !named || q.unmirrored.has(id) {
 		return q.passThrough(ctx, protocol, route)
 	}
 	exchange := newExchange()

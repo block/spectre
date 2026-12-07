@@ -20,6 +20,8 @@ type Engine struct {
 	ingress  *ingressPairs
 	egress   *egressQueue
 	requests Option[RequestCounter]
+	// unmirrored names the requests that reach no candidate, whose egress calls pass through.
+	unmirrored *unmirroredRequests
 }
 
 // NewEngine loads the scripts it compares and replays with, checked against the bindings' script API. Each direction
@@ -42,12 +44,14 @@ func NewEngine(
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	unmirrored := newUnmirroredRequests(config.MatchWindow)
 	return &Engine{
-		schema:   scripts.Schema(),
-		scripts:  scripts,
-		ingress:  newIngressPairs(scripts, ingress, calls),
-		egress:   newEgressQueue(scripts, config.MatchWindow, egress),
-		requests: requests,
+		schema:     scripts.Schema(),
+		scripts:    scripts,
+		ingress:    newIngressPairs(scripts, ingress, calls),
+		egress:     newEgressQueue(scripts, config.MatchWindow, egress, unmirrored),
+		requests:   requests,
+		unmirrored: unmirrored,
 	}, nil
 }
 
@@ -89,7 +93,7 @@ func (e *Engine) EgressCandidate(protocol model.Protocol) Acceptor {
 
 // Bypassed returns what counts protocol's reference requests in direction that skip the engine.
 func (e *Engine) Bypassed(direction model.Direction, protocol model.Protocol) Bypassed {
-	return newBypassed(e.requests, direction, protocol)
+	return newBypassed(e.requests, direction, protocol, e.unmirrored.start)
 }
 
 // Shutdown waits for background work on requests that have already been forwarded.

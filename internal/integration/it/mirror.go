@@ -112,6 +112,8 @@ type setup struct {
 	mysqlSavedRepliesSize Option[int]
 	// events serves the event protocol.
 	events bool
+	// migrationState is the migration state TOML that decides which routes ingress mirrors, if any.
+	migrationState Option[string]
 }
 
 func newSetup() *setup {
@@ -162,6 +164,11 @@ func MySQLSavedRepliesBytes(size int) Setting {
 // Events serves the event protocol, which the test reports events to and receives runs from.
 func Events() Setting {
 	return func(setup *setup) { setup.events = true }
+}
+
+// MigrationState gives the mirror a migration state, without the indentation its lines share.
+func MigrationState(source string) Setting {
+	return func(setup *setup) { setup.migrationState = Some(source) }
 }
 
 // ScriptsDir loads the comparison scripts in dir instead.
@@ -258,6 +265,18 @@ func (s *setup) writeScripts(t *testing.T) string {
 		assert.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("script%d.ts", i)), []byte(dedent(source)), 0o600))
 	}
 	return dir
+}
+
+// writeMigrationState returns the file of the migration state, or nothing when the mirror has none.
+func (s *setup) writeMigrationState(t *testing.T) string {
+	t.Helper()
+	source, ok := s.migrationState.Get()
+	if !ok {
+		return ""
+	}
+	path := filepath.Join(t.TempDir(), "state.toml")
+	assert.NoError(t, os.WriteFile(path, []byte(dedent(source)), 0o600))
+	return path
 }
 
 // writeSchema returns the directory of the schema. Types given inline are written to a
@@ -377,6 +396,7 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	m.dependencies = dependencies
 
 	proxyConfig, httpArgs := setup.proxyConfig(listeners, referenceListener, candidateListener, destinations, scriptsDir, schemaDir, serverURL)
+	proxyConfig.StateFile = setup.writeMigrationState(t)
 	registry := protocols.NewRegistry()
 	assert.NoError(t, registry.Register(httpprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(mysqlprotocol.NewProvider()))

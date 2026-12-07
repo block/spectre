@@ -153,14 +153,21 @@ func (p *point) replay(writer nethttp.ResponseWriter, request *nethttp.Request, 
 // and it carries requestID. The copy shares the destination's forwarding setup.
 func recordingProxy(destination *httputil.ReverseProxy, recorded *recording, requestID Option[engine.RequestID]) *httputil.ReverseProxy {
 	forward := *destination
-	forward.Transport = newRecordingTransport(destination.Transport, recorded)
 	if id, ok := requestID.Get(); ok {
-		// Rewrite runs after hop-by-hop headers are removed, so a Connection header cannot drop the ID.
-		rewrite := destination.Rewrite
-		forward.Rewrite = func(request *httputil.ProxyRequest) {
-			rewrite(request)
-			baggage.SetRequestID(request.Out.Header, id)
-		}
+		forward = *carryingProxy(destination, id)
+	}
+	forward.Transport = newRecordingTransport(destination.Transport, recorded)
+	return &forward
+}
+
+// carryingProxy copies a destination's reverse proxy so that one request carries requestID.
+func carryingProxy(destination *httputil.ReverseProxy, requestID engine.RequestID) *httputil.ReverseProxy {
+	forward := *destination
+	// Rewrite runs after hop-by-hop headers are removed, so a Connection header cannot drop the ID.
+	rewrite := destination.Rewrite
+	forward.Rewrite = func(request *httputil.ProxyRequest) {
+		rewrite(request)
+		baggage.SetRequestID(request.Out.Header, requestID)
 	}
 	return &forward
 }

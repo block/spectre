@@ -303,9 +303,12 @@ func (i *Ingress) serveProxy(writer nethttp.ResponseWriter, request *nethttp.Req
 }
 
 // serveBypassed sends a request only to the reference, and counts it as the reference point would.
+// It carries an unmirrored request ID, so its calls are told apart from those of no request.
 func (i *Ingress) serveBypassed(writer nethttp.ResponseWriter, referenceRequest *nethttp.Request, route model.Route) {
 	i.bypassed.Count(route)
-	i.referenceProxy.ServeHTTP(writer, referenceRequest)
+	id, finish := i.bypassed.Unmirrored()
+	defer finish()
+	carryingProxy(i.referenceProxy, id).ServeHTTP(writer, referenceRequest)
 }
 
 // mirrors reports whether the migration state lets a request reach the candidate.
