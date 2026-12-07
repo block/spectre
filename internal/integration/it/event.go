@@ -64,8 +64,8 @@ func (e *EventServices) Receive() <-chan Run {
 	return runs
 }
 
-// Start reports the reference handling an event of eventType with a JSON payload, which must be
-// shadowed, and returns the run's request ID.
+// Start reports the reference handling an event of eventType with a JSON payload, and returns the
+// run's request ID, which a run the candidate never receives has too.
 func (e *EventServices) Start(eventType, payload string) engine.RequestID {
 	e.t.Helper()
 	quoted, err := json.Marshal(eventType)

@@ -1429,6 +1429,26 @@ func TestMySQLStatementsOfARunPairByItsRequestID(t *testing.T) {
 	m.ExpectCalls(it.Calls{})
 }
 
+// A job the candidate does not run, here because it has no run stream open, still gets a run ID. The
+// reference's statements for it carry that ID and pass through, so no candidate statement can pair with them.
+func TestMySQLStatementsOfAnUnshadowedRunPassThrough(t *testing.T) {
+	m := startOrdersMirror(t, it.Events(), it.Scripts(`
+		import { ingress } from "spectre";
+
+		interface RefreshOrders { merchant: number }
+
+		ingress.event("jobs/refresh-orders").match<RefreshOrders>();
+	`))
+	requestID := m.Events().Start("jobs/refresh-orders", `{"merchant":1}`)
+	inRun := func(statement string) string { return it.InRequest(requestID, statement) }
+	_, err := selectItemsOf(t.Context(), m.MySQL().Reference, inRun, 7)
+	assert.NoError(t, err)
+
+	_, err = selectItemsOf(t.Context(), m.MySQL().Candidate, inRun, 7)
+	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT", "no matching reference request within 500ms"))
+}
+
 // A pool resets the reference's connection between requests, which ends its transaction and turns
 // autocommit back on, so the statement after the reset pairs outside any transaction, as the candidate's does.
 func TestMySQLReferenceConnectionResetEndsItsTransaction(t *testing.T) {

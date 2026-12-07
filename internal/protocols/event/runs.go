@@ -37,6 +37,8 @@ type runs struct {
 	// receivers counts the open candidate streams.
 	receivers int
 	active    map[engine.RequestID]*run
+	// unshadowed ends each run that the candidate never runs, by its ID.
+	unshadowed map[engine.RequestID]func()
 	// closed means the server has stopped, so no run starts.
 	closed bool
 }
@@ -48,6 +50,8 @@ func newRuns(mapper *mapper, ingress protocols.Side, timeout time.Duration, queu
 		timeout: timeout,
 		queue:   make(chan *run, queue),
 		active:  map[engine.RequestID]*run{},
+
+		unshadowed: map[engine.RequestID]func(){},
 	}
 }
 
@@ -176,6 +180,9 @@ func (r *runs) referenceResult(ctx context.Context, id engine.RequestID, value s
 	shadowed, ok := r.active[id]
 	if !ok {
 		r.mu.Unlock()
+		if r.endUnshadowed(id) {
+			return nil
+		}
 		return errRunUnknown
 	}
 	if shadowed.referenceReported {
@@ -225,6 +232,30 @@ func (r *runs) candidateResult(ctx context.Context, id engine.RequestID, value s
 	// The comparison outlives the candidate's request, which only reports the result.
 	r.ingress.Candidate.ProcessResponse(context.WithoutCancel(ctx), shadowed.candidate, response)
 	return nil
+}
+
+// unshadow keeps a run that the candidate never runs until the reference reports its result or the
+// run timeout passes. finish ends its request, so egress stops passing its calls through.
+func (r *runs) unshadow(id engine.RequestID, finish func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	timer := time.AfterFunc(r.timeout, func() { r.endUnshadowed(id) })
+	r.unshadowed[id] = func() {
+		timer.Stop()
+		finish()
+	}
+}
+
+// endUnshadowed ends a run that the candidate never runs, and reports whether id named one.
+func (r *runs) endUnshadowed(id engine.RequestID) (ended bool) {
+	r.mu.Lock()
+	end, ok := r.unshadowed[id]
+	delete(r.unshadowed, id)
+	r.mu.Unlock()
+	if ok {
+		end()
+	}
+	return ok
 }
 
 // expire ends a run that is still missing a result when its timeout fires. A missing reference

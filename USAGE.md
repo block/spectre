@@ -763,7 +763,10 @@ reports the job as a `handle` event:
 - When the run is shadowed, SPECTRE answers `200` with `{"run_id": "..."}`, and
   sends the candidate the same job in its own terms. The reference runs the job
   as usual, then posts the job's result to `/events/{run_id}/result`.
-- Otherwise SPECTRE answers `204`, and nothing about the job is compared.
+- Otherwise SPECTRE also answers `200` with a `run_id`, which the candidate never
+  receives. The reference runs the job and posts its result in the same way,
+  and nothing about the job is compared. Its calls carry the run ID, so egress
+  forwards them unpaired.
 
 The candidate keeps a `GET /events` stream open. Each run arrives as an event
 named `run`, whose data is `{"run_id", "type", "payload", "attributes"}`. The
