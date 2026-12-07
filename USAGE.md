@@ -1338,18 +1338,23 @@ is left to the service mesh. To decide which callers may use the API, pass a
 TypeScript policy module to `--authz-policy` (`SPECTRE_AUTHZ_POLICY`).
 
 The module's default export must be a function that takes a `Request` and
-returns a `boolean`. The server calls it for every API request, and lets the
-request through only when it returns `true`. The server answers
-`403 Forbidden`, and logs a warning, when the policy:
+returns a `boolean`, or a `Denial` from `deny`. The server calls it for every
+API request, and lets the request through only when it returns `true`. The
+server answers `403 Forbidden`, and logs a warning, when the policy:
 
 - returns anything other than `true`
 - throws
 - runs for longer than `--authz-timeout` (100ms by default)
 
+The warning gives the request's method and path. If the policy threw, it also
+gives the error, and if it returned `deny(reason)`, it gives the reason. The
+client only ever gets a plain `403 Forbidden`, so a reason can say why a
+caller was turned away without telling the caller.
+
 The liveness and readiness endpoints, `/livez` and `/readyz`, skip the policy,
 so probes need no authorization.
 
-The policy can import the `Request` type from the `spectre.authz` module:
+The policy imports its types and helpers from the `spectre.authz` module:
 
 ```ts
 declare module "spectre.authz" {
@@ -1361,6 +1366,27 @@ declare module "spectre.authz" {
     /** Headers keyed by lowercase name, each with its values in the order sent. */
     readonly headers: { readonly [name: string]: readonly string[] | undefined };
   }
+
+  export interface Certificate {
+    readonly by?: string;
+    readonly hash?: string;
+    readonly subject?: string;
+    readonly uri?: string;
+    readonly dns: readonly string[];
+  }
+  export function parseXFCC(header: string | readonly string[] | undefined): Certificate[];
+
+  export interface SPIFFEID {
+    readonly trustDomain: string;
+    readonly path: string;
+    readonly namespace?: string;
+    readonly serviceAccount?: string;
+  }
+  export function parseSPIFFE(uri: string): SPIFFEID | undefined;
+
+  /** Opaque: only `deny` creates one. */
+  export interface Denial {}
+  export function deny(reason: string): Denial;
 }
 ```
 
@@ -1368,31 +1394,55 @@ Each API method has the path `/spectre.v1.SpectreService/<Method>`, such as
 `ListDivergences`, `ClearDivergences`, or `Update`. The `Host` header is not
 among the headers.
 
+`parseXFCC` reads an `X-Forwarded-Client-Cert` header, in the format Envoy
+documents, and returns one `Certificate` for each proxy that added an element,
+oldest first. Pass it `request.headers["x-forwarded-client-cert"]`; a request
+without the header gives an empty array. Each proxy appends the certificate of
+the client it received the request from, so the last element is the server's
+immediate peer, and only the elements that trusted proxies added can be
+trusted. A field the proxy left out or left empty is absent. `Cert` and
+`Chain` are not parsed. `parseXFCC` throws if the header is malformed, such as
+when a quote is never closed, text follows a quoted value, or a key other than
+`DNS` repeats in one element, so a forged element cannot change how the ones
+after it are read. A policy that does not catch the error denies the request.
+
+`parseSPIFFE` parses a URI, such as a certificate's `uri`, as a SPIFFE ID, and
+returns `undefined` if it is not a valid one. An Istio ID, whose path is
+`/ns/<namespace>/sa/<service account>`, also gives its `namespace` and
+`serviceAccount`. Compare the trust domain as well as the namespace and
+service account, because any workload can name a service account.
+
 The server type-checks the policy, and runs its top-level code once, when it
 starts. A policy that is missing, fails to type-check, has no suitable
 default export, or throws while loading stops the server from starting. A
-policy can import types only. It cannot import other modules. The server reuses
-each loaded copy of the policy for many requests, so do not keep state between
+policy can import only the `spectre.authz` module. The server reuses each
+loaded copy of the policy for many requests, so do not keep state between
 calls.
 
 This policy lets Istio callers from the `spectre` namespace use the whole API,
 and every other caller only list divergences:
 
 ```ts
-import type { Request } from "spectre.authz";
+import { deny, parseSPIFFE, parseXFCC, type Request } from "spectre.authz";
 
-export default function authorize(request: Request): boolean {
-  const certificate = request.headers["x-forwarded-client-cert"]?.[0] ?? "";
-  if (certificate.includes("URI=spiffe://cluster.local/ns/spectre/")) {
+export default function authorize(request: Request) {
+  const certificates = parseXFCC(request.headers["x-forwarded-client-cert"]);
+  const peer = certificates[certificates.length - 1]?.uri;
+  const caller = peer === undefined ? undefined : parseSPIFFE(peer);
+  if (caller?.trustDomain === "cluster.local" && caller.namespace === "spectre") {
     return true;
   }
-  return request.path === "/spectre.v1.SpectreService/ListDivergences";
+  if (request.path === "/spectre.v1.SpectreService/ListDivergences") {
+    return true;
+  }
+  return deny(`${peer ?? "an unknown caller"} may only list divergences`);
 }
 ```
 
 Trust a header only if the mesh sets it and removes any value the client sent.
 Check how your mesh handles it. Envoy, for one, can be configured to append to
-an incoming `X-Forwarded-Client-Cert` instead of replacing it.
+an incoming `X-Forwarded-Client-Cert` instead of replacing it, which is why the
+example reads only the last element.
 
 ### Status
 

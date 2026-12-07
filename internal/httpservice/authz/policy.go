@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/alecthomas/errors"
+	. "github.com/alecthomas/types/optional"
 	"github.com/grafana/sobek"
 	ts "github.com/microsoft/TypeScript/tsc/shim/typescript"
 )
@@ -53,8 +54,8 @@ func compile(ctx context.Context, config Config) (*policy, error) {
 		declarationFile: declarations,
 		name:            string(source),
 		checkFile: "import authorize from " + string(specifier) + ";\n" +
-			"import type { Request } from \"spectre.authz\";\n" +
-			"export const checked: (request: Request) => boolean = authorize;\n",
+			"import type { Denial, Request } from \"spectre.authz\";\n" +
+			"export const checked: (request: Request) => boolean | Denial = authorize;\n",
 	}
 	if _, err := ts.NewProgram(ctx, files); err != nil {
 		return nil, errors.Wrap(err, "check authorization policy")
@@ -63,7 +64,7 @@ func compile(ctx context.Context, config Config) (*policy, error) {
 	if len(diagnostics) != 0 {
 		return nil, errors.Errorf("transpile authorization policy: %s", strings.Join(diagnostics, "; "))
 	}
-	module, err := sobek.ParseModule(name, code, resolveNone)
+	module, err := sobek.ParseModule(name, code, (&authzModule{}).resolve)
 	if err != nil {
 		return nil, errors.Wrap(err, "parse authorization policy")
 	}
@@ -81,14 +82,9 @@ func compile(ctx context.Context, config Config) (*policy, error) {
 	return compiled, nil
 }
 
-// resolveNone rejects every import that survives transpilation. The policy may
-// import types from "spectre.authz", which transpilation erases.
-func resolveNone(_ any, specifier string) (sobek.ModuleRecord, error) {
-	return nil, errors.Errorf("authorization policy cannot import %q", specifier)
-}
-
-// allow reports whether the policy's default export returns true for request.
-func (p *policy) allow(ctx context.Context, request *http.Request) (allowed bool, err error) {
+// allow reports whether the policy's default export returns true for request, and
+// the reason it gave with deny when it did not.
+func (p *policy) allow(ctx context.Context, request *http.Request) (allowed bool, reason Option[string], err error) {
 	err = p.withRuntime(ctx, func(runtime *sobek.Runtime) error {
 		authorize, err := p.authorizer(runtime)
 		if err != nil {
@@ -99,9 +95,12 @@ func (p *policy) allow(ctx context.Context, request *http.Request) (allowed bool
 			return errors.Wrap(err, "run authorization policy")
 		}
 		allowed = result.StrictEquals(runtime.ToValue(true))
+		if denied, ok := result.Export().(denial); ok {
+			reason = Some(denied.reason)
+		}
 		return nil
 	})
-	return allowed, err
+	return allowed, reason, err
 }
 
 // withRuntime runs function on a pooled runtime within the policy's timeout. An

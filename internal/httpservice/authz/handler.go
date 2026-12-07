@@ -30,15 +30,18 @@ func New(ctx context.Context, config Config, next http.Handler) (http.Handler, e
 }
 
 // ServeHTTP answers 403 Forbidden when the policy returns anything but true, throws,
-// or runs out of time.
+// or runs out of time. A reason from deny is logged, never sent to the client.
 func (h *handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	ctx := request.Context()
-	allowed, err := h.policy.allow(ctx, request)
+	allowed, reason, err := h.policy.allow(ctx, request)
 	if allowed && err == nil {
 		h.next.ServeHTTP(writer, request)
 		return
 	}
 	attributes := []slog.Attr{slog.String("method", request.Method), slog.String("path", request.URL.Path)}
+	if denied, ok := reason.Get(); ok {
+		attributes = append(attributes, slog.String("reason", denied))
+	}
 	if err != nil {
 		attributes = append(attributes, slog.String("error", err.Error()))
 	}

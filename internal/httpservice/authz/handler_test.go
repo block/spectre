@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,14 +19,17 @@ import (
 )
 
 const callerPolicy = `
-import type { Request } from "spectre.authz";
+import { parseSPIFFE, parseXFCC, type Request } from "spectre.authz";
 
 export default function authorize(request: Request): boolean {
 	if (request.method !== "POST" || !request.path.startsWith("/spectre.v1.SpectreService/")) {
 		return false;
 	}
-	const certificate = request.headers["x-forwarded-client-cert"]?.[0] ?? "";
-	return certificate.includes("URI=spiffe://cluster.local/ns/spectre/sa/status");
+	// The sidecar appends its immediate peer's certificate, so trust only the last one.
+	const certificates = parseXFCC(request.headers["x-forwarded-client-cert"]);
+	const peer = certificates.length === 0 ? undefined : certificates[certificates.length - 1].uri;
+	const id = peer === undefined ? undefined : parseSPIFFE(peer);
+	return id?.namespace === "spectre" && id.serviceAccount === "status";
 }
 `
 
@@ -84,6 +88,20 @@ func TestPolicyDecidesEachRequest(t *testing.T) {
 			header: http.Header{"X-Forwarded-Client-Cert": {"URI=spiffe://cluster.local/ns/other/sa/default"}},
 			status: http.StatusForbidden,
 		},
+		{
+			name:   "ForgedEarlierElement",
+			method: http.MethodPost,
+			path:   procedure,
+			header: http.Header{"X-Forwarded-Client-Cert": {"URI=spiffe://cluster.local/ns/spectre/sa/status,URI=spiffe://cluster.local/ns/other/sa/default"}},
+			status: http.StatusForbidden,
+		},
+		{
+			name:   "MalformedHeader",
+			method: http.MethodPost,
+			path:   procedure,
+			header: http.Header{"X-Forwarded-Client-Cert": {`URI="spiffe://cluster.local/ns/spectre/sa/status`}},
+			status: http.StatusForbidden,
+		},
 		{name: "NoCaller", method: http.MethodPost, path: procedure, header: http.Header{}, status: http.StatusForbidden},
 		{
 			name:   "OtherMethod",
@@ -95,6 +113,39 @@ func TestPolicyDecidesEachRequest(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			assert.Equal(t, test.status, serve(handler, test.method, test.path, test.header))
+		})
+	}
+}
+
+func TestModuleFunctions(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// check is a boolean expression over the request, whose XFCC header is xfcc.
+		check string
+		xfcc  []string
+	}{
+		{
+			name:  "ParseXFCC",
+			check: `JSON.stringify(parseXFCC(request.headers["x-forwarded-client-cert"])) === JSON.stringify([{hash: "aa", uri: "spiffe://a/first", dns: []}, {by: "spiffe://a/server", subject: "CN=b", dns: ["b.example"]}])`,
+			xfcc:  []string{`Hash=aa;URI=spiffe://a/first`, `By=spiffe://a/server;Subject="CN=b";DNS=b.example`},
+		},
+		{name: "ParseXFCCOfString", check: `parseXFCC("URI=spiffe://a/b")[0].uri === "spiffe://a/b"`},
+		{name: "ParseXFCCOfNoHeader", check: `parseXFCC(request.headers["x-forwarded-client-cert"]).length === 0`},
+		{
+			name:  "ParseSPIFFE",
+			check: `JSON.stringify(parseSPIFFE("spiffe://cluster.local/ns/spectre/sa/server")) === JSON.stringify({trustDomain: "cluster.local", path: "/ns/spectre/sa/server", namespace: "spectre", serviceAccount: "server"})`,
+		},
+		{name: "ParseSPIFFEOfOtherURI", check: `parseSPIFFE("https://example.org/a") === undefined`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			source := "import { parseSPIFFE, parseXFCC, type Request } from \"spectre.authz\";\n" +
+				"export default (request: Request): boolean => " + test.check + ";\n"
+			handler := newHandler(t, policyConfig(t, source))
+			header := http.Header{}
+			for _, value := range test.xfcc {
+				header.Add("X-Forwarded-Client-Cert", value)
+			}
+			assert.Equal(t, http.StatusNoContent, serve(handler, http.MethodPost, "/", header))
 		})
 	}
 }
@@ -121,20 +172,41 @@ func TestFailingPolicyDenies(t *testing.T) {
 }
 
 func TestDenialIsLogged(t *testing.T) {
-	var output bytes.Buffer
-	ctx := logger.WithLogger(t.Context(), slog.New(slog.NewJSONHandler(&output, nil)))
-	handler := newHandler(t, policyConfig(t, `export default (): boolean => false;`))
-	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/spectre.v1.SpectreService/ClearDivergences", nil)
-	handler.ServeHTTP(httptest.NewRecorder(), request)
-	var record map[string]string
-	assert.NoError(t, json.Unmarshal(output.Bytes(), &record))
-	delete(record, "time")
-	assert.Equal(t, map[string]string{
-		"level":  "WARN",
-		"msg":    "Request denied by authorization policy",
-		"method": http.MethodPost,
-		"path":   "/spectre.v1.SpectreService/ClearDivergences",
-	}, record)
+	for _, test := range []struct {
+		name     string
+		source   string
+		expected map[string]string
+	}{
+		{name: "False", source: `export default (): boolean => false;`, expected: map[string]string{}},
+		{
+			name:     "Deny",
+			source:   "import { deny } from \"spectre.authz\";\nexport default () => deny(\"no caller certificate\");",
+			expected: map[string]string{"reason": "no caller certificate"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var output bytes.Buffer
+			ctx := logger.WithLogger(t.Context(), slog.New(slog.NewJSONHandler(&output, nil)))
+			handler := newHandler(t, policyConfig(t, test.source))
+			request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/spectre.v1.SpectreService/ClearDivergences", nil)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			// The reason is only for the server's operators, so the client never sees it.
+			assert.Equal(t, http.StatusForbidden, response.Code)
+			assert.Equal(t, "Forbidden\n", response.Body.String())
+			var record map[string]string
+			assert.NoError(t, json.Unmarshal(output.Bytes(), &record))
+			delete(record, "time")
+			expected := map[string]string{
+				"level":  "WARN",
+				"msg":    "Request denied by authorization policy",
+				"method": http.MethodPost,
+				"path":   "/spectre.v1.SpectreService/ClearDivergences",
+			}
+			maps.Copy(expected, test.expected)
+			assert.Equal(t, expected, record)
+		})
+	}
 }
 
 func TestWithoutPolicyAllowsEverything(t *testing.T) {
@@ -155,6 +227,13 @@ func TestInvalidPolicyFailsToLoad(t *testing.T) {
 		{name: "NotTypeScript", file: "policy.rego", source: "package spectre.authz", err: "is not a .ts TypeScript module"},
 		{name: "SyntaxError", file: "policy.ts", source: "export default function (", err: "check authorization policy"},
 		{name: "WrongSignature", file: "policy.ts", source: `export default (): string => "yes";`, err: "check authorization policy"},
+		{name: "ReturnsPlainObject", file: "policy.ts", source: `export default () => ({ reason: "no" });`, err: "check authorization policy"},
+		{
+			name:   "ImportsOtherModule",
+			file:   "policy.ts",
+			source: "import { helper } from \"./helper\";\nexport default (): boolean => helper();",
+			err:    "check authorization policy",
+		},
 		{name: "NoDefaultExport", file: "policy.ts", source: `export function authorize(): boolean { return true; }`, err: "has no default export"},
 		{
 			name:   "ThrowsWhenLoaded",
