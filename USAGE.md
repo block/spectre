@@ -587,14 +587,21 @@ while it starts. A script lets the reference run one with
 and carries no request ID reaches the server and is not paired. One that
 carries a request ID pairs as usual, and the candidate's statements are not
 affected. The pattern is any one statement, with `?` in place of each value, and
-a statement matches it when the two normalise alike: values, comments, spacing
-and case do not matter.
+a statement matches it when the two normalise alike: values, comments, spacing,
+case and quoted names do not matter, but optional keywords such as `ASC` do.
+
+Rails, for example, checks its tables and pending migrations while it starts:
 
 ```ts
 import { egress } from "spectre";
 
+const tables = "SELECT table_name FROM information_schema.tables WHERE table_schema = database()";
+const named = `${tables} AND table_name = ? AND table_name IN (${tables})`;
+egress.mysql.statement(tables).ignore();
+egress.mysql.statement(named).ignore();
+egress.mysql.statement(`${named} AND table_type = ?`).ignore();
 egress.mysql
-  .statement("SELECT schema_migrations.version FROM schema_migrations ORDER BY schema_migrations.version")
+  .statement("SELECT schema_migrations.version FROM schema_migrations ORDER BY schema_migrations.version ASC")
   .ignore();
 ```
 

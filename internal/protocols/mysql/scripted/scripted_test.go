@@ -228,12 +228,14 @@ func TestIgnoredStatementsMatchTheirPattern(t *testing.T) {
 	ignored := newNormaliser(t, `
 		egress.mysql.statement("SELECT version FROM schema_migrations WHERE version > ?").ignore();
 		egress.mysql.statement("DELETE FROM sessions WHERE expires_at < ?").ignore();
+		egress.mysql.statement("SELECT schema_migrations.version FROM schema_migrations ORDER BY schema_migrations.version ASC").ignore();
 	`).Ignored()
 	for statement, expected := range map[string]bool{
 		"select version  from schema_migrations where version > 3 /* boot */": true,
 		"DELETE FROM sessions WHERE expires_at < '2026-12-07'":                true,
 		"SELECT version FROM schema_migrations":                               false,
 		"SET @mark = 1":                                                       false,
+		"SELECT `schema_migrations`.`version` FROM `schema_migrations` ORDER BY `schema_migrations`.`version` ASC": true,
 	} {
 		assert.Equal(t, expected, ignored.Matches(parse(statement)), statement)
 	}
