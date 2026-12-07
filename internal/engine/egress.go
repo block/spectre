@@ -56,6 +56,9 @@ type egressQueue struct {
 	exchanges map[Exchange]*egressExchange
 	unused    map[egressKey][]*egressExchange
 	waiting   map[egressKey][]*egressWaiter
+	// deciding holds candidates that may diff against a near reference, from when they wait until
+	// they are answered or refused, so no reference they may decide about is left out first.
+	deciding map[*egressWaiter]struct{}
 	// sources keeps source references for the window, whether or not a candidate claims them.
 	sources map[egressKey][]*egressExchange
 	// replacing holds waiters that also accept a source reference, by source key. add hands each
@@ -86,6 +89,7 @@ func newEgressQueue(scripts *comparison.Scripts, window time.Duration, quarantin
 		exchanges:       map[Exchange]*egressExchange{},
 		unused:          map[egressKey][]*egressExchange{},
 		waiting:         map[egressKey][]*egressWaiter{},
+		deciding:        map[*egressWaiter]struct{}{},
 		sources:         map[egressKey][]*egressExchange{},
 		replacing:       map[egressKey][]*egressWaiter{},
 		idle:            closedChannel(),
@@ -212,15 +216,13 @@ func (q *egressQueue) intercept(ctx context.Context, requestID Option[RequestID]
 	id, mirrored := requestID.Get()
 	if !mirrored {
 		err := errors.New("candidate request carries no SPECTRE request ID")
-		q.refuse(ctx, model.QuarantinePairing, protocol, route, err)
-		return nil, err
+		return nil, q.refuse(ctx, model.QuarantinePairing, protocol, route, err)
 	}
 	if replacement, replaces := q.replacements[endpoint{protocol, string(route)}]; replaces {
 		return q.answer(ctx, id, protocol, route, replacement, request)
 	}
-	raw, kind, err := q.match(ctx, id, protocol, route, request)
+	raw, err := q.match(ctx, id, protocol, route, request)
 	if err != nil {
-		q.refuse(ctx, kind, protocol, route, err)
 		return nil, err
 	}
 	logger.FromContext(ctx).InfoContext(ctx, "Candidate request matched a reference request",
@@ -228,29 +230,30 @@ func (q *egressQueue) intercept(ctx context.Context, requestID Option[RequestID]
 	return DecisionIntercept{Raw: raw}, nil
 }
 
-// match returns the reference response to replay, or why there is none.
+// match returns the reference response to replay, or else refuses the candidate for why there is none.
 func (q *egressQueue) match(ctx context.Context, requestID RequestID, protocol model.Protocol, route model.Route,
 	request func(ctx context.Context) (schema.Value, error),
-) (Raw, model.QuarantineKind, error) {
+) (Raw, error) {
 	arrival := q.arrive()
 	hash, normalised, err := q.hash(ctx, protocol, route, model.Candidate, request)
 	if err != nil {
-		return nil, model.QuarantineUnable, errors.Wrap(err, "identify candidate request")
+		return nil, q.refuse(ctx, model.QuarantineUnable, protocol, route, errors.Wrap(err, "identify candidate request"))
 	}
-	delivery, err := q.claim(ctx, arrival, egressKey{request: requestID, hash: hash}, endpoint{protocol, string(route)})
+	// claim refuses the candidate itself when no reference arrives.
+	delivery, err := q.claim(ctx, arrival, egressKey{request: requestID, hash: hash}, protocol, route)
 	if err != nil {
-		return nil, model.QuarantineUnmatched, err
+		return nil, err
 	}
 	pending := delivery.pending
 	if delivery.near {
 		// egressReason reports a difference as divergent, and a failed diff as unmatched.
-		return nil, model.QuarantineUnmatched, pending.differsFrom(normalised)
+		return nil, q.refuse(ctx, model.QuarantineUnmatched, protocol, route, pending.differsFrom(normalised))
 	}
 	raw, err := pending.wait(ctx)
 	if err != nil {
-		return nil, model.QuarantineUnable, err
+		return nil, q.refuse(ctx, model.QuarantineUnable, protocol, route, err)
 	}
-	return raw, "", nil
+	return raw, nil
 }
 
 // nearMatch claims the only unclaimed reference of the waiter's request and endpoint, if it
@@ -276,27 +279,26 @@ func (q *egressQueue) nearMatch(waiter *egressWaiter) (found Option[*egressExcha
 	return Some(near), count
 }
 
-// awaited reports whether a waiting candidate may still diff against the reference. Callers hold q.mu.
+// awaited reports whether a candidate that may diff against the reference is still deciding. Callers hold q.mu.
 func (q *egressQueue) awaited(request RequestID, declared endpoint) bool {
-	for _, waiters := range q.waiting {
-		for _, waiter := range waiters {
-			if waiter.diffs(request, declared) {
-				return true
-			}
+	for waiter := range q.deciding {
+		if waiter.diffs(request, declared) {
+			return true
 		}
 	}
 	return false
 }
 
-// refuse quarantines the candidate for a request that cannot be answered, unless the
-// reference cancelled the request it matched. Candidates ignore it for work they stopped.
-func (q *egressQueue) refuse(ctx context.Context, kind model.QuarantineKind, protocol model.Protocol, route model.Route, err error) {
+// refuse quarantines the candidate for a request that cannot be answered and returns err, unless
+// the reference cancelled the request it matched. Candidates ignore it for work they stopped.
+func (q *egressQueue) refuse(ctx context.Context, kind model.QuarantineKind, protocol model.Protocol, route model.Route, err error) error {
 	if errors.Is(err, errReferenceCancelled) {
 		logger.FromContext(ctx).InfoContext(ctx, "Candidate request matched a cancelled reference request",
 			"event", logger.EventCorrelation, "protocol", protocol, "route", route)
-		return
+		return err
 	}
 	q.quarantine.Quarantine(ctx, egressReason(kind, protocol, route, err))
+	return err
 }
 
 // answer answers a candidate request to a replacing endpoint with an equivalent reference
@@ -306,8 +308,7 @@ func (q *egressQueue) answer(ctx context.Context, requestID RequestID, protocol 
 ) (Decision, error) {
 	decision, kind, err := q.respond(ctx, requestID, protocol, route, replacement, request)
 	if err != nil {
-		q.refuse(ctx, kind, protocol, route, err)
-		return nil, err
+		return nil, q.refuse(ctx, kind, protocol, route, err)
 	}
 	if _, intercepted := decision.(DecisionIntercept); intercepted {
 		logger.FromContext(ctx).InfoContext(ctx, "Candidate request matched a reference request",
@@ -499,9 +500,10 @@ func (q *egressQueue) pick(ctx context.Context, arrival uint64, key, sourceKey e
 	return q.await(ctx, waiter, "no matching reference or source reference request")
 }
 
-// claim takes the earliest unused reference for key, waiting up to the window for one to arrive.
-// If none does, it takes the only unclaimed reference to near of the same request, as a near match.
-func (q *egressQueue) claim(ctx context.Context, arrival uint64, key egressKey, near endpoint) (egressDelivery, error) {
+// claim takes the earliest unused reference for key, waiting up to the window for one to arrive. If none
+// does, it takes the only unclaimed reference of the request and route as a near match, or refuses the candidate.
+func (q *egressQueue) claim(ctx context.Context, arrival uint64, key egressKey, protocol model.Protocol, route model.Route,
+) (egressDelivery, error) {
 	q.mu.Lock()
 	if unused := q.unused[key]; len(unused) > 0 {
 		q.setUnused(key, unused[1:])
@@ -509,10 +511,24 @@ func (q *egressQueue) claim(ctx context.Context, arrival uint64, key egressKey, 
 		q.mu.Unlock()
 		return egressDelivery{pending: unused[0], direct: true}, nil
 	}
-	waiter := newEgressWaiter(arrival, key, None[egressKey](), Some(near))
+	waiter := newEgressWaiter(arrival, key, None[egressKey](), Some(endpoint{protocol, string(route)}))
 	q.waiting[key] = insertByArrival(q.waiting[key], waiter)
+	q.deciding[waiter] = struct{}{}
 	q.mu.Unlock()
-	return q.await(ctx, waiter, "no matching reference request")
+	defer q.decided(waiter)
+	delivery, err := q.await(ctx, waiter, "no matching reference request")
+	if err != nil {
+		// Refuse before the deferred decided, so the candidate reports first rather than a reference.
+		return egressDelivery{}, q.refuse(ctx, model.QuarantineUnmatched, protocol, route, err)
+	}
+	return delivery, nil
+}
+
+// decided stops a candidate from holding back the expiry of references it may diff against.
+func (q *egressQueue) decided(waiter *egressWaiter) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.deciding, waiter)
 }
 
 // await waits up to the window for add to hand waiter a reference, or else unregisters it and
@@ -591,7 +607,7 @@ func (q *egressQueue) expire(ctx context.Context, key egressKey, pending *egress
 	}
 	leftOut := index >= 0 && !pending.isMatched()
 	if leftOut && q.awaited(key.request, pending.endpoint()) {
-		// A waiting candidate decides within its own window whether this is its near match.
+		// A deciding candidate reports first, whether this is its near match or it is refused.
 		q.unused[key] = insertByArrival(q.unused[key], pending)
 		pending.expireAfter(q.window, func() { q.expire(ctx, key, pending) })
 		q.mu.Unlock()

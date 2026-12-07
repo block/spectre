@@ -170,9 +170,14 @@ func newConfig(t *testing.T, script string, window time.Duration) engine.Config 
 type recordingQuarantiner struct {
 	mu      sync.Mutex
 	reasons []model.QuarantineReason
+	// hold runs before a reason is recorded, so a test can delay it. Set it before any request.
+	hold Option[func(reason model.QuarantineReason)]
 }
 
 func (q *recordingQuarantiner) Quarantine(_ context.Context, reason model.QuarantineReason) {
+	if hold, ok := q.hold.Get(); ok {
+		hold(reason)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.reasons = append(q.reasons, reason)
