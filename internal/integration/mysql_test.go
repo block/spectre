@@ -144,6 +144,26 @@ func TestMySQLReferenceStatementWithoutARequestIDQuarantines(t *testing.T) {
 	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID"))
 }
 
+// A service is migrated one route at a time, so a request to a route not migrated yet reaches only the
+// reference. Its statements carry the ID ingress gave it, so they pass through without quarantining.
+func TestMySQLStatementsOfUnmirroredRequestsPassThrough(t *testing.T) {
+	m := startOrdersMirror(t, it.MigrationState(`
+		[nodes.pending.ingress.http.routes]
+		"GET /merchants/2/orders" = {}
+
+		[nodes.orders]
+		status = "migrated"
+		[nodes.orders.ingress.http.routes]
+		"GET /merchants/{merchant}/orders" = {}
+	`))
+
+	m.Ingress.Get("/merchants/2/orders").ExpectStatus(http.StatusOK).
+		ExpectBodyContains(`{"orders":[{"id":10,"label":"D","items":[{"id":4,"sku":"plum","quantity":1}]}]}`)
+	m.Candidate.ExpectReceived("/merchants/2/orders", 0)
+	m.Ingress.Get("/merchants/1/orders").ExpectStatus(http.StatusOK).ExpectBodyContains(merchantOneOrders)
+	m.ExpectCalls(it.Calls{"GET /merchants/{merchant}/orders": 1})
+}
+
 // SET statements only change session state, so neither side's are paired, and they need no request ID.
 // The sides reach the same session with different statements, so their statements pair.
 func TestMySQLStatementsPairByTheSessionTheyRunUnder(t *testing.T) {
@@ -1407,6 +1427,26 @@ func TestMySQLStatementsOfARunPairByItsRequestID(t *testing.T) {
 
 	assert.Equal(t, inRun(m.MySQL().Reference), inRun(m.MySQL().Candidate))
 	m.ExpectCalls(it.Calls{})
+}
+
+// A job the candidate does not run, here because it has no run stream open, still gets a run ID. The
+// reference's statements for it carry that ID and pass through, so no candidate statement can pair with them.
+func TestMySQLStatementsOfAnUnshadowedRunPassThrough(t *testing.T) {
+	m := startOrdersMirror(t, it.Events(), it.Scripts(`
+		import { ingress } from "spectre";
+
+		interface RefreshOrders { merchant: number }
+
+		ingress.event("jobs/refresh-orders").match<RefreshOrders>();
+	`))
+	requestID := m.Events().Start("jobs/refresh-orders", `{"merchant":1}`)
+	inRun := func(statement string) string { return it.InRequest(requestID, statement) }
+	_, err := selectItemsOf(t.Context(), m.MySQL().Reference, inRun, 7)
+	assert.NoError(t, err)
+
+	_, err = selectItemsOf(t.Context(), m.MySQL().Candidate, inRun, 7)
+	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT", "no matching reference request within 500ms"))
 }
 
 // A pool resets the reference's connection between requests, which ends its transaction and turns

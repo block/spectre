@@ -235,9 +235,10 @@ where `*` also matches dots. A host takes the first destination, in pattern orde
 that matches it. A reference call to a host no destination matches gets a `502`.
 
 Egress pairs a candidate call only with a reference call made for the same
-mirrored request. Ingress gives each mirrored request an ID, and adds it to the
+mirrored request. Ingress gives every request an ID, and adds it to the
 copies the reference and candidate receive as a `spectre_request_id` member of
-the W3C `baggage` header. Both services must pass `baggage` on from each request
+the W3C `baggage` header. A request that ingress does not mirror, such as one
+on a route of a `pending` node, gets an ID too, which only the reference receives. Both services must pass `baggage` on from each request
 to the dependency calls they make for it, as OpenTelemetry's `baggage`
 propagator does. Egress removes the member before a call reaches a dependency,
 and ingress replaces any that a client sends. MySQL statements carry the ID in
@@ -246,11 +247,12 @@ work has an ID too, its run ID, which both services pass on in the same way, as
 [Events](#events) describes.
 
 A candidate call without a request ID gets a `502` and quarantines the candidate
-as `pairing`, as does one whose ID is malformed. A reference call without one
-belongs to no mirrored request, such as a call for a request ingress did not
-mirror or for background work that is not shadowed. It is forwarded but never paired, so it
-never quarantines. MySQL statements are the exception: a reference statement
-without an ID quarantines the candidate, as [MySQL](#mysql) describes.
+as `pairing`, as does one whose ID is malformed. A reference call with the ID of
+a request that ingress did not mirror belongs to no mirrored request, and so
+does one without an ID, such as a call for background work that is not
+shadowed. Either is forwarded but never paired, so it never quarantines. MySQL
+statements are the exception: a reference statement without an ID quarantines
+the candidate, as [MySQL](#mysql) describes.
 
 Scripts declare dependency endpoints with `egress.http(pattern).match<Type>()`.
 Types come from `--schema-dir`; descriptors are only needed for protobuf traffic. A candidate call waits up to `--match-window` (5s by default) for an
@@ -572,7 +574,9 @@ A candidate statement without a request ID gets an error and quarantines the
 candidate as `pairing`, as does one whose ID is malformed or that names
 different IDs. A reference statement without a valid request ID still reaches
 the server, but no candidate statement can pair with it, so it quarantines the
-candidate as `pairing` too. Only statements that are not paired need no ID:
+candidate as `pairing` too. A reference statement with the ID of a request that
+ingress did not mirror reaches the server and pairs with nothing, without
+quarantining, so a service can migrate one route at a time. Only statements that are not paired need no ID:
 `SET` statements, settings reads, transaction starts, endings of transactions
 that belong to no request, and database selections. A malformed ID quarantines
 the candidate even on one of these.
@@ -759,7 +763,10 @@ reports the job as a `handle` event:
 - When the run is shadowed, SPECTRE answers `200` with `{"run_id": "..."}`, and
   sends the candidate the same job in its own terms. The reference runs the job
   as usual, then posts the job's result to `/events/{run_id}/result`.
-- Otherwise SPECTRE answers `204`, and nothing about the job is compared.
+- Otherwise SPECTRE also answers `200` with a `run_id`, which the candidate never
+  receives. The reference runs the job and posts its result in the same way,
+  and nothing about the job is compared. Its calls carry the run ID, so egress
+  forwards them unpaired.
 
 The candidate keeps a `GET /events` stream open. Each run arrives as an event
 named `run`, whose data is `{"run_id", "type", "payload", "attributes"}`. The

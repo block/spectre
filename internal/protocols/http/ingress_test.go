@@ -1514,15 +1514,15 @@ status = "migrated"
 	referenceMu.Lock()
 	defer referenceMu.Unlock()
 	assert.Equal(t, []string{"/pending/a", "/ignored/a", "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo", "/test.Echo/Get", "/unlisted"}, referencePaths)
-	// Only a mirrored request has an ID, so egress expects candidate calls for no others.
-	mirrored := referenceBaggage["/test.Echo/Get"]
-	delete(referenceBaggage, "/test.Echo/Get")
-	assert.Equal(t, map[string][]string{
-		"/pending/a": nil, "/ignored/a": nil, "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo": nil, "/unlisted": nil,
-	}, referenceBaggage)
-	assert.Equal(t, 1, len(mirrored))
-	assert.True(t, strings.HasPrefix(mirrored[0], "spectre_request_id=srid_"))
-	assert.NotEqual(t, clientRequestBaggage, mirrored[0])
+	// Every request gets an ID of its own, so its calls can be told apart from those of no request.
+	ids := map[string]bool{}
+	for path, values := range referenceBaggage {
+		assert.Equal(t, 1, len(values), path)
+		assert.True(t, strings.HasPrefix(values[0], "spectre_request_id=srid_"), path)
+		ids[values[0]] = true
+	}
+	assert.Equal(t, 5, len(ids))
+	assert.False(t, ids[clientRequestBaggage])
 }
 
 func TestQuarantineNamesRouteOfMigrationState(t *testing.T) {

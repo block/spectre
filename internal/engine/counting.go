@@ -38,10 +38,14 @@ type Bypassed struct {
 	requests  Option[RequestCounter]
 	direction model.Direction
 	protocol  model.Protocol
+	// unmirrored starts a request that reaches no candidate.
+	unmirrored func() (id RequestID, finish func())
 }
 
-func newBypassed(requests Option[RequestCounter], direction model.Direction, protocol model.Protocol) Bypassed {
-	return Bypassed{requests: requests, direction: direction, protocol: protocol}
+func newBypassed(requests Option[RequestCounter], direction model.Direction, protocol model.Protocol,
+	unmirrored func() (id RequestID, finish func()),
+) Bypassed {
+	return Bypassed{requests: requests, direction: direction, protocol: protocol, unmirrored: unmirrored}
 }
 
 // Count counts one reference request on route.
@@ -49,4 +53,10 @@ func (b Bypassed) Count(route model.Route) {
 	if requests, ok := b.requests.Get(); ok {
 		requests.CountRequest(b.direction, model.Reference, b.protocol, route)
 	}
+}
+
+// Unmirrored returns the ID that the calls of a reference request reaching no candidate carry, so
+// egress passes them through. finish ends the request.
+func (b Bypassed) Unmirrored() (id RequestID, finish func()) {
+	return b.unmirrored()
 }

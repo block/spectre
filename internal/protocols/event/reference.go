@@ -65,12 +65,7 @@ func (r *referenceService) report(writer http.ResponseWriter, request *http.Requ
 		"event", logger.EventCorrelation, "kind", report.Kind, "type", report.Type, "attributes", report.Attributes)
 	switch report.Kind {
 	case kindHandle:
-		id, shadowed := r.handle(ctx, report, payload).Get()
-		if !shadowed {
-			writer.WriteHeader(http.StatusNoContent)
-			return
-		}
-		writeJSON(writer, http.StatusOK, runID{RunID: id.String()})
+		writeJSON(writer, http.StatusOK, runID{RunID: r.handle(ctx, report, payload).String()})
 	case kindTrigger:
 		id, err := baggage.TakeRequestID(request.Header)
 		if err != nil {
@@ -90,25 +85,35 @@ func (r *referenceService) report(writer http.ResponseWriter, request *http.Requ
 	}
 }
 
-// handle starts a run for a shadowed handled event. An unshadowed one gets no run ID, so the
-// reference runs it, and egress forwards its calls, unpaired.
-func (r *referenceService) handle(ctx context.Context, report eventReport, payload schema.Value) Option[engine.RequestID] {
+// handle returns the run ID of a handled event, starting a run when it is shadowed. An unshadowed
+// one gets a run ID too, so egress tells its calls apart from work of no run and forwards them unpaired.
+func (r *referenceService) handle(ctx context.Context, report eventReport, payload schema.Value) engine.RequestID {
 	event, declared := r.rules.handledEvent(report.Type)
 	if !declared {
-		return None[engine.RequestID]()
+		return r.unshadowed()
 	}
 	if !r.shadows(ctx, report.Type) {
 		r.handled.Count(model.Route(event.Type))
-		return None[engine.RequestID]()
+		return r.unshadowed()
 	}
 	mapped, err := r.mapper.reference(ctx, event.Payload, payload)
 	if err != nil {
 		r.quarantiner.Quarantine(ctx, reason(model.QuarantineUnable, model.Ingress, event.Type,
 			errors.Wrap(err, "map the candidate's payload").Error()))
 		r.handled.Count(model.Route(event.Type))
-		return None[engine.RequestID]()
+		return r.unshadowed()
 	}
-	return r.runs.start(ctx, event, delivery{Type: event.Candidate, Payload: mapped, Attributes: report.Attributes})
+	if id, started := r.runs.start(ctx, event, delivery{Type: event.Candidate, Payload: mapped, Attributes: report.Attributes}).Get(); started {
+		return id
+	}
+	return r.unshadowed()
+}
+
+// unshadowed returns the run ID of a handled event that the candidate never runs.
+func (r *referenceService) unshadowed() engine.RequestID {
+	id, finish := r.handled.Unmirrored()
+	r.runs.unshadow(id, finish)
+	return id
 }
 
 // shadows reports whether the migration state and the candidate let a handled event reach the

@@ -512,6 +512,30 @@ func TestEgressForwardsReferenceRequestWithoutRequestIDUnpaired(t *testing.T) {
 	}}, h.quarantine.Recorded())
 }
 
+// An ingress request that reaches no candidate gives its calls an unmirrored ID. Egress releases
+// their responses at once, also for a late call after the request ended, instead of keeping them.
+func TestEgressForwardsReferenceRequestsOfUnmirroredRequestUnpaired(t *testing.T) {
+	h := newHarness(t, time.Second)
+	id, finish := h.engine.Bypassed(model.Ingress, fake).Unmirrored()
+	reference := h.engine.EgressReference(fake)
+	call := func() *countingRaw {
+		raw := newRaw("reference")
+		decision, err := reference.ProcessRequest(h.ctx, Some(id), "query", notIgnored, unreadPayload(t))
+		assert.NoError(t, err)
+		reference.ProcessResponse(h.ctx, decision.(engine.DecisionForward).Exchange, engine.Response{Raw: raw})
+		return raw
+	}
+
+	during := call()
+	finish()
+	late := call()
+
+	assert.Equal(t, 1, during.Releases())
+	assert.Equal(t, 1, late.Releases())
+	assert.NoError(t, h.engine.Shutdown(h.ctx))
+	assert.Equal(t, []model.QuarantineReason(nil), h.quarantine.Recorded())
+}
+
 func TestEgressCandidateReleasesReportedResponse(t *testing.T) {
 	h := newHarness(t, time.Second)
 	raw := newRaw("candidate")

@@ -197,8 +197,8 @@ func (m *mirror) report(t *testing.T, base string, event report, requestID Optio
 	return post(t, base+"/events", string(body), requestID)
 }
 
-// handle reports the reference handling an event that the candidate's open stream receives,
-// and returns its run ID.
+// handle reports the reference handling an event, and returns its run ID.
+// The candidate's open stream receives the run when it is shadowed.
 func (m *mirror) handle(t *testing.T, eventType, payload string) engine.RequestID {
 	t.Helper()
 	status, body := m.report(t, m.reference, report{Kind: "handle", Type: eventType, Payload: json.RawMessage(payload)}, None[engine.RequestID]())
@@ -345,8 +345,11 @@ func TestHandleIsNotShadowed(t *testing.T) {
 			if test.stream {
 				m.receive(t)
 			}
-			status, body := m.report(t, m.reference, test.event, None[engine.RequestID]())
-			assert.Equal(t, http.StatusNoContent, status, body)
+			id := m.handle(t, test.event.Type, string(test.event.Payload))
+			// The run's trigger passes through unpaired, and its result ends the run.
+			assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "RecordAudit", tick, Some(id)))
+			assert.Equal(t, http.StatusNoContent, result(t, m.reference, id, `{}`))
+			assert.Equal(t, http.StatusNotFound, result(t, m.reference, id, `{}`))
 			m.assertNotQuarantined(t)
 		})
 	}
@@ -551,7 +554,6 @@ func TestMigrationState(t *testing.T) {
 		{ID: "verify-siret", Migrated: true, Settings: state.Settings{"types": {"VerifySiretWorker": {}}}},
 		{ID: "refresh-rates", Migrated: false, Settings: state.Settings{"types": {"RefreshRates": {}}}},
 	})
-	refresh := report{Kind: "handle", Type: "RefreshRates", Payload: json.RawMessage(tick)}
 	t.Run("MigratedTypeIsShadowed", func(t *testing.T) {
 		m := newMirror(t, nodes, runTimeout)
 		runs := m.receive(t)
@@ -561,9 +563,8 @@ func TestMigrationState(t *testing.T) {
 	t.Run("PendingTypeIsNotShadowed", func(t *testing.T) {
 		m := newMirror(t, nodes, runTimeout)
 		m.receive(t)
-		status, _ := m.report(t, m.reference, refresh, None[engine.RequestID]())
-		assert.Equal(t, http.StatusNoContent, status)
-		assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "RecordAudit", tick, None[engine.RequestID]()))
+		id := m.handle(t, "RefreshRates", tick)
+		assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "RecordAudit", tick, Some(id)))
 		m.assertNotQuarantined(t)
 		// The reference's events count even though the candidate gets none of them.
 		reference := func(route model.Route) map[model.Protocol]model.RouteRequests {
@@ -574,8 +575,7 @@ func TestMigrationState(t *testing.T) {
 	t.Run("UnlistedTypeQuarantines", func(t *testing.T) {
 		m := newMirror(t, Some([]state.KindNode{}), runTimeout)
 		m.receive(t)
-		status, _ := m.report(t, m.reference, refresh, None[engine.RequestID]())
-		assert.Equal(t, http.StatusNoContent, status)
+		m.handle(t, "RefreshRates", tick)
 		assert.Equal(t, model.QuarantineReason{
 			Kind:    model.QuarantineUnlisted,
 			Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: script.Protocol, Route: "RefreshRates"}),
