@@ -24,6 +24,7 @@ const route = model.Route("SELECT")
 type Normaliser struct {
 	runner   runner
 	rules    []rule
+	ignored  Ignored
 	fallback normaliser.Normaliser
 }
 
@@ -49,8 +50,9 @@ func New(scripts *comparison.Scripts, handle Handle, fallback normaliser.Normali
 		return patterns, nil
 	}
 	run := newRunner(scripts, handle)
+	declared := run.declared()
 	rules := []rule{}
-	for _, replacement := range run.replacements() {
+	for _, replacement := range declared.Replacements {
 		statements, err := read(replacement.Statements())
 		if err != nil {
 			return nil, errors.Wrapf(err, "read %s", replacement)
@@ -61,7 +63,16 @@ func New(scripts *comparison.Scripts, handle Handle, fallback normaliser.Normali
 		}
 		rules = append(rules, rule{replacement: replacement, statements: statements, sources: sources})
 	}
-	return &Normaliser{runner: run, rules: rules, fallback: fallback}, nil
+	ignored, err := newIgnored(declared.Ignored...)
+	if err != nil {
+		return nil, err
+	}
+	return &Normaliser{runner: run, rules: rules, ignored: ignored, fallback: fallback}, nil
+}
+
+// Ignored returns the statements that the reference may run outside any request.
+func (n *Normaliser) Ignored() Ignored {
+	return n.ignored
 }
 
 // NewSession starts a session with no default database.

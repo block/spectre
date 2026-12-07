@@ -12,6 +12,7 @@ import (
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
+	"github.com/block/spectre/internal/protocols/mysql/scripted"
 	"github.com/block/spectre/internal/protocols/mysql/session"
 )
 
@@ -26,6 +27,8 @@ type observer struct {
 	capability uint32
 	mu         sync.Mutex
 	session    normaliser.Session
+	// ignored are the statements that the reference may run outside any request.
+	ignored scripted.Ignored
 	// state is the connection's session, which only the connection's offers use, in order.
 	state *session.Session
 	// reading is the reply of the command sent, if it is being observed.
@@ -36,11 +39,20 @@ type observer struct {
 	held int
 }
 
-func newObserver(ctx context.Context, server *Server, normalising normaliser.Session, state *session.Session, capability uint32,
+// newObserver observes a reference connection whose statements the normaliser pairs, under the session state.
+func newObserver(ctx context.Context, server *Server, statements *scripted.Normaliser, state *session.Session, capability uint32,
 ) *observer {
 	return &observer{
-		ctx: ctx, server: server, capability: capability, session: normalising, state: state, framer: newFramer(),
+		ctx: ctx, server: server, capability: capability, session: statements.NewSession(), ignored: statements.Ignored(),
+		state: state, framer: newFramer(),
 		transactions: newReferenceTransactions(),
+	}
+}
+
+// loggedIn follows the database that the reference logged in with, which the database accepted as its default.
+func (o *observer) loggedIn(database string) {
+	if _, err := o.session.Reference(o.ctx, normaliser.UseDatabase{Name: database}, normaliser.OK{}); err != nil {
+		logger.FromContext(o.ctx).WarnContext(o.ctx, "Reference database is not followed", "error", err)
 	}
 }
 
@@ -237,7 +249,7 @@ func (o *observer) offered(command normaliser.Command, statement session.Stateme
 ) ([]scopedUnit, model.Route) {
 	route, pairs := normaliser.CommandRoute(command), false
 	requestID, units, conflict := o.transactions.scope(statement.Span, named, func(requestID Option[engine.RequestID]) []normaliser.Unit {
-		pairs = statement.Paired(requestID)
+		pairs = o.paired(command, statement, requestID)
 		units, err := o.session.Reference(o.ctx, command, reply)
 		if err != nil {
 			logger.FromContext(o.ctx).WarnContext(o.ctx, "Reference command is not offered", "event", logger.EventCorrelation, "reason", err)
@@ -297,7 +309,7 @@ func (o *observer) followCommands(text string, commands []normaliser.Command, na
 			case o.invalid(malformed, conflict, unsupportedRoute):
 			case statement.Kind == session.Unsupported:
 				o.server.unable(o.ctx, unsupportedRoute, statement.Unsupported)
-			case statement.Paired(requestID):
+			case o.paired(command, statement, requestID):
 				o.pairs(requestID, unsupportedRoute)
 			}
 			return normaliser.OK{}, nil
@@ -317,6 +329,12 @@ func (o *observer) invalid(malformed Option[error], conflict error, route model.
 		return true
 	}
 	return false
+}
+
+// paired reports whether a statement is paired, given the request it belongs to. Scripts may let
+// the reference run a statement outside any request, where it is not.
+func (o *observer) paired(command normaliser.Command, statement session.Statement, requestID Option[engine.RequestID]) bool {
+	return statement.Paired(requestID) && (requestID.Ok() || !o.ignored.Matches(command))
 }
 
 // pairs reports whether a paired statement names a request. One that names none quarantines

@@ -33,7 +33,7 @@ func (d *definition) members() (javascript.Members[Declarations, Callbacks], err
 	return javascript.Members[Declarations, Callbacks]{
 		Egress: Some[sobek.Value](mysql),
 		Declared: func() Declarations {
-			return Declarations{Replacements: slices.Clone(d.declared.Replacements)}
+			return Declarations{Replacements: slices.Clone(d.declared.Replacements), Ignored: slices.Clone(d.declared.Ignored)}
 		},
 		Instance: newCallbacks(d.callbacks),
 	}, nil
@@ -46,8 +46,8 @@ func (d *definition) defineMethod(object *sobek.Object, qualified, method string
 	}
 }
 
-// statement starts a statement replacement. One candidate statement combines the reference
-// statements it replaces; otherwise one reference statement is split.
+// statement starts a statement replacement. One candidate statement combines the reference statements
+// it replaces, or is ignored; otherwise one reference statement is split.
 func (d *definition) statement(combines bool) func(sobek.FunctionCall) sobek.Value {
 	method, owner := statementsMethod, "EgressMySQLStatements"
 	if combines {
@@ -70,6 +70,12 @@ func (d *definition) statement(combines bool) func(sobek.FunctionCall) sobek.Val
 			})
 			return replacement
 		})
+		if combines {
+			d.defineMethod(object, owner+"."+ignoreMethod, ignoreMethod, func(sobek.FunctionCall) sobek.Value {
+				d.declared.Ignored = append(d.declared.Ignored, statements[0])
+				return sobek.Undefined()
+			})
+		}
 		return object
 	}
 }

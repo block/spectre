@@ -19,9 +19,9 @@ func newRunner(scripts *comparison.Scripts, handle Handle) runner {
 	return runner{scripts: scripts, handle: handle}
 }
 
-// replacements returns the statement replacements that the scripts declared.
-func (r runner) replacements() []Replacement {
-	return r.handle.Declared(r.scripts.Program()).Replacements
+// declared returns what the scripts declared.
+func (r runner) declared() Declarations {
+	return r.handle.Declared(r.scripts.Program())
 }
 
 // run calls function with the callbacks of a fresh evaluator.

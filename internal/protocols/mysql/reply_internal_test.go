@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -16,6 +18,8 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"go.jetify.com/typeid"
 
+	"github.com/block/spectre/internal/comparison"
+	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/mysql/exact"
@@ -140,7 +144,7 @@ func TestLongPayloadsContinueInTheNextPacket(t *testing.T) {
 
 func TestRepliesBeyondTheBudgetQuarantineAndReturnIt(t *testing.T) {
 	server, budget := budgetedServer()
-	observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+	observer := newObserver(t.Context(), server, statementsOf(t, exact.New(), ""), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 	long := normaliser.Rows{Columns: items.Columns}
 	for range 20 {
 		long.Rows = append(long.Rows, items.Rows[0])
@@ -235,7 +239,7 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 	} {
 		t.Run(name, func(t *testing.T) {
 			server, budget := budgetedServer()
-			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			observer := newObserver(t.Context(), server, statementsOf(t, exact.New(), ""), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 			results := test.results
 			if len(results) == 0 {
 				results = []normaliser.Reply{items}
@@ -252,6 +256,54 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 				reason = Some(quarantine.Reason)
 			}
 			assert.Equal(t, test.expected, reason)
+			assert.True(t, budget.Reserve(budget.Limit()))
+		})
+	}
+}
+
+// Reference statements that scripts ignore are not paired outside any request, so they need no request
+// ID. With one, they are offered as usual.
+func TestIgnoredReferenceStatementsArePairedOnlyInRequests(t *testing.T) {
+	const named = " /* srid_01jx0000000000000000000000 */"
+	statements := statementsOf(t, exact.New(), `
+		egress.mysql.statement("SELECT id, sku FROM items WHERE id > ?").ignore();
+		egress.mysql.statement("CALL items_of(?)").ignore();
+	`)
+	inProcedure := normaliser.Rows{Columns: items.Columns}
+	for name, test := range map[string]struct {
+		text     string
+		results  []normaliser.Reply
+		offered  int
+		expected Option[model.QuarantineReason]
+	}{
+		"Ignored":          {text: "select id,  sku FROM items WHERE id > 7 /* boot */", expected: None[model.QuarantineReason]()},
+		"IgnoredInRequest": {text: "SELECT id, sku FROM items WHERE id > 7" + named, offered: 1, expected: None[model.QuarantineReason]()},
+		"IgnoredFollowed": {
+			text: "CALL items_of(7)", results: []normaliser.Reply{inProcedure, normaliser.OK{}}, expected: None[model.QuarantineReason](),
+		},
+		"Other": {
+			text:     "SELECT id, sku FROM items WHERE id < 7",
+			expected: Some(egressReason(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID")),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, budget := budgetedServer()
+			reference := &recordingAcceptor{}
+			server.reference = reference
+			observer := newObserver(t.Context(), server, statements, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			results := test.results
+			if len(results) == 0 {
+				results = []normaliser.Reply{items}
+			}
+
+			observer.sent(append([]byte{mysql.COM_QUERY}, test.text...), true)
+			receive(observer, resultsOf(results, outsideTransaction))
+			reason := None[model.QuarantineReason]()
+			if quarantine, ok := server.candidates.QuarantineStatus().Get(); ok {
+				reason = Some(quarantine.Reason)
+			}
+			assert.Equal(t, test.expected, reason)
+			assert.Equal(t, test.offered, len(reference.requests))
 			assert.True(t, budget.Reserve(budget.Limit()))
 		})
 	}
@@ -274,7 +326,7 @@ func TestReferenceChangesToTheServersDefaultsAreReadAgain(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			server, _ := budgetedServer()
 			server.facts = Some(upstreamFacts{version: "8.4.0", read: time.Now()})
-			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			observer := newObserver(t.Context(), server, statementsOf(t, exact.New(), ""), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 			observer.sent(append([]byte{mysql.COM_QUERY}, test.text...), true)
 			receive(observer, resultsOf([]normaliser.Reply{test.result}, outsideTransaction))
 			assert.Equal(t, test.forgotten, !server.facts.Ok())
@@ -321,7 +373,7 @@ func TestReferenceTransactionsPairByTheirRequest(t *testing.T) {
 			server, _ := budgetedServer()
 			reference := &recordingAcceptor{}
 			server.reference = reference
-			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			observer := newObserver(t.Context(), server, statementsOf(t, exact.New(), ""), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 
 			for index, statement := range test.statements {
 				observer.sent(append([]byte{mysql.COM_QUERY}, statement...), true)
@@ -370,7 +422,7 @@ func TestConnectionResetsEndTheTransactionsRequest(t *testing.T) {
 			server, _ := budgetedServer()
 			reference := &recordingAcceptor{}
 			server.reference = reference
-			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			observer := newObserver(t.Context(), server, statementsOf(t, exact.New(), ""), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 			named := " /* " + requestID.String() + " */"
 
 			observer.sent(append([]byte{mysql.COM_QUERY}, "BEGIN"+named...), true)
@@ -416,7 +468,7 @@ func TestStatementsOfACommandOfferTheirOwnResults(t *testing.T) {
 	const requestID = "srid_01jx0000000000000000000000"
 	failure := normaliser.Error{Code: 1146, State: "42S02", Message: "Table 'shop.missing' doesn't exist"}
 	server, _ := budgetedServer()
-	observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+	observer := newObserver(t.Context(), server, statementsOf(t, exact.New(), ""), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 	sent := sentCommand{
 		code: mysql.COM_QUERY,
 		text: "/* " + requestID + " */ SELECT id, sku FROM items; SET @mark = 1; SELECT id FROM missing; SELECT 1 FROM items",
@@ -474,7 +526,7 @@ func egressReason(kind model.QuarantineKind, route model.Route, detail string) m
 
 func TestRepliesBeingReadHoldTheBudgetUntilTheConnectionEnds(t *testing.T) {
 	server, budget := budgetedServer()
-	observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+	observer := newObserver(t.Context(), server, statementsOf(t, exact.New(), ""), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 	packets := packetsOf(items, 0, true)
 
 	observer.sent(append([]byte{mysql.COM_QUERY}, "SELECT id, sku FROM items"...), true)
@@ -488,12 +540,36 @@ func TestRepliesBeingReadHoldTheBudgetUntilTheConnectionEnds(t *testing.T) {
 // gives back what it held of the budget.
 func TestRepliesThatAreNotOfferedReturnTheBudget(t *testing.T) {
 	server, budget := budgetedServer()
-	observer := newObserver(t.Context(), server, failingSession{}, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+	observer := newObserver(t.Context(), server, statementsOf(t, sessionsOf{failingSession{}}, ""), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 
 	observer.sent(append([]byte{mysql.COM_QUERY}, "SELECT id, sku FROM items"...), true)
 	receive(observer, packetsOf(items, 0, true))
 
 	assert.True(t, budget.Reserve(budget.Limit()))
+}
+
+// statementsOf loads one script's MySQL declarations into a normaliser that pairs other statements by fallback.
+func statementsOf(t *testing.T, fallback normaliser.Normaliser, script string) *scripted.Normaliser {
+	t.Helper()
+	config := comparison.NewConfig()
+	config.ScriptsDir, config.Schema.SchemaDir = t.TempDir(), t.TempDir()
+	source := `import { egress } from "spectre";` + script
+	assert.NoError(t, os.WriteFile(filepath.Join(config.ScriptsDir, "mysql.ts"), []byte(source), 0o600))
+	binding, handle := scripted.NewBinding()
+	loaded, err := comparison.New(t.Context(), config, []javascript.Binding{binding})
+	assert.NoError(t, err)
+	statements, err := scripted.New(loaded, handle, fallback)
+	assert.NoError(t, err)
+	return statements
+}
+
+// sessionsOf is a normaliser whose every session is the one session.
+type sessionsOf struct {
+	session normaliser.Session
+}
+
+func (s sessionsOf) NewSession() normaliser.Session { //nolint:ireturn // Sessions are the contract's interface.
+	return s.session
 }
 
 // failingSession cannot offer any reference reply.

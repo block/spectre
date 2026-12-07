@@ -144,6 +144,26 @@ func TestMySQLReferenceStatementWithoutARequestIDQuarantines(t *testing.T) {
 	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID"))
 }
 
+// A script lets the reference run a statement outside any request, as services do while they start.
+// Without a request ID, it is not paired; with one, it pairs as usual.
+func TestMySQLIgnoredReferenceStatementsOutsideRequestsAreNotPaired(t *testing.T) {
+	m := startOrdersMirror(t, it.Scripts(`
+		import { egress } from "spectre";
+
+		egress.mysql.statement("SELECT id, sku, quantity FROM items WHERE order_id = ? ORDER BY id").ignore();
+	`))
+
+	items, err := selectItemsOf(t.Context(), m.MySQL().Reference, func(statement string) string { return statement }, 7)
+	assert.NoError(t, err)
+	assert.Equal(t, []item{{ID: 1, SKU: Some("apple"), Quantity: 2}, {ID: 2, Quantity: 1}}, items)
+	expected, err := selectItemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest, 9)
+	assert.NoError(t, err)
+	actual, err := selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 9)
+	assert.NoError(t, err)
+	assert.Equal(t, expected, actual)
+	m.ExpectCalls(it.Calls{})
+}
+
 // A service is migrated one route at a time, so a request to a route not migrated yet reaches only the
 // reference. Its statements carry the ID ingress gave it, so they pass through without quarantining.
 func TestMySQLStatementsOfUnmirroredRequestsPassThrough(t *testing.T) {
