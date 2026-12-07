@@ -14,8 +14,8 @@ github.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXl
 github.com/klauspost/compress v1.20.5/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/klauspost/cpuid/v2 v2.4.0 h1:S6Hrbc7+ywsr0r+RLapfGBHfyefhCTwEh3A0tV913Dw=
 github.com/klauspost/cpuid/v2 v2.4.0/go.mod h1:19jmZ9mjzoF//ddRSUsv0zfBTJWh3QJh9FNxZTMrGxU=
-github.com/microsoft/TypeScript/tsc v0.0.0-20261126203707-6327ae16673f h1:fRgPX2E/1deTnhYFv/+xt/MuY/IEMnZomJD5dIzQVus=
-github.com/microsoft/TypeScript/tsc v0.0.0-20261126203707-6327ae16673f/go.mod h1:hW3RlGP1ivsxVZQmpU6AIw8Mt3vT2nveCgRI2pGznMk=
+github.com/microsoft/TypeScript/tsc v0.0.0-20261205001300-7141cc0b494f h1:Encs3UO3pBDjYPT21HQUGkRc6LRWJp3CJ7rXVeC9yGY=
+github.com/microsoft/TypeScript/tsc v0.0.0-20261205001300-7141cc0b494f/go.mod h1:hW3RlGP1ivsxVZQmpU6AIw8Mt3vT2nveCgRI2pGznMk=
 github.com/peter-evans/patience v0.3.0 h1:rX0JdJeepqdQl1Sk9c9uvorjYYzL2TfgLX1adqYm9cA=
 github.com/peter-evans/patience v0.3.0/go.mod h1:Kmxu5sY1NmBLFSStvXjX1wS9mIv7wMcP/ubucyMOAu0=
 github.com/zeebo/assert v1.3.0 h1:g7C04CbJuIDKNPFHmsk4hwZDO5O+kntRxzaUoNXj+IQ=
