@@ -12,6 +12,7 @@ import (
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
+	"github.com/block/spectre/internal/protocols/mysql/scripted"
 	"github.com/block/spectre/internal/protocols/mysql/session"
 )
 
@@ -26,6 +27,8 @@ type observer struct {
 	capability uint32
 	mu         sync.Mutex
 	session    normaliser.Session
+	// ignored are the statements that the reference may run outside any request.
+	ignored scripted.Ignored
 	// state is the connection's session, which only the connection's offers use, in order.
 	state *session.Session
 	// reading is the reply of the command sent, if it is being observed.
@@ -36,10 +39,11 @@ type observer struct {
 	held int
 }
 
-func newObserver(ctx context.Context, server *Server, normalising normaliser.Session, state *session.Session, capability uint32,
+func newObserver(ctx context.Context, server *Server, normalising normaliser.Session, ignored scripted.Ignored, state *session.Session,
+	capability uint32,
 ) *observer {
 	return &observer{
-		ctx: ctx, server: server, capability: capability, session: normalising, state: state, framer: newFramer(),
+		ctx: ctx, server: server, capability: capability, session: normalising, ignored: ignored, state: state, framer: newFramer(),
 		transactions: newReferenceTransactions(),
 	}
 }
@@ -322,7 +326,7 @@ func (o *observer) invalid(malformed Option[error], conflict error, route model.
 // paired reports whether a statement is paired, given the request it belongs to. Scripts may let
 // the reference run a statement outside any request, where it is not.
 func (o *observer) paired(command normaliser.Command, statement session.Statement, requestID Option[engine.RequestID]) bool {
-	return statement.Paired(requestID) && (requestID.Ok() || !o.server.ignores(command))
+	return statement.Paired(requestID) && (requestID.Ok() || !o.ignored.Matches(command))
 }
 
 // pairs reports whether a paired statement names a request. One that names none quarantines

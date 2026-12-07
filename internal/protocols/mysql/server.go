@@ -60,10 +60,8 @@ type Server struct {
 	reference  engine.Acceptor
 	candidate  engine.Acceptor
 	budget     *proxy.Budget
-	normaliser normaliser.Normaliser
-	// ignored are the statements that the reference may run outside any request.
-	ignored scripted.Ignored
-	parser  *normaliser.Parser
+	normaliser *scripted.Normaliser
+	parser     *normaliser.Parser
 	// schema types the pairings egress hashes.
 	schema *schema.Schema
 	// facts are what the proxy last read from the database, until they expire or are forgotten.
@@ -104,15 +102,9 @@ func New(config Config, handle scripted.Handle, runtime protocols.Runtime, side 
 		candidate:    side.Candidate,
 		budget:       proxy.NewBudget(config.SavedRepliesBytes),
 		normaliser:   statements,
-		ignored:      statements.Ignored(),
 		parser:       parser,
 		schema:       runtime.Schema,
 	}, nil
-}
-
-// ignores reports whether scripts let the reference run a command outside any request.
-func (s *Server) ignores(command normaliser.Command) bool {
-	return s.ignored.Matches(command)
 }
 
 // Serve accepts reference and candidate connections until the context is cancelled,
@@ -205,7 +197,7 @@ func (s *Server) serveReference(ctx context.Context, conn net.Conn) {
 		}
 	}
 	state := session.New(facts.defaults, asked.collation, database)
-	relay(ctx, s.threads, newObserver(ctx, s, normalising, state, asked.capability), conn, from, upstream.Conn.Conn)
+	relay(ctx, s.threads, newObserver(ctx, s, normalising, s.normaliser.Ignored(), state, asked.capability), conn, from, upstream.Conn.Conn)
 }
 
 // refusedConnection is the error a reference gets when the proxy cannot connect it:

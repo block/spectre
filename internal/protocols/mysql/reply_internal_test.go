@@ -140,7 +140,7 @@ func TestLongPayloadsContinueInTheNextPacket(t *testing.T) {
 
 func TestRepliesBeyondTheBudgetQuarantineAndReturnIt(t *testing.T) {
 	server, budget := budgetedServer()
-	observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+	observer := newObserver(t.Context(), server, exact.New().NewSession(), scripted.Ignored{}, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 	long := normaliser.Rows{Columns: items.Columns}
 	for range 20 {
 		long.Rows = append(long.Rows, items.Rows[0])
@@ -235,7 +235,7 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 	} {
 		t.Run(name, func(t *testing.T) {
 			server, budget := budgetedServer()
-			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			observer := newObserver(t.Context(), server, exact.New().NewSession(), scripted.Ignored{}, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 			results := test.results
 			if len(results) == 0 {
 				results = []normaliser.Reply{items}
@@ -283,8 +283,8 @@ func TestIgnoredReferenceStatementsArePairedOnlyInRequests(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			server, budget := budgetedServer()
 			reference := &recordingAcceptor{}
-			server.reference, server.ignored = reference, ignored
-			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			server.reference = reference
+			observer := newObserver(t.Context(), server, exact.New().NewSession(), ignored, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 			results := test.results
 			if len(results) == 0 {
 				results = []normaliser.Reply{items}
@@ -320,7 +320,7 @@ func TestReferenceChangesToTheServersDefaultsAreReadAgain(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			server, _ := budgetedServer()
 			server.facts = Some(upstreamFacts{version: "8.4.0", read: time.Now()})
-			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			observer := newObserver(t.Context(), server, exact.New().NewSession(), scripted.Ignored{}, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 			observer.sent(append([]byte{mysql.COM_QUERY}, test.text...), true)
 			receive(observer, resultsOf([]normaliser.Reply{test.result}, outsideTransaction))
 			assert.Equal(t, test.forgotten, !server.facts.Ok())
@@ -367,7 +367,7 @@ func TestReferenceTransactionsPairByTheirRequest(t *testing.T) {
 			server, _ := budgetedServer()
 			reference := &recordingAcceptor{}
 			server.reference = reference
-			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			observer := newObserver(t.Context(), server, exact.New().NewSession(), scripted.Ignored{}, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 
 			for index, statement := range test.statements {
 				observer.sent(append([]byte{mysql.COM_QUERY}, statement...), true)
@@ -416,7 +416,7 @@ func TestConnectionResetsEndTheTransactionsRequest(t *testing.T) {
 			server, _ := budgetedServer()
 			reference := &recordingAcceptor{}
 			server.reference = reference
-			observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			observer := newObserver(t.Context(), server, exact.New().NewSession(), scripted.Ignored{}, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 			named := " /* " + requestID.String() + " */"
 
 			observer.sent(append([]byte{mysql.COM_QUERY}, "BEGIN"+named...), true)
@@ -462,7 +462,7 @@ func TestStatementsOfACommandOfferTheirOwnResults(t *testing.T) {
 	const requestID = "srid_01jx0000000000000000000000"
 	failure := normaliser.Error{Code: 1146, State: "42S02", Message: "Table 'shop.missing' doesn't exist"}
 	server, _ := budgetedServer()
-	observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+	observer := newObserver(t.Context(), server, exact.New().NewSession(), scripted.Ignored{}, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 	sent := sentCommand{
 		code: mysql.COM_QUERY,
 		text: "/* " + requestID + " */ SELECT id, sku FROM items; SET @mark = 1; SELECT id FROM missing; SELECT 1 FROM items",
@@ -520,7 +520,7 @@ func egressReason(kind model.QuarantineKind, route model.Route, detail string) m
 
 func TestRepliesBeingReadHoldTheBudgetUntilTheConnectionEnds(t *testing.T) {
 	server, budget := budgetedServer()
-	observer := newObserver(t.Context(), server, exact.New().NewSession(), testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+	observer := newObserver(t.Context(), server, exact.New().NewSession(), scripted.Ignored{}, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 	packets := packetsOf(items, 0, true)
 
 	observer.sent(append([]byte{mysql.COM_QUERY}, "SELECT id, sku FROM items"...), true)
@@ -534,7 +534,7 @@ func TestRepliesBeingReadHoldTheBudgetUntilTheConnectionEnds(t *testing.T) {
 // gives back what it held of the budget.
 func TestRepliesThatAreNotOfferedReturnTheBudget(t *testing.T) {
 	server, budget := budgetedServer()
-	observer := newObserver(t.Context(), server, failingSession{}, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+	observer := newObserver(t.Context(), server, failingSession{}, scripted.Ignored{}, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
 
 	observer.sent(append([]byte{mysql.COM_QUERY}, "SELECT id, sku FROM items"...), true)
 	receive(observer, packetsOf(items, 0, true))
