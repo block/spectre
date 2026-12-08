@@ -1,6 +1,6 @@
 //go:build linux
 
-package sandbox
+package landlock
 
 import (
 	"fmt"
@@ -19,7 +19,7 @@ func TestRestrictScopesAbstractSockets(t *testing.T) {
 	if err != nil || version < scopedABI {
 		t.Skipf("the kernel cannot scope abstract unix sockets: ABI %d, %v", version, err)
 	}
-	abstract := fmt.Sprintf("@spectre-sandbox-test-%d", os.Getpid())
+	abstract := fmt.Sprintf("@spectre-landlock-test-%d", os.Getpid())
 	path := filepath.Join(t.TempDir(), "path.sock")
 	for _, address := range []string{abstract, path} {
 		listener, err := net.Listen("unix", address)

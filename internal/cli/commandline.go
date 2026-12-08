@@ -11,10 +11,10 @@ import (
 	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/contain"
 	"github.com/block/spectre/internal/descriptors"
+	"github.com/block/spectre/internal/landlock"
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/protocols"
 	"github.com/block/spectre/internal/proxies"
-	"github.com/block/spectre/internal/sandbox"
 	"github.com/block/spectre/internal/scaffold"
 	"github.com/block/spectre/internal/server"
 )
@@ -27,15 +27,15 @@ type CommandLine struct {
 	// A deployment's own SPECTRE_VERSION must not make every command exit.
 	Version kong.VersionFlag `env:"-" help:"Print the version and exit."`
 
-	Proxy   proxyCommand   `cmd:"" help:"Run the embedded proxies in front of a candidate and a reference that run elsewhere, such as in other containers of the same pod."`
-	Contain containCommand `cmd:"" help:"Reject a user's IPv4 and IPv6 traffic, such as a candidate's in its own container, so it reaches dependencies only through unix sockets and redirected ports. Needs Linux, root and NET_ADMIN."`
-	Sandbox sandboxCommand `cmd:"" help:"Run a command that cannot connect to abstract unix sockets, such as a candidate's in its own container, so it reaches no sidecar it is not given a socket path for. Needs Linux 6.12 or later with Landlock."`
-	Serve   serveCommand   `cmd:"" help:"Run the SPECTRE server, which mirrors stream their states to. It serves a web page of them at its address."`
-	Gen     genCommand     `cmd:"" help:"Generate TypeScript schema declarations and the script API."`
-	Status  statusCommand  `cmd:"" help:"List the mirrors reporting to the SPECTRE server and the divergences they reported, or clear divergences."`
-	State   stateCommand   `cmd:"" help:"Describe a service's migration state."`
-	Next    nextCommand    `cmd:"" help:"List the nodes to migrate next: one ingress node and the pending nodes it needs."`
-	Done    doneCommand    `cmd:"" help:"Mark migrated nodes in the migration state, which must stay valid."`
+	Proxy    proxyCommand    `cmd:"" help:"Run the embedded proxies in front of a candidate and a reference that run elsewhere, such as in other containers of the same pod."`
+	Contain  containCommand  `cmd:"" help:"Reject a user's IPv4 and IPv6 traffic, such as a candidate's in its own container, so it reaches dependencies only through unix sockets and redirected ports. Needs Linux, root and NET_ADMIN."`
+	Landlock landlockCommand `cmd:"" help:"Run a command that cannot connect to abstract unix sockets, such as a candidate's in its own container, so it reaches no sidecar it is not given a socket path for. Needs Linux 6.12 or later with Landlock."`
+	Serve    serveCommand    `cmd:"" help:"Run the SPECTRE server, which mirrors stream their states to. It serves a web page of them at its address."`
+	Gen      genCommand      `cmd:"" help:"Generate TypeScript schema declarations and the script API."`
+	Status   statusCommand   `cmd:"" help:"List the mirrors reporting to the SPECTRE server and the divergences they reported, or clear divergences."`
+	State    stateCommand    `cmd:"" help:"Describe a service's migration state."`
+	Next     nextCommand     `cmd:"" help:"List the nodes to migrate next: one ingress node and the pending nodes it needs."`
+	Done     doneCommand     `cmd:"" help:"Mark migrated nodes in the migration state, which must stay valid."`
 
 	Init initCommand `cmd:"" help:"Set a service checkout up for a SPECTRE migration from a template."`
 }
@@ -92,13 +92,13 @@ func (c *containCommand) Run(ctx context.Context) error {
 	return errors.WithStack(contain.Apply(ctx, c.Contain))
 }
 
-// sandboxCommand runs a command scoped out of abstract unix sockets.
-type sandboxCommand struct {
-	Sandbox sandbox.Config `embed:""`
+// landlockCommand runs a command scoped out of abstract unix sockets.
+type landlockCommand struct {
+	Landlock landlock.Config `embed:""`
 }
 
-func (c *sandboxCommand) Run(ctx context.Context) error {
-	return errors.WithStack(sandbox.Exec(ctx, c.Sandbox))
+func (c *landlockCommand) Run(ctx context.Context) error {
+	return errors.WithStack(landlock.Exec(ctx, c.Landlock))
 }
 
 // genCommand groups the schema declaration generators.

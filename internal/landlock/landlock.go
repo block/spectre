@@ -1,7 +1,7 @@
-// Package sandbox runs a command that cannot reach abstract unix sockets, such as
+// Package landlock runs a command that cannot reach abstract unix sockets, such as
 // a service mesh's or a metrics sidecar's, so a candidate sends requests and
 // metrics only to the unix sockets on paths it is given.
-package sandbox
+package landlock
 
 import (
 	"context"

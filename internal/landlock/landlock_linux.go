@@ -1,6 +1,6 @@
 //go:build linux
 
-package sandbox
+package landlock
 
 import (
 	"os"

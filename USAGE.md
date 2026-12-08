@@ -27,7 +27,7 @@ restarts, and reports why to the server.
 | `spectre init` | Set a service checkout up for a migration from a template. |
 | `spectre proxy` | Run the proxies in front of services that run elsewhere. |
 | `spectre contain` | Block a candidate container's IP traffic, and redirect connections to local ports. |
-| `spectre sandbox` | Run a candidate container's command without access to abstract unix sockets. |
+| `spectre landlock` | Run a candidate container's command without access to abstract unix sockets. |
 | `spectre serve` | Run the SPECTRE server. |
 | `spectre status` | List mirrors and divergences, or clear divergences. |
 | `spectre state` | Describe and validate a migration state file. |
@@ -203,7 +203,7 @@ container in the pod can connect to them. A candidate that ignores a socket
 path it is given, and falls back to its default, sends requests or metrics
 straight to the sidecar as if it were the reference.
 
-Start the candidate's command with `spectre sandbox --` so it cannot connect
+Start the candidate's command with `spectre landlock --` so it cannot connect
 to any abstract unix socket. Sockets on paths, such as its ingress, egress and
 StatsD sockets, still work, and every process the command starts inherits the
 restriction. It needs neither root nor capabilities. It refuses to run on a
@@ -224,7 +224,7 @@ initContainers:
 containers:
   - name: candidate
     image: CANDIDATE_IMAGE
-    command: [/spectre/bin/spectre, sandbox, --, ./bin/launch]
+    command: [/spectre/bin/spectre, landlock, --, ./bin/launch]
     volumeMounts:
       - { name: spectre-bin, mountPath: /spectre/bin, readOnly: true }
 ```
