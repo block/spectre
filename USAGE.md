@@ -27,6 +27,7 @@ restarts, and reports why to the server.
 | `spectre init` | Set a service checkout up for a migration from a template. |
 | `spectre proxy` | Run the proxies in front of services that run elsewhere. |
 | `spectre contain` | Block a candidate container's IP traffic, and redirect connections to local ports. |
+| `spectre sandbox` | Run a candidate container's command without access to abstract unix sockets. |
 | `spectre serve` | Run the SPECTRE server. |
 | `spectre status` | List mirrors and divergences, or clear divergences. |
 | `spectre state` | Describe and validate a migration state file. |
@@ -193,6 +194,40 @@ other address rewriting in the pod, such as a service mesh's, so a redirected
 connection never reaches it. Run the proxy as a user that no redirect names,
 or its own connections to the database are redirected back to it. Redirecting
 uid 0 is refused.
+
+### Keeping a candidate off the sidecars' sockets
+
+`spectre contain` leaves unix sockets alone, and sidecars such as Envoy and
+Veneur listen on abstract unix sockets, which have no file permissions, so any
+container in the pod can connect to them. A candidate that ignores a socket
+path it is given, and falls back to its default, sends requests or metrics
+straight to the sidecar as if it were the reference.
+
+Start the candidate's command with `spectre sandbox --` so it cannot connect
+to any abstract unix socket. Sockets on paths, such as its ingress, egress and
+StatsD sockets, still work, and every process the command starts inherits the
+restriction. It needs neither root nor capabilities. It refuses to run on a
+kernel without Landlock's abstract unix socket scope (Linux 6.12 or later)
+instead of running the command unrestricted.
+
+The candidate's image need not contain `spectre`. Copy the binary, which is
+static, from the SPECTRE image into an `emptyDir` in an init container, and
+mount it into the candidate:
+
+```yaml
+initContainers:
+  - name: spectre-bin
+    image: SPECTRE_IMAGE
+    command: [cp, /usr/local/bin/spectre, /spectre/bin/]
+    volumeMounts:
+      - { name: spectre-bin, mountPath: /spectre/bin }
+containers:
+  - name: candidate
+    image: CANDIDATE_IMAGE
+    command: [/spectre/bin/spectre, sandbox, --, ./bin/launch]
+    volumeMounts:
+      - { name: spectre-bin, mountPath: /spectre/bin, readOnly: true }
+```
 
 ## What a mirror does
 
