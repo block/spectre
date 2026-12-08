@@ -522,7 +522,11 @@ func (s *Server) offer(ctx context.Context, units []scopedUnit) {
 			return
 		}
 		saved.name(unit.names)
-		decision, err := s.reference.ProcessRequest(ctx, Some(requestID), unit.Route, None[string](), s.request(unit.pairing))
+		unitCtx := ctx
+		if unit.optional {
+			unitCtx = engine.WithOptionalRequest(ctx)
+		}
+		decision, err := s.reference.ProcessRequest(unitCtx, Some(requestID), unit.Route, None[string](), s.request(unit.pairing))
 		forward, ok := decision.(engine.DecisionForward)
 		if err != nil || !ok {
 			saved.Release()

@@ -51,6 +51,25 @@ type RequestCounter interface {
 	CountRequest(direction model.Direction, side model.Side, protocol model.Protocol, route model.Route)
 }
 
+// WithOptionalRequest returns a child context that marks the reference request it is given to
+// an egress acceptor as one the candidate may leave out, whatever its route.
+func WithOptionalRequest(ctx context.Context) context.Context {
+	return context.WithValue(ctx, newOptionalKey(), true)
+}
+
+// OptionalRequest reports whether ctx marks its request as one the candidate may leave out.
+func OptionalRequest(ctx context.Context) bool {
+	optional, _ := ctx.Value(newOptionalKey()).(bool)
+	return optional
+}
+
+// Values of this private type compare equal, so context lookups need no global key.
+type optionalKey struct{}
+
+func newOptionalKey() optionalKey {
+	return optionalKey{}
+}
+
 // Raw is a server's own record of a response, which an intercept replays.
 // Release frees it, and must be safe to call more than once.
 type Raw interface {

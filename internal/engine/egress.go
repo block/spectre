@@ -177,7 +177,7 @@ func (q *egressQueue) forward(ctx context.Context, requestID Option[RequestID], 
 	q.arrivals++
 	declared := endpoint{protocol, string(route)}
 	_, source := q.sourceResponses[declared]
-	pending := newEgressExchange(q.arrivals, protocol, route, source, q.optional[declared])
+	pending := newEgressExchange(q.arrivals, protocol, route, source, q.optional[declared] || OptionalRequest(ctx))
 	q.exchanges[exchange] = pending
 	q.startHashing()
 	q.mu.Unlock()

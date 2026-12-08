@@ -204,3 +204,41 @@ func TestTransactionsThatNameAnotherRequestFail(t *testing.T) {
 		})
 	}
 }
+
+// An optional statement that leads a reference transaction pairs as a first statement but names no transaction,
+// so the candidate's transaction pairs with the reference's whether or not it runs the statement.
+func TestOptionalStatementsLeadingATransactionNameNothing(t *testing.T) {
+	lookup := normaliser.Key{Database: "app", Statement: "SHOW FULL FIELDS FROM items"}
+	read := normaliser.Key{Database: "app", Statement: "SELECT id FROM items"}
+	write := normaliser.Key{Database: "app", Statement: "UPDATE items SET sku = ?"}
+	inside := session.Span{Transaction: Some(session.Transaction(1))}
+	reference := newReferenceTransactions()
+	scoped := map[string]scopedUnit{}
+	for _, statement := range []struct {
+		key      normaliser.Key
+		optional bool
+	}{{lookup, true}, {read, false}, {write, false}} {
+		_, units, err := reference.scope(inside, None[engine.RequestID](), statement.optional, func(Option[engine.RequestID]) []normaliser.Unit {
+			return []normaliser.Unit{{Key: statement.key}}
+		})
+		assert.NoError(t, err)
+		scoped[statement.key.Statement] = units[0]
+	}
+	assert.True(t, scoped[lookup.Statement].optional)
+	assert.False(t, scoped[lookup.Statement].names.Ok())
+
+	for name, keys := range map[string][]normaliser.Key{
+		"LeavesItOut": {read, write},
+		"RunsIt":      {lookup, read, write},
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := newCandidateTransactions()
+			for _, key := range keys {
+				assert.NoError(t, candidate.next(inside, None[engine.RequestID]()))
+				unit := scoped[key.Statement]
+				assert.Equal(t, unit.pairing, candidate.key(key))
+				candidate.claimed(unit.names)
+			}
+		})
+	}
+}

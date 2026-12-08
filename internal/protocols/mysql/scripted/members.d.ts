@@ -21,11 +21,13 @@ declare module "spectre" {
     /** Starts a replacement by candidate statements, each answered from the one reference statement they replace. */
     statements<T extends object[] = Row[]>(...statements: NoInfer<Statements<T>>): EgressMySQLStatements<T>;
   }
-  /** Names the reference's statements that one candidate statement replaces, or ignores the statement. */
+  /** Names the reference's statements that one candidate statement replaces, ignores the statement, or leaves it out. */
   export interface EgressMySQLStatement<R extends object> {
     replaces<T extends object[] = Row[]>(...statements: NoInfer<Statements<T>>): EgressMySQLCombination<R, T>;
     /** Lets the reference run the statement outside any request: one with no request ID is not paired. */
     ignore(): void;
+    /** Lets the candidate leave the statement out: a reference statement that no candidate statement claims expires without quarantine. */
+    optional(): void;
   }
   /** Names the one reference statement that the candidate's statements replace. */
   export interface EgressMySQLStatements<T extends object[]> {
