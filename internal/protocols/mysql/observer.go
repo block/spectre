@@ -249,8 +249,8 @@ func (o *observer) statementUnits(command normaliser.Command, reply normaliser.R
 func (o *observer) offered(command normaliser.Command, statement session.Statement, reply normaliser.Reply,
 	named Option[engine.RequestID], malformed Option[error],
 ) ([]scopedUnit, model.Route) {
-	route, pairs := normaliser.CommandRoute(command), false
-	requestID, units, conflict := o.transactions.scope(statement.Span, named, func(requestID Option[engine.RequestID]) []normaliser.Unit {
+	route, pairs, optional := normaliser.CommandRoute(command), false, o.optional.Matches(command)
+	requestID, units, conflict := o.transactions.scope(statement.Span, named, optional, func(requestID Option[engine.RequestID]) []normaliser.Unit {
 		pairs = o.paired(command, statement, requestID)
 		units, err := o.session.Reference(o.ctx, command, reply)
 		if err != nil {
@@ -282,10 +282,8 @@ func (o *observer) offered(command normaliser.Command, statement session.Stateme
 	case !o.pairs(requestID, route):
 		return nil, route
 	}
-	optional := o.optional.Matches(command)
 	for index := range units {
 		units[index].Route, units[index].pairing = pairedBy(statement, units[index].Route, units[index].pairing)
-		units[index].optional = optional
 	}
 	return units, route
 }
