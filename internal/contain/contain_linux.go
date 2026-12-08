@@ -27,7 +27,7 @@ func install(config Config) error {
 	conn.DelTable(table)
 	conn.AddTable(table)
 	accept := nftables.ChainPolicyAccept
-	if len(config.Redirects) > 0 || len(config.Resolvers) > 0 {
+	if len(config.Redirects) > 0 || len(config.DNSRedirects) > 0 {
 		// Running before the other destination NAT chains, such as a service mesh's,
 		// means a redirected connection is rewritten by no other rule.
 		redirect := conn.AddChain(&nftables.Chain{
@@ -56,16 +56,16 @@ func install(config Config) error {
 	return errors.Wrap(conn.Flush(), "install packet filter rules")
 }
 
-// redirectRules send each redirect's TCP connections, and each resolver's UDP and TCP
+// redirectRules send each redirect's TCP connections, and each DNS redirect's UDP and TCP
 // DNS queries, to their loopback ports.
 func redirectRules(config Config) [][]expr.Any {
 	rules := [][]expr.Any{}
 	for _, redirect := range config.Redirects {
 		rules = append(rules, redirectTo(toPort(redirect.UID, unix.IPPROTO_TCP, redirect.Port), redirect.LocalPort))
 	}
-	for _, resolver := range config.Resolvers {
+	for _, redirect := range config.DNSRedirects {
 		for _, protocol := range dnsProtocols() {
-			rules = append(rules, redirectTo(toPort(resolver.UID, protocol, dnsPort), resolver.LocalPort))
+			rules = append(rules, redirectTo(toPort(redirect.UID, protocol, dnsPort), redirect.LocalPort))
 		}
 	}
 	return rules
@@ -111,12 +111,12 @@ func rules(config Config) [][]expr.Any {
 			accepted = append(accepted, rewritten(unix.IPPROTO_TCP, redirect.LocalPort))
 		}
 	}
-	for _, resolver := range config.Resolvers {
-		if resolver.UID != config.CandidateUID {
+	for _, redirect := range config.DNSRedirects {
+		if redirect.UID != config.CandidateUID {
 			continue
 		}
 		for _, protocol := range dnsProtocols() {
-			accepted = append(accepted, rewritten(protocol, resolver.LocalPort))
+			accepted = append(accepted, rewritten(protocol, redirect.LocalPort))
 		}
 	}
 	return append(accepted,

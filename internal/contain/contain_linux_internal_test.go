@@ -66,7 +66,7 @@ func TestRedirectReachesTheLocalPort(t *testing.T) {
 	assert.True(t, accepted)
 }
 
-func TestResolverReachesTheLocalPort(t *testing.T) {
+func TestDNSRedirectReachesTheLocalPort(t *testing.T) {
 	// The test runs as root, which only a direct install, not a validated config, may redirect.
 	query := []byte("query")
 	received := inNetworkNamespace(t, func() ([]byte, error) {
@@ -76,7 +76,7 @@ func TestResolverReachesTheLocalPort(t *testing.T) {
 		}
 		defer listener.Close()
 		local := uint16(listener.LocalAddr().(*net.UDPAddr).Port) //nolint:forcetypeassert,gosec // A UDP listener's port.
-		if err := install(Config{CandidateUID: 1002, Resolvers: []Resolver{{UID: 0, LocalPort: local}}}); err != nil {
+		if err := install(Config{CandidateUID: 1002, DNSRedirects: []DNSRedirect{{UID: 0, LocalPort: local}}}); err != nil {
 			return nil, err
 		}
 		conn, err := net.Dial("udp", "127.0.0.53:53")

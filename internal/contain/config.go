@@ -21,8 +21,8 @@ type Config struct {
 	CandidateUID uint32 `name:"candidate-uid" required:"" placeholder:"UID" help:"User ID whose IPv4 and IPv6 traffic is rejected, such as the candidate container's. Only replies on connections opened to it, and its redirected connections, still pass; unix sockets are unaffected."`
 	// Redirects send connections that would leave the pod to local listeners instead.
 	Redirects []Redirect `name:"redirect" placeholder:"UID:PORT=LOCAL_PORT" help:"Send user UID's TCP connections to PORT on any address to LOCAL_PORT on loopback instead, such as the reference's and candidate's MySQL connections to the SPECTRE proxy. Repeat it for each user and port."`
-	// Resolvers send users' DNS queries to local listeners instead of the pod's name servers.
-	Resolvers []Resolver `name:"resolver" placeholder:"UID=LOCAL_PORT" help:"Send user UID's DNS queries, over UDP and TCP to port 53 on any address, to LOCAL_PORT on loopback instead, such as the candidate's to the SPECTRE proxy's --candidate-dns-listen. Repeat it for each user."`
+	// DNSRedirects send users' DNS queries to local listeners instead of the pod's name servers.
+	DNSRedirects []DNSRedirect `name:"redirect-dns" placeholder:"UID=LOCAL_PORT" help:"Send user UID's DNS queries, over UDP and TCP to port 53 on any address, to LOCAL_PORT on loopback instead, such as the candidate's to the SPECTRE proxy's --candidate-dns-listen. Repeat it for each user."`
 }
 
 // Redirect sends one user's TCP connections to a port to a loopback port instead.
@@ -66,8 +66,8 @@ func (r Redirect) String() string {
 	return fmt.Sprintf("%d:%d=%d", r.UID, r.Port, r.LocalPort)
 }
 
-// Resolver sends one user's DNS queries to a loopback port instead.
-type Resolver struct {
+// DNSRedirect sends one user's DNS queries to a loopback port instead.
+type DNSRedirect struct {
 	// UID is the user whose queries are redirected.
 	UID uint32
 	// LocalPort is the loopback port that answers the queries, over UDP and TCP.
@@ -75,25 +75,25 @@ type Resolver struct {
 }
 
 // UnmarshalText parses UID=LOCAL_PORT.
-func (r *Resolver) UnmarshalText(text []byte) error {
+func (r *DNSRedirect) UnmarshalText(text []byte) error {
 	user, local, found := strings.Cut(string(text), "=")
 	if !found {
-		return errors.Errorf("resolver %q is not UID=LOCAL_PORT", text)
+		return errors.Errorf("DNS redirect %q is not UID=LOCAL_PORT", text)
 	}
 	uid, err := strconv.ParseUint(user, 10, 32)
 	if err != nil {
-		return errors.Errorf("resolver %q has an invalid user ID", text)
+		return errors.Errorf("DNS redirect %q has an invalid user ID", text)
 	}
 	port, err := strconv.ParseUint(local, 10, 16)
 	if err != nil || port == 0 {
-		return errors.Errorf("resolver %q has a port that is not between 1 and 65535", text)
+		return errors.Errorf("DNS redirect %q has a port that is not between 1 and 65535", text)
 	}
-	*r = Resolver{UID: uint32(uid), LocalPort: uint16(port)}
+	*r = DNSRedirect{UID: uint32(uid), LocalPort: uint16(port)}
 	return nil
 }
 
-// String formats the resolver as UID=LOCAL_PORT.
-func (r Resolver) String() string {
+// String formats the DNS redirect as UID=LOCAL_PORT.
+func (r DNSRedirect) String() string {
 	return fmt.Sprintf("%d=%d", r.UID, r.LocalPort)
 }
 
@@ -114,15 +114,15 @@ func (c Config) Validate() error {
 		}
 		redirected[key] = true
 	}
-	resolved := map[uint32]bool{}
-	for _, resolver := range c.Resolvers {
-		if resolver.UID == 0 {
-			return errors.Errorf("resolver %s must not name uid 0, which would redirect every process running as root", resolver)
+	dnsRedirected := map[uint32]bool{}
+	for _, redirect := range c.DNSRedirects {
+		if redirect.UID == 0 {
+			return errors.Errorf("DNS redirect %s must not name uid 0, which would redirect every process running as root", redirect)
 		}
-		if resolved[resolver.UID] || redirected[[2]uint32{resolver.UID, dnsPort}] {
-			return errors.Errorf("resolver %s repeats a user's DNS queries", resolver)
+		if dnsRedirected[redirect.UID] || redirected[[2]uint32{redirect.UID, dnsPort}] {
+			return errors.Errorf("DNS redirect %s repeats a user's DNS queries", redirect)
 		}
-		resolved[resolver.UID] = true
+		dnsRedirected[redirect.UID] = true
 	}
 	return nil
 }

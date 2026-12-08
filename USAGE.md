@@ -196,17 +196,17 @@ uid 0 is refused.
 
 A contained candidate cannot resolve host names, so a client that dials its
 dependency by name, such as the database's, fails before any redirect applies.
-Add `--resolver=UID=LOCAL_PORT` to send a user's DNS queries, over UDP and TCP
+Add `--redirect-dns=UID=LOCAL_PORT` to send a user's DNS queries, over UDP and TCP
 to port 53 on any address, to `LOCAL_PORT` on loopback instead, where the proxy
 answers them with [`--candidate-dns-listen`](#candidate-dns). Repeat it for
-each user. A user's DNS queries may be sent to only one place, so a resolver
-and a redirect of the same user's port 53 are refused:
+each user. A user's DNS queries may be sent to only one place, so a DNS
+redirect and a `--redirect` of the same user's port 53 are refused:
 
 ```
 spectre contain --candidate-uid=1002 \
   --redirect=1002:3306=50071 \
   --redirect=1000:3306=50070 \
-  --resolver=1002=50053
+  --redirect-dns=1002=50053
 ```
 
 ### Candidate DNS

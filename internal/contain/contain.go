@@ -24,11 +24,11 @@ func Apply(ctx context.Context, config Config) error {
 	for _, redirect := range config.Redirects {
 		redirects = append(redirects, redirect.String())
 	}
-	resolvers := make([]string, 0, len(config.Resolvers))
-	for _, resolver := range config.Resolvers {
-		resolvers = append(resolvers, resolver.String())
+	dnsRedirects := make([]string, 0, len(config.DNSRedirects))
+	for _, redirect := range config.DNSRedirects {
+		dnsRedirects = append(dnsRedirects, redirect.String())
 	}
 	logger.FromContext(ctx).InfoContext(ctx, "Rejecting IP traffic", "candidate_uid", config.CandidateUID, "redirects", redirects,
-		"resolvers", resolvers, "table", tableName)
+		"dns_redirects", dnsRedirects, "table", tableName)
 	return nil
 }

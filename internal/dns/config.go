@@ -18,7 +18,7 @@ import (
 // Config contains the command-line configuration of the candidate's DNS answers.
 type Config struct {
 	// CandidateListen receives the candidate's queries over UDP and TCP. Nothing is answered when it is empty.
-	CandidateListen string `name:"candidate-dns-listen" placeholder:"HOST:PORT" help:"Loopback address that answers the candidate's DNS queries over UDP and TCP, such as those spectre contain --resolver sends it. Upstream host names, such as --mysql-upstream's, resolve to its IP. Off when empty."`
+	CandidateListen string `name:"candidate-dns-listen" placeholder:"HOST:PORT" help:"Loopback address that answers the candidate's DNS queries over UDP and TCP, such as those spectre contain --redirect-dns sends it. Upstream host names, such as --mysql-upstream's, resolve to its IP. Off when empty."`
 	// CandidateRecords are the names the candidate resolves, besides the upstreams'.
 	CandidateRecords []Record `name:"candidate-resolve" placeholder:"NAME=ADDRESS" help:"Answer the candidate's DNS queries for NAME with ADDRESS, an IPv4 or IPv6 address, instead of what an upstream host name would resolve to. Repeat it for each name. No other name exists."`
 }
