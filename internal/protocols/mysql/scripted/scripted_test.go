@@ -247,6 +247,39 @@ func TestIgnoredPatternsMustBeOneStatement(t *testing.T) {
 	assert.EqualError(t, err, `read egress.mysql.statement("SELECT 1; SELECT 2").ignore(): pattern is not one statement`)
 }
 
+// An optional statement matches statements that normalise alike, of any kind.
+func TestOptionalStatementsMatchTheirPattern(t *testing.T) {
+	optional := newNormaliser(t, `
+		egress.mysql.statement("SHOW FULL FIELDS FROM items").optional();
+		egress.mysql.statement("SELECT version FROM schema_migrations WHERE version > ?").optional();
+	`).Optional()
+	for statement, expected := range map[string]bool{
+		"show full fields from `items` /* boot */":                            true,
+		"SHOW FULL FIELDS FROM orders":                                        false,
+		"SHOW FIELDS FROM items":                                              false,
+		"select version  from schema_migrations where version > 3 /* boot */": true,
+		"SELECT version FROM schema_migrations":                               false,
+	} {
+		assert.Equal(t, expected, optional.Matches(parse(statement)), statement)
+	}
+}
+
+// Optional and ignored statements are declared apart.
+func TestOptionalStatementsAreNotIgnored(t *testing.T) {
+	statements := newNormaliser(t, `
+		egress.mysql.statement("SHOW FULL FIELDS FROM items").optional();
+		egress.mysql.statement("SELECT 1").ignore();
+	`)
+	assert.False(t, statements.Ignored().Matches(parse("SHOW FULL FIELDS FROM items")))
+	assert.False(t, statements.Optional().Matches(parse("SELECT 1")))
+}
+
+func TestOptionalPatternsMustBeOneStatement(t *testing.T) {
+	loaded, handle := scripts(t, `egress.mysql.statement("SELECT 1; SELECT 2").optional();`)
+	_, err := scripted.New(loaded, handle, exact.New())
+	assert.EqualError(t, err, `read egress.mysql.statement("SELECT 1; SELECT 2").optional(): pattern is not one statement`)
+}
+
 // The reference reads every item of a merchant and totals them in code; the candidate runs a
 // GROUP BY, whose aggregates get the column types MySQL would give them.
 func TestAggregatesAreTypedAsMySQLTypesThem(t *testing.T) {

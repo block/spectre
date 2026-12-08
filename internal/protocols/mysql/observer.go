@@ -29,6 +29,8 @@ type observer struct {
 	session    normaliser.Session
 	// ignored are the statements that the reference may run outside any request.
 	ignored scripted.Ignored
+	// optional are the statements that the candidate may leave out.
+	optional scripted.Optional
 	// state is the connection's session, which only the connection's offers use, in order.
 	state *session.Session
 	// reading is the reply of the command sent, if it is being observed.
@@ -43,7 +45,7 @@ type observer struct {
 func newObserver(ctx context.Context, server *Server, statements *scripted.Normaliser, state *session.Session, capability uint32,
 ) *observer {
 	return &observer{
-		ctx: ctx, server: server, capability: capability, session: statements.NewSession(), ignored: statements.Ignored(),
+		ctx: ctx, server: server, capability: capability, session: statements.NewSession(), ignored: statements.Ignored(), optional: statements.Optional(),
 		state: state, framer: newFramer(),
 		transactions: newReferenceTransactions(),
 	}
@@ -280,8 +282,10 @@ func (o *observer) offered(command normaliser.Command, statement session.Stateme
 	case !o.pairs(requestID, route):
 		return nil, route
 	}
+	optional := o.optional.Matches(command)
 	for index := range units {
 		units[index].Route, units[index].pairing = pairedBy(statement, units[index].Route, units[index].pairing)
+		units[index].optional = optional
 	}
 	return units, route
 }

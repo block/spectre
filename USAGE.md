@@ -605,6 +605,20 @@ egress.mysql
   .ignore();
 ```
 
+A reference statement that carries a request ID may still be one the candidate
+legitimately never runs, such as the schema lookup Rails makes the first time a
+process uses a model. Mark it `egress.mysql.statement(...).optional()`. A
+reference statement that matches it and that no candidate statement claims
+within `--match-window` then expires without quarantining, and the mirror logs
+`Candidate left out an optional reference request` with its route. Candidate
+statements still pair with reference statements as usual, and a candidate
+statement with no match still quarantines. The pattern is read as for
+`ignore()`:
+
+```ts
+egress.mysql.statement("SHOW FULL FIELDS FROM users").optional();
+```
+
 Each reference statement answers one candidate statement of the same request.
 A candidate statement that no reference statement matches within
 `--match-window` gets an error, and quarantines the candidate as `unmatched`, as

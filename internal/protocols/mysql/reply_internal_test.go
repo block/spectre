@@ -309,6 +309,40 @@ func TestIgnoredReferenceStatementsArePairedOnlyInRequests(t *testing.T) {
 	}
 }
 
+// Reference statements that scripts make optional are offered as ones the candidate may leave out, and others are not.
+func TestOptionalReferenceStatementsAreOfferedAsOptional(t *testing.T) {
+	const named = " /* srid_01jx0000000000000000000000 */"
+	statements := statementsOf(t, exact.New(), `
+		egress.mysql.statement("SELECT id, sku FROM items WHERE id > ?").optional();
+	`)
+	for name, test := range map[string]struct {
+		text     string
+		expected []bool
+	}{
+		"Optional":      {text: "select id,  sku FROM `items` WHERE id > 7" + named, expected: []bool{true}},
+		"Other":         {text: "SELECT id, sku FROM items WHERE id < 7" + named, expected: []bool{false}},
+		"OptionalAmong": {text: "SELECT id, sku FROM items WHERE id > 7; SELECT id, sku FROM items WHERE id < 7" + named, expected: []bool{true, false}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := budgetedServer()
+			reference := &recordingAcceptor{}
+			server.reference = reference
+			observer := newObserver(t.Context(), server, statements, testSession(), mysql.CLIENT_PROTOCOL_41|mysql.CLIENT_DEPRECATE_EOF)
+			replies := make([]normaliser.Reply, len(test.expected))
+			for index := range replies {
+				replies[index] = items
+			}
+
+			observer.units(sentCommand{code: mysql.COM_QUERY, text: test.text}, Some(replies), None[uint16](), func(ctx context.Context, units []scopedUnit) {
+				server.offer(ctx, units)
+			})()
+
+			assert.Equal(t, test.expected, reference.optional)
+			assert.False(t, server.candidates.QuarantineStatus().Ok())
+		})
+	}
+}
+
 // A reference statement that may change the defaults of new sessions makes the next connection read them again.
 func TestReferenceChangesToTheServersDefaultsAreReadAgain(t *testing.T) {
 	failed := normaliser.Error{Code: 1227, State: "42000", Message: "Access denied"}
@@ -447,12 +481,15 @@ func TestConnectionResetsEndTheTransactionsRequest(t *testing.T) {
 // recordingAcceptor records the request of each reference unit offered to egress, and releases its reply.
 type recordingAcceptor struct {
 	requests []Option[engine.RequestID]
+	// optional records for each request whether it was marked optional.
+	optional []bool
 }
 
-func (r *recordingAcceptor) ProcessRequest(_ context.Context, requestID Option[engine.RequestID], _ model.Route, _ Option[string],
+func (r *recordingAcceptor) ProcessRequest(ctx context.Context, requestID Option[engine.RequestID], _ model.Route, _ Option[string],
 	_ func(ctx context.Context) (schema.Value, error),
 ) (engine.Decision, error) {
 	r.requests = append(r.requests, requestID)
+	r.optional = append(r.optional, engine.OptionalRequest(ctx))
 	return engine.DecisionForward{}, nil
 }
 

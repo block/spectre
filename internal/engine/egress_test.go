@@ -463,6 +463,60 @@ func TestEgressQuarantinesUnmatchedCandidateToOptionalEndpoint(t *testing.T) {
 	}}, h.quarantine.Recorded())
 }
 
+// optionalReference sends a reference request that its server marks optional, and waits until it is hashed.
+func (h *harness) optionalReference(t *testing.T, request func(ctx context.Context) (schema.Value, error), raw *countingRaw) {
+	t.Helper()
+	decision, err := h.engine.EgressReference(fake).ProcessRequest(engine.WithOptionalRequest(h.ctx), Some(h.requestID), "query", notIgnored, request)
+	assert.NoError(t, err)
+	assert.NoError(t, h.engine.Shutdown(h.ctx))
+	h.engine.EgressReference(fake).ProcessResponse(h.ctx, decision.(engine.DecisionForward).Exchange, engine.Response{Raw: raw})
+}
+
+func TestEgressReleasesUnclaimedReferenceMarkedOptionalWithoutQuarantine(t *testing.T) {
+	h := newHarness(t, 20*time.Millisecond)
+	raw := newRaw("reference")
+	h.optionalReference(t, query(t, queryType, "london", ""), raw)
+
+	awaitRelease(t, raw)
+
+	assert.Equal(t, nil, h.quarantine.Reasons())
+	assert.Equal(t, []map[string]any{{
+		"level": "INFO", "msg": "Candidate left out an optional reference request",
+		"event": "correlation", "protocol": "fake", "route": "query",
+	}}, h.records(t, "Candidate left out an optional reference request"))
+}
+
+func TestEgressPairsReferenceMarkedOptionalWithMatchingCandidate(t *testing.T) {
+	h := newHarness(t, 100*time.Millisecond)
+	raw := newRaw("reference")
+	h.optionalReference(t, query(t, queryType, "london", ""), raw)
+
+	outcome := <-h.candidate(t, query(t, queryType, "london", ""))
+
+	assert.Equal(t, candidateDecision{decision: engine.DecisionIntercept{Raw: raw}}, outcome)
+	assert.Equal(t, nil, h.quarantine.Reasons())
+}
+
+func TestEgressQuarantinesCandidateThatDiffersFromReferenceMarkedOptional(t *testing.T) {
+	h := newHarness(t, 20*time.Millisecond)
+	h.optionalReference(t, query(t, queryType, "london", ""), newRaw("reference"))
+
+	outcome := <-h.candidate(t, query(t, queryType, "paris", ""))
+
+	assert.Error(t, outcome.err)
+	assert.Equal(t, []string{"request differences: ~ $.value"}, h.quarantine.Reasons())
+}
+
+func TestEgressQuarantinesUnclaimedReferenceNotMarkedOptional(t *testing.T) {
+	h := newHarness(t, 20*time.Millisecond)
+	raw := newRaw("reference")
+	h.reference(t, "query", query(t, queryType, "london", ""), raw)
+
+	awaitRelease(t, raw)
+
+	assert.Equal(t, 1, len(h.quarantine.Recorded()))
+}
+
 func TestEgressPairsRequestsOnlyWithinTheirMirroredRequest(t *testing.T) {
 	h := newHarness(t, 100*time.Millisecond)
 	raw := newRaw("reference")

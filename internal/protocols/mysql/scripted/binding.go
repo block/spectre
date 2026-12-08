@@ -22,6 +22,8 @@ type Declarations struct {
 	Replacements []Replacement
 	// Ignored are the patterns of statements that the reference may run outside any request.
 	Ignored []string
+	// Optional are the patterns of statements that the candidate may leave out.
+	Optional []string
 }
 
 // NewBinding returns the MySQL binding, which the script loader adds to its bindings, and the

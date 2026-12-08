@@ -81,6 +81,8 @@ type scopedUnit struct {
 	requestID Option[engine.RequestID]
 	pairing   pairing
 	names     Option[transactionID]
+	// optional reports that the candidate may leave the unit's statement out.
+	optional bool
 }
 
 // requests follows which request each of a connection's transactions belongs to. A transaction belongs to

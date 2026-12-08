@@ -25,6 +25,7 @@ type Normaliser struct {
 	runner   runner
 	rules    []rule
 	ignored  Ignored
+	optional Optional
 	fallback normaliser.Normaliser
 }
 
@@ -67,12 +68,21 @@ func New(scripts *comparison.Scripts, handle Handle, fallback normaliser.Normali
 	if err != nil {
 		return nil, err
 	}
-	return &Normaliser{runner: run, rules: rules, ignored: ignored, fallback: fallback}, nil
+	optional, err := newOptional(declared.Optional...)
+	if err != nil {
+		return nil, err
+	}
+	return &Normaliser{runner: run, rules: rules, ignored: ignored, optional: optional, fallback: fallback}, nil
 }
 
 // Ignored returns the statements that the reference may run outside any request.
 func (n *Normaliser) Ignored() Ignored {
 	return n.ignored
+}
+
+// Optional returns the statements that the candidate may leave out.
+func (n *Normaliser) Optional() Optional {
+	return n.optional
 }
 
 // NewSession starts a session with no default database.
