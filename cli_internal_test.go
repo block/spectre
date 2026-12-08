@@ -2,6 +2,7 @@ package spectre
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/block/spectre/internal/cli"
 	"github.com/block/spectre/internal/contain"
+	"github.com/block/spectre/internal/dns"
 	"github.com/block/spectre/internal/httpservice/authz"
 	httpprotocol "github.com/block/spectre/internal/protocols/http"
 	mysqlprotocol "github.com/block/spectre/internal/protocols/mysql"
@@ -111,6 +113,8 @@ func TestProxyCommandReadsFlagsFromEnvironment(t *testing.T) {
 		"SPECTRE_STATSD_REFERENCE_LISTEN":      "unix:@statsd-reference.sock",
 		"SPECTRE_STATSD_CANDIDATE_LISTEN":      "unix:@statsd-candidate.sock",
 		"SPECTRE_STATSD_FORWARD":               "unix:@veneur.sock",
+		"SPECTRE_CANDIDATE_DNS_LISTEN":         "127.0.0.1:50053",
+		"SPECTRE_CANDIDATE_RESOLVE":            "db.example=127.0.0.10,cache.example=::1",
 	} {
 		t.Setenv(name, value)
 	}
@@ -137,6 +141,10 @@ func TestProxyCommandReadsFlagsFromEnvironment(t *testing.T) {
 	expected.Server.Service = "invoices"
 	expected.Server.Environment = "production-us-west-2"
 	expected.Server.Revision = "3f9c2a1"
+	expected.CandidateDNS = dns.Config{CandidateListen: "127.0.0.1:50053", CandidateRecords: []dns.Record{
+		{Name: "db.example.", Address: netip.MustParseAddr("127.0.0.10")},
+		{Name: "cache.example.", Address: netip.MustParseAddr("::1")},
+	}}
 	assert.Equal(t, expected, command.Proxy.Proxy)
 	assert.Equal(t, expectedHTTPConfig, parsedProviderConfig[httpprotocol.Config](t, command))
 	assert.Equal(t, expectedMySQL, parsedProviderConfig[mysqlprotocol.Config](t, command))

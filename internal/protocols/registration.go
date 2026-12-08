@@ -18,6 +18,7 @@ type registered interface {
 	scripts() javascript.Binding
 	validate() error
 	listens() []Listen
+	upstreamHosts() []string
 	newServer(ctx context.Context, runtime Runtime) (Server, error)
 }
 
@@ -37,6 +38,13 @@ func (r *registration[C]) protocol() model.Protocol    { return r.provider.Proto
 func (r *registration[C]) kinds() []state.Kind         { return r.provider.Kinds() }
 func (r *registration[C]) scripts() javascript.Binding { return r.provider.Scripts() }
 func (r *registration[C]) listens() []Listen           { return r.provider.Listens(r.Config) }
+
+func (r *registration[C]) upstreamHosts() []string {
+	if dialer, ok := r.provider.(UpstreamDialer[C]); ok {
+		return dialer.UpstreamHosts(r.Config)
+	}
+	return nil
+}
 
 func (r *registration[C]) validate() error {
 	return errors.WithStack(r.Config.Validate())

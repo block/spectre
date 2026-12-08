@@ -15,7 +15,7 @@ import (
 const destinationNAT uint32 = 1 << 5
 
 // install replaces the table with one whose rules redirect the configured
-// connections and reject the user's other IPv4 and IPv6 traffic, in one atomic batch.
+// connections and DNS queries and reject the user's other IPv4 and IPv6 traffic, in one atomic batch.
 func install(config Config) error {
 	conn, err := nftables.New()
 	if err != nil {
@@ -27,7 +27,7 @@ func install(config Config) error {
 	conn.DelTable(table)
 	conn.AddTable(table)
 	accept := nftables.ChainPolicyAccept
-	if len(config.Redirects) > 0 {
+	if len(config.Redirects) > 0 || len(config.Resolvers) > 0 {
 		// Running before the other destination NAT chains, such as a service mesh's,
 		// means a redirected connection is rewritten by no other rule.
 		redirect := conn.AddChain(&nftables.Chain{
@@ -38,7 +38,7 @@ func install(config Config) error {
 			Priority: nftables.ChainPriorityRef(*nftables.ChainPriorityNATDest - 1),
 			Policy:   &accept,
 		})
-		for _, exprs := range redirectRules(config.Redirects) {
+		for _, exprs := range redirectRules(config) {
 			conn.AddRule(&nftables.Rule{Table: table, Chain: redirect, Exprs: exprs})
 		}
 	}
@@ -56,16 +56,32 @@ func install(config Config) error {
 	return errors.Wrap(conn.Flush(), "install packet filter rules")
 }
 
-// redirectRules send each redirect's TCP connections to its loopback port.
-func redirectRules(redirects []Redirect) [][]expr.Any {
-	rules := make([][]expr.Any, 0, len(redirects))
-	for _, redirect := range redirects {
-		rules = append(rules, append(tcpOf(redirect.UID, redirect.Port),
-			&expr.Immediate{Register: 1, Data: binaryutil.BigEndian.PutUint16(redirect.LocalPort)},
-			&expr.Redir{RegisterProtoMin: 1, RegisterProtoMax: 1, Flags: unix.NF_NAT_RANGE_PROTO_SPECIFIED},
-		))
+// redirectRules send each redirect's TCP connections, and each resolver's UDP and TCP
+// DNS queries, to their loopback ports.
+func redirectRules(config Config) [][]expr.Any {
+	rules := [][]expr.Any{}
+	for _, redirect := range config.Redirects {
+		rules = append(rules, redirectTo(toPort(redirect.UID, unix.IPPROTO_TCP, redirect.Port), redirect.LocalPort))
+	}
+	for _, resolver := range config.Resolvers {
+		for _, protocol := range dnsProtocols() {
+			rules = append(rules, redirectTo(toPort(resolver.UID, protocol, dnsPort), resolver.LocalPort))
+		}
 	}
 	return rules
+}
+
+// dnsProtocols are the transport protocols that DNS queries use.
+func dnsProtocols() []byte {
+	return []byte{unix.IPPROTO_UDP, unix.IPPROTO_TCP}
+}
+
+// redirectTo rewrites the destination of the packets that match to port on loopback.
+func redirectTo(match []expr.Any, port uint16) []expr.Any {
+	return append(match,
+		&expr.Immediate{Register: 1, Data: binaryutil.BigEndian.PutUint16(port)},
+		&expr.Redir{RegisterProtoMin: 1, RegisterProtoMax: 1, Flags: unix.NF_NAT_RANGE_PROTO_SPECIFIED},
+	)
 }
 
 // rules accept the user's packets on established and redirected connections, and
@@ -81,17 +97,27 @@ func rules(config Config) [][]expr.Any {
 			&expr.Verdict{Kind: expr.VerdictAccept},
 		),
 	}
-	for _, redirect := range config.Redirects {
-		if redirect.UID != config.CandidateUID {
-			continue
-		}
-		// Only connections that a redirect rewrote pass, so the user reaches no other local port.
-		accepted = append(accepted, append(tcpOf(config.CandidateUID, redirect.LocalPort),
+	// Only traffic that a redirect rewrote passes, so the user reaches no other local port.
+	rewritten := func(protocol byte, port uint16) []expr.Any {
+		return append(toPort(config.CandidateUID, protocol, port),
 			&expr.Ct{Register: 1, Key: expr.CtKeySTATUS},
 			&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(destinationNAT), Xor: none},
 			&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: none},
 			&expr.Verdict{Kind: expr.VerdictAccept},
-		))
+		)
+	}
+	for _, redirect := range config.Redirects {
+		if redirect.UID == config.CandidateUID {
+			accepted = append(accepted, rewritten(unix.IPPROTO_TCP, redirect.LocalPort))
+		}
+	}
+	for _, resolver := range config.Resolvers {
+		if resolver.UID != config.CandidateUID {
+			continue
+		}
+		for _, protocol := range dnsProtocols() {
+			accepted = append(accepted, rewritten(protocol, resolver.LocalPort))
+		}
 	}
 	return append(accepted,
 		append(owner(config.CandidateUID), &expr.Reject{Type: unix.NFT_REJECT_ICMPX_UNREACH, Code: unix.NFT_REJECT_ICMPX_PORT_UNREACH}))
@@ -105,11 +131,11 @@ func owner(uid uint32) []expr.Any {
 	}
 }
 
-// tcpOf matches uid's TCP packets to port.
-func tcpOf(uid uint32, port uint16) []expr.Any {
+// toPort matches uid's packets of protocol, TCP or UDP, to port.
+func toPort(uid uint32, protocol byte, port uint16) []expr.Any {
 	return append(owner(uid),
 		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
-		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{protocol}},
 		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
 		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(port)},
 	)

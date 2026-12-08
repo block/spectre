@@ -35,6 +35,13 @@ type Provider[C Config] interface {
 	New(ctx context.Context, config C, runtime Runtime) (Server, error)
 }
 
+// UpstreamDialer is a provider whose services dial its upstreams by host name. The
+// candidate's DNS answers those names, so its connections reach redirected listeners.
+type UpstreamDialer[C Config] interface {
+	// UpstreamHosts are the host names that services dial, from config.
+	UpstreamHosts(config C) []string
+}
+
 // Transport is how a listener receives traffic.
 type Transport string
 

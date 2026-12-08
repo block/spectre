@@ -60,6 +60,15 @@ func (r *Registry) Listens(protocol model.Protocol) []Listen {
 	return entry.listens()
 }
 
+// UpstreamHosts returns the host names that services dial to reach the providers' upstreams, from their parsed configs.
+func (r *Registry) UpstreamHosts() []string {
+	hosts := []string{}
+	for _, entry := range r.registered {
+		hosts = append(hosts, entry.upstreamHosts()...)
+	}
+	return hosts
+}
+
 // New builds the server of protocol from its parsed config. An unregistered protocol is an error.
 func (r *Registry) New(ctx context.Context, protocol model.Protocol, runtime Runtime) (Server, error) {
 	entry, ok := r.lookup(protocol)

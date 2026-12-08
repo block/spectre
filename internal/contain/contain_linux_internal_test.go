@@ -37,7 +37,7 @@ func TestInstallReplacesRules(t *testing.T) {
 		output, err := installedRules("output")
 		return installed{redirect: redirect, output: output}, err
 	})
-	assert.Equal(t, installed{redirect: redirectRules(candidate.Redirects), output: rules(candidate)}, got)
+	assert.Equal(t, installed{redirect: redirectRules(candidate), output: rules(candidate)}, got)
 }
 
 func TestRedirectReachesTheLocalPort(t *testing.T) {
@@ -64,6 +64,43 @@ func TestRedirectReachesTheLocalPort(t *testing.T) {
 		return reached.Close() == nil, nil
 	})
 	assert.True(t, accepted)
+}
+
+func TestResolverReachesTheLocalPort(t *testing.T) {
+	// The test runs as root, which only a direct install, not a validated config, may redirect.
+	query := []byte("query")
+	received := inNetworkNamespace(t, func() ([]byte, error) {
+		listener, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		defer listener.Close()
+		local := uint16(listener.LocalAddr().(*net.UDPAddr).Port) //nolint:forcetypeassert,gosec // A UDP listener's port.
+		if err := install(Config{CandidateUID: 1002, Resolvers: []Resolver{{UID: 0, LocalPort: local}}}); err != nil {
+			return nil, err
+		}
+		conn, err := net.Dial("udp", "127.0.0.53:53")
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		if _, err := conn.Write(query); err != nil {
+			return nil, err
+		}
+		buffer := make([]byte, len(query))
+		n, from, err := listener.ReadFrom(buffer)
+		if err != nil {
+			return nil, err
+		}
+		// The reply returns to the querier as if the name server sent it.
+		if _, err := listener.WriteTo(buffer[:n], from); err != nil {
+			return nil, err
+		}
+		reply := make([]byte, len(query))
+		n, err = conn.Read(reply)
+		return reply[:n], err
+	})
+	assert.Equal(t, query, received)
 }
 
 // inNetworkNamespace runs run as root on a thread in a network namespace of its own,

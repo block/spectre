@@ -9,6 +9,7 @@ import (
 	"github.com/alecthomas/errors"
 	"github.com/alecthomas/kong"
 
+	"github.com/block/spectre/internal/dns"
 	"github.com/block/spectre/internal/proxy"
 	"github.com/block/spectre/internal/server/client"
 	"github.com/block/spectre/internal/server/reporter"
@@ -33,6 +34,8 @@ type Config struct {
 	EgressHealthListen string `default:"127.0.0.1:50062" help:"Address of the egress proxies' own /livez and /readyz, which cover every protocol's egress: host:port, or unix:<path|@abstract>."`
 	// HealthListen serves the health of every proxy, for probes.
 	HealthListen string `default:"127.0.0.1:50063" help:"Address of /livez, and of /readyz once all proxies are ready, for probes such as Kubernetes': host:port, or unix:<path|@abstract>. Use 0.0.0.0:<port> to probe it from outside the host."`
+	// CandidateDNS answers the candidate's DNS queries.
+	CandidateDNS dns.Config `embed:""`
 	// Server reports the mirror's state to the SPECTRE server.
 	Server reporter.Config `embed:""`
 }
@@ -58,12 +61,15 @@ func NewConfig() Config {
 	return config
 }
 
-// Validate checks that the timeouts, candidate admission and the reporting intervals are usable.
+// Validate checks that the timeouts, candidate admission, candidate DNS and the reporting intervals are usable.
 func (c Config) Validate() error {
 	if c.MatchWindow <= 0 {
 		return errors.New("match window must be positive")
 	}
 	if err := c.Candidates.Validate(); err != nil {
+		return errors.WithStack(err)
+	}
+	if err := c.CandidateDNS.Validate(); err != nil {
 		return errors.WithStack(err)
 	}
 	return errors.WithStack(c.Server.Validate())

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/comparison/javascript/javascripttest"
+	"github.com/block/spectre/internal/dns"
 	"github.com/block/spectre/internal/httpservice/health"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols"
@@ -163,6 +165,50 @@ func TestStartListenersFailsWhenAProviderListenerIsNotOpen(t *testing.T) {
 	assert.NoError(t, err)
 	err = m.StartListeners(t.Context(), Listeners{Providers: map[model.Protocol]protocols.Listeners{}, EgressHealth: loopback(t), Health: loopback(t)})
 	assert.EqualError(t, err, "fake stream listener main is not open")
+}
+
+func TestStartListenersAnswersCandidateDNS(t *testing.T) {
+	config := loopbackConfig(t)
+	config.CandidateDNS = dns.Config{CandidateListen: "127.0.0.1:50053", CandidateRecords: []dns.Record{
+		{Name: "db.example.com.", Address: netip.MustParseAddr("127.0.0.10")},
+	}}
+	m, err := New(t.Context(), config, fakeRegistry(t, newFakeProvider("unused")))
+	assert.NoError(t, err)
+	candidateDNS, err := dns.Listen(t.Context(), "127.0.0.1:0")
+	assert.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	assert.NoError(t, m.StartListeners(ctx, Listeners{
+		Providers:    map[model.Protocol]protocols.Listeners{javascripttest.Protocol: {Streams: map[string]net.Listener{"main": loopback(t)}}},
+		EgressHealth: loopback(t),
+		Health:       loopback(t),
+		CandidateDNS: Some(candidateDNS),
+	}))
+	stopped := make(chan error, 1)
+	go func() { stopped <- m.Wait(ctx) }()
+
+	resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _ string, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "udp", candidateDNS.Packets.LocalAddr().String())
+	}}
+	addresses, err := resolver.LookupNetIP(t.Context(), "ip4", "db.example.com.")
+	assert.NoError(t, err)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("127.0.0.10")}, addresses)
+
+	cancel()
+	assert.NoError(t, <-stopped)
+}
+
+func TestStartListenersFailsWhenCandidateDNSIsNotOpen(t *testing.T) {
+	config := loopbackConfig(t)
+	config.CandidateDNS = dns.Config{CandidateListen: "127.0.0.1:50053"}
+	m, err := New(t.Context(), config, fakeRegistry(t, newFakeProvider("unused")))
+	assert.NoError(t, err)
+	err = m.StartListeners(t.Context(), Listeners{
+		Providers:    map[model.Protocol]protocols.Listeners{javascripttest.Protocol: {Streams: map[string]net.Listener{"main": loopback(t)}}},
+		EgressHealth: loopback(t),
+		Health:       loopback(t),
+	})
+	assert.EqualError(t, err, "candidate DNS listeners are not open")
 }
 
 // Candidate work and readiness stop before the servers are cancelled, so waiting

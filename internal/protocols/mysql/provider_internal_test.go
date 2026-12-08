@@ -44,6 +44,13 @@ func TestProviderListens(t *testing.T) {
 	}
 }
 
+func TestProviderUpstreamHosts(t *testing.T) {
+	enabled := NewConfig()
+	enabled.Upstream = "db.example:3306"
+	assert.Equal(t, []string{"db.example"}, NewProvider().UpstreamHosts(enabled))
+	assert.Equal(t, nil, NewProvider().UpstreamHosts(NewConfig()))
+}
+
 func TestProviderNewNeedsAnEgressSide(t *testing.T) {
 	_, err := NewProvider().New(t.Context(), NewConfig(), protocols.Runtime{})
 	assert.EqualError(t, err, "MySQL needs an egress side")

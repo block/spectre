@@ -12,7 +12,7 @@ import (
 const tableName = "spectre"
 
 // Apply rejects the configured user's IP traffic and redirects the configured
-// connections, replacing any rules a previous run installed.
+// connections and DNS queries, replacing any rules a previous run installed.
 func Apply(ctx context.Context, config Config) error {
 	if err := config.Validate(); err != nil {
 		return err
@@ -24,6 +24,11 @@ func Apply(ctx context.Context, config Config) error {
 	for _, redirect := range config.Redirects {
 		redirects = append(redirects, redirect.String())
 	}
-	logger.FromContext(ctx).InfoContext(ctx, "Rejecting IP traffic", "candidate_uid", config.CandidateUID, "redirects", redirects, "table", tableName)
+	resolvers := make([]string, 0, len(config.Resolvers))
+	for _, resolver := range config.Resolvers {
+		resolvers = append(resolvers, resolver.String())
+	}
+	logger.FromContext(ctx).InfoContext(ctx, "Rejecting IP traffic", "candidate_uid", config.CandidateUID, "redirects", redirects,
+		"resolvers", resolvers, "table", tableName)
 	return nil
 }

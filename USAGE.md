@@ -194,6 +194,44 @@ connection never reaches it. Run the proxy as a user that no redirect names,
 or its own connections to the database are redirected back to it. Redirecting
 uid 0 is refused.
 
+A contained candidate cannot resolve host names, so a client that dials its
+dependency by name, such as the database's, fails before any redirect applies.
+Add `--resolver=UID=LOCAL_PORT` to send a user's DNS queries, over UDP and TCP
+to port 53 on any address, to `LOCAL_PORT` on loopback instead, where the proxy
+answers them with [`--candidate-dns-listen`](#candidate-dns). Repeat it for
+each user. A user's DNS queries may be sent to only one place, so a resolver
+and a redirect of the same user's port 53 are refused:
+
+```
+spectre contain --candidate-uid=1002 \
+  --redirect=1002:3306=50071 \
+  --redirect=1000:3306=50070 \
+  --resolver=1002=50053
+```
+
+### Candidate DNS
+
+Set `--candidate-dns-listen=HOST:PORT`, on a loopback IP address, to answer the
+candidate's DNS queries over UDP and TCP on that port. Each upstream host name
+that a protocol dials, such as `--mysql-upstream`'s, resolves to the listener's
+IP, so the candidate's connections to it reach the redirect to its listener.
+Add `--candidate-resolve=NAME=ADDRESS` to answer a name with an IPv4 or IPv6
+address instead, such as an alias that the candidate's configuration names.
+Repeat it for each name.
+
+Names are matched whole and in any case. Every other name does not exist, so a
+query for it fails at once, as it does while the candidate's DNS is blocked,
+and no query leaves the pod. A query for a known name and another address
+family, such as an IPv6 query for an IPv4 record, has no answer. Answers may be
+cached for a minute.
+
+```
+spectre proxy ... \
+  --mysql-upstream=db.example.com:3306 \
+  --candidate-dns-listen=127.0.0.1:50053 \
+  --candidate-resolve=db-alias.example.com=127.0.0.1
+```
+
 ## What a mirror does
 
 ### Ingress

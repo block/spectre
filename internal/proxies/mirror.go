@@ -11,6 +11,7 @@ import (
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
+	"github.com/block/spectre/internal/dns"
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/httpservice"
 	"github.com/block/spectre/internal/httpservice/health"
@@ -46,11 +47,12 @@ type Mirror struct {
 }
 
 // Listeners are the open listeners of a mirror: each provider's, by the names
-// its Listens gives them, and the two health endpoints'.
+// its Listens gives them, the two health endpoints', and the candidate's DNS when answered.
 type Listeners struct {
 	Providers    map[model.Protocol]protocols.Listeners
 	EgressHealth net.Listener
 	Health       net.Listener
+	CandidateDNS Option[dns.Listeners]
 }
 
 // close closes every listener that a stopped proxy has not, joining any errors.
@@ -78,6 +80,9 @@ func (l Listeners) close() error {
 		if err := closer.Close(); !errors.Is(err, net.ErrClosed) {
 			closeErrors = append(closeErrors, err)
 		}
+	}
+	if candidateDNS, ok := l.CandidateDNS.Get(); ok {
+		closeErrors = append(closeErrors, candidateDNS.Close())
 	}
 	return errors.Join(closeErrors...)
 }
@@ -111,8 +116,8 @@ func New(ctx context.Context, config Config, registry *protocols.Registry) (*Mir
 		log:       logger.FromContext(ctx).With(logger.SubsystemKey, "mirror"),
 		migration: migration,
 		cancel:    func() {},
-		// Each provider's server exits once, and so do the two health servers.
-		exits: make(chan exit, len(registry.Protocols())+2),
+		// Each provider's server exits once, and so do the two health servers and the candidate's DNS.
+		exits: make(chan exit, len(registry.Protocols())+3),
 	}, nil
 }
 
@@ -180,14 +185,24 @@ func (m *Mirror) listen(ctx context.Context) (Listeners, error) {
 	if listeners.Health, err = listenOn(ctx, m.config.HealthListen); err != nil {
 		return Listeners{}, errors.Join(err, listeners.close())
 	}
+	if m.config.CandidateDNS.Enabled() {
+		candidateDNS, err := dns.Listen(ctx, m.config.CandidateDNS.CandidateListen)
+		if err != nil {
+			return Listeners{}, errors.Join(err, listeners.close())
+		}
+		listeners.CandidateDNS = Some(candidateDNS)
+	}
 	return listeners, nil
 }
 
 // startAll builds every provider's proxies on the shared machinery, then serves
 // them all and the health endpoints.
 func (m *Mirror) startAll(ctx context.Context, listeners Listeners) error {
-	if err := m.checkListeners(listeners); err != nil {
+	if err := m.checkListeners(listeners.Providers); err != nil {
 		return err
+	}
+	if m.config.CandidateDNS.Enabled() && !listeners.CandidateDNS.Ok() {
+		return errors.New("candidate DNS listeners are not open")
 	}
 	built, err := newShared(logger.WithSubsystem(ctx, "engine"), m.engineConfig(), m.config.Candidates, m.registry.Bindings(), m.migration)
 	if err != nil {
@@ -218,14 +233,37 @@ func (m *Mirror) startAll(ctx context.Context, listeners Listeners) error {
 	}
 	m.serveHealth(ctx, "health", listeners.Health, m.ready)
 	m.serveHealth(ctx, "egress-health", listeners.EgressHealth, egress)
+	if err := m.serveCandidateDNS(ctx, listeners.CandidateDNS); err != nil {
+		return err
+	}
 	m.startReporter(ctx, built.Calls.Calls, built.Requests.Requests, built.Quarantine.Quarantined())
 	return nil
 }
 
+// serveCandidateDNS answers the candidate's DNS queries, for the configured records and each provider's upstreams.
+func (m *Mirror) serveCandidateDNS(ctx context.Context, opened Option[dns.Listeners]) error {
+	listeners, ok := opened.Get()
+	if !ok {
+		return nil
+	}
+	server, err := dns.New(m.config.CandidateDNS, m.registry.UpstreamHosts())
+	if err != nil {
+		return errors.Wrap(err, "configure candidate DNS")
+	}
+	records := []string{}
+	for _, record := range server.Records() {
+		records = append(records, record.String())
+	}
+	m.log.InfoContext(ctx, "Answering candidate DNS", "records", records)
+	dnsContext := logger.WithSubsystem(ctx, "candidate-dns")
+	m.serve(ctx, "candidate-dns", func() error { return errors.Wrap(server.Serve(dnsContext, listeners), "serve candidate DNS") })
+	return nil
+}
+
 // checkListeners checks that every listener a provider names is open with its transport.
-func (m *Mirror) checkListeners(listeners Listeners) error {
+func (m *Mirror) checkListeners(providers map[model.Protocol]protocols.Listeners) error {
 	for _, protocol := range m.registry.Protocols() {
-		provided := listeners.Providers[protocol]
+		provided := providers[protocol]
 		for _, listen := range m.registry.Listens(protocol) {
 			open := false
 			switch listen.Transport {

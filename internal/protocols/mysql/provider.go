@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"context"
+	"net"
 
 	"github.com/alecthomas/errors"
 
@@ -61,6 +62,15 @@ func (p *Provider) Listens(config Config) []protocols.Listen {
 		{Name: ReferenceListener, Address: config.ReferenceListen, Transport: protocols.Stream},
 		{Name: CandidateListener, Address: config.CandidateListen, Transport: protocols.Stream},
 	}
+}
+
+// UpstreamHosts is the host of the MySQL upstream, which services dial as the database, when MySQL is proxied.
+func (p *Provider) UpstreamHosts(config Config) []string { //nolint:narrowdeps // UpstreamDialer's signature.
+	host, _, err := net.SplitHostPort(config.Upstream)
+	if !config.Enabled() || err != nil {
+		return nil
+	}
+	return []string{host}
 }
 
 // New builds the MySQL proxy on the egress side. When MySQL is not proxied, the
