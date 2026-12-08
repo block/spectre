@@ -1484,13 +1484,13 @@ feeplans-fe cc009bd staging-green-us-west-2 spectre v0.52.0, up 4h25m33s
 ```
 
 Redis stores each service environment as one atomic JSON record in
-`spectre:environments`. This replaces the earlier split-hash format. Servers
-refuse to open a database containing previous-format records and leave them
-untouched. Under the 0.x compatibility policy, no automatic conversion is
-provided; use a fresh Redis database for this storage format.
+`spectre:v2:environments`. A storage format upgrade starts with empty state in a
+new namespace on the same Redis database. Earlier records stay in their original
+keys. Live state repopulates as mirrors report, and divergence history and call
+totals start fresh.
 
 Mirrors report a process ID; mirrors without IDs share one counting checkpoint.
-Use one server version for all instances sharing a Redis database.
+Use one Redis namespace version for all servers that should share mirror state.
 
 Each service environment lists compared calls by route across mirror runs, so
 redeploys keep the total. A new quarantine or `status clear` restarts the count;
@@ -1537,10 +1537,10 @@ statements, so it no longer counts them. A run counts at
 most 100 routes for each protocol in each direction and adds the rest to
 `other routes`.
 
-With Redis storage, every server sharing the database shows every mirror. Each
-server announces its writes on the Redis channel `spectre:changes`, and the page
-shows a change within about a second. A mirror that stops reporting drops off
-within 5s of its `--state-ttl` running out.
+With Redis storage, every server sharing the database and namespace shows every
+mirror. Each server announces its writes on the Redis channel
+`spectre:v2:changes`, and the page shows a change within about a second. A mirror
+that stops reporting drops off within 5s of its `--state-ttl` running out.
 
 The page reads the `WatchDivergences` call of the SPECTRE service protocol. It
 streams what `ListDivergences` returns, first as it is and then each time it

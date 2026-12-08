@@ -105,7 +105,7 @@ func TestRedisRejectsUnknownFields(t *testing.T) {
 	}{
 		{
 			name:  "State",
-			key:   "spectre:environments",
+			key:   "spectre:v2:environments",
 			field: `"users" "production"`,
 			value: `{"state":{"service":"users","quarantine":{"direction":"ingress","reason":{"kind":"divergent","traffic":{"direction":"ingress","method":"GET"}}}}}`,
 			list: func(ctx context.Context, store *storage.Repository) error {
@@ -115,7 +115,7 @@ func TestRedisRejectsUnknownFields(t *testing.T) {
 		},
 		{
 			name:  "Divergence",
-			key:   "spectre:environments",
+			key:   "spectre:v2:environments",
 			field: `"users" "production"`,
 			value: `{"service":"users","environment":"production","divergences":[{"service":"users","quarantine":{"reason":{"kind":"divergent","traffic":{"direction":"ingress","method":"GET"}}}}]}`,
 			list: func(ctx context.Context, store *storage.Repository) error {
@@ -143,7 +143,7 @@ func TestRedisReadsAggregateHistory(t *testing.T) {
 	store, err := storage.NewRedis(t.Context(), parseURL(t, "redis://"+server.Addr()))
 	assert.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, store.Close()) })
-	server.HSet("spectre:environments", `"users" "production"`,
+	server.HSet("spectre:v2:environments", `"users" "production"`,
 		`{"service":"users","environment":"production","divergences":[{"service":"users","environment":"production","revision":"abc123",`+
 			`"quarantine":{"direction":"egress","reason":{"kind":"unmatched","detail":"no matching reference call"},"since":"2026-10-01T12:00:00Z"}}]}`)
 	divergences, err := divergences(t.Context(), storage.NewRepository(store))
@@ -186,6 +186,7 @@ func TestRedisAnnouncesChangesToOtherServers(t *testing.T) {
 	watching, writing := open(), open()
 	changes, err := watching.Changes(t.Context())
 	assert.NoError(t, err)
+	assert.Equal(t, []string{"spectre:v2:changes"}, server.PubSubChannels("spectre:*"))
 	assert.NoError(t, writing.Clear(t.Context(), "users", "production", time.Now(), time.Time{}))
 	awaitChange(t, changes)
 }
@@ -432,16 +433,29 @@ func testUpdatesSameAggregate(t *testing.T, store storage.Store) {
 	assert.Equal(t, 0, len(stored))
 }
 
-func TestRedisRejectsPreviousFormatWithoutChangingRecords(t *testing.T) {
-	for _, key := range []string{"spectre:states", "spectre:divergences", "spectre:calls:{spectre:divergences}"} {
-		t.Run(key, func(t *testing.T) {
-			server := miniredis.RunT(t)
-			server.HSet(key, "retained", "original")
-			_, err := storage.NewRedis(t.Context(), parseURL(t, "redis://"+server.Addr()))
-			assert.Error(t, err)
-			assert.Contains(t, err.Error(), "previous-format")
-			assert.Equal(t, "original", server.HGet(key, "retained"))
-		})
+func TestRedisIgnoresPreviousNamespaces(t *testing.T) {
+	server := miniredis.RunT(t)
+	keys := []string{"spectre:states", "spectre:divergences", "spectre:calls:{spectre:divergences}", "spectre:environments"}
+	field := `"users" "production"`
+	for _, key := range keys {
+		server.HSet(key, field, "original")
+	}
+	store, err := storage.Open(t.Context(), storage.Config{Storage: parseURL(t, "redis://"+server.Addr())})
+	assert.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	stored, err := store.List(t.Context())
+	assert.NoError(t, err)
+	assert.Equal(t, 0, len(stored))
+
+	aggregate := model.ServiceEnvironment{EnvironmentStatus: model.EnvironmentStatus{Service: "users", Environment: "production"}}
+	assert.NoError(t, store.Update(t.Context(), "users", "production", func(_ model.ServiceEnvironment) Option[model.ServiceEnvironment] {
+		return Some(aggregate)
+	}))
+	stored, err = store.List(t.Context())
+	assert.NoError(t, err)
+	assert.Equal(t, []model.ServiceEnvironment{aggregate}, stored)
+	for _, key := range keys {
+		assert.Equal(t, "original", server.HGet(key, field))
 	}
 }
 
