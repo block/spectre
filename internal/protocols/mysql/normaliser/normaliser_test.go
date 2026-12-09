@@ -314,6 +314,7 @@ func TestStatementsThatDoNotParseAreUnparsed(t *testing.T) {
 }
 
 // A command's route is its statement's digest, without values, comments or quoting, so a selection by ID is routed as USE.
+// A savepoint's name is the client's choice, so a statement that names one is routed by what it does.
 func TestCommandsAreRoutedByTheirDigest(t *testing.T) {
 	for name, test := range map[string]struct {
 		command  normaliser.Command
@@ -327,6 +328,10 @@ func TestCommandsAreRoutedByTheirDigest(t *testing.T) {
 		"SelectedByID": {command: normaliser.UseDatabase{Name: "shop"}, expected: "USE"},
 		"Unparsed":     {command: normaliser.NewParser().Parse("SELEKT 1 /* tag */")[0], expected: "`selekt` ?"},
 		"OnlyComment":  {command: normaliser.UnparsedQuery{SQL: "/* tag */"}, expected: "statement"},
+		"Savepoint":    {command: normaliser.NewParser().Parse("SAVEPOINT sa_1")[0], expected: "SAVEPOINT"},
+		"Release":      {command: normaliser.NewParser().Parse("RELEASE SAVEPOINT sa_1")[0], expected: "RELEASE SAVEPOINT"},
+		"RollbackTo":   {command: normaliser.NewParser().Parse("ROLLBACK TO sa_1")[0], expected: "ROLLBACK TO SAVEPOINT"},
+		"Rollback":     {command: normaliser.NewParser().Parse("ROLLBACK")[0], expected: "rollback"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, test.expected, normaliser.CommandRoute(test.command))

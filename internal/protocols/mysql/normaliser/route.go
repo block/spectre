@@ -2,12 +2,20 @@ package normaliser
 
 import (
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 
 	"github.com/block/spectre/internal/model"
 )
 
 // statementRoute names commands that are no statement, and statements whose digest is empty, such as a comment.
 const statementRoute = model.Route("statement")
+
+// Routes of statements that name a savepoint. Client stacks choose savepoint names, so a route never holds one.
+const (
+	setSavepointRoute        = model.Route("SAVEPOINT")
+	releaseSavepointRoute    = model.Route("RELEASE SAVEPOINT")
+	rollbackToSavepointRoute = model.Route("ROLLBACK TO SAVEPOINT")
+)
 
 // Digest returns a statement's text without its values, comments, optimiser hints or spacing, in lower case.
 func Digest(sql string) string {
@@ -19,6 +27,9 @@ func Digest(sql string) string {
 func CommandRoute(command Command) model.Route {
 	switch command := command.(type) {
 	case Query:
+		if route, ok := savepointRouteOf(command.Statement); ok {
+			return route
+		}
 		return routeOf(Digest(command.restoredWithoutCharsets()))
 	case UnparsedQuery:
 		return routeOf(Digest(command.SQL))
@@ -33,4 +44,17 @@ func routeOf(digest string) model.Route {
 		return statementRoute
 	}
 	return model.Route(digest)
+}
+
+// savepointRouteOf returns the route of a statement that names a savepoint, whether or not it changes one.
+func savepointRouteOf(statement ast.StmtNode) (route model.Route, ok bool) {
+	switch statement := statement.(type) {
+	case *ast.SavepointStmt:
+		return setSavepointRoute, true
+	case *ast.ReleaseSavepointStmt:
+		return releaseSavepointRoute, true
+	case *ast.RollbackStmt:
+		return rollbackToSavepointRoute, statement.SavepointName != ""
+	}
+	return "", false
 }

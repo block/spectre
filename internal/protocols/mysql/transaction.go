@@ -40,18 +40,15 @@ type pairing struct {
 	Transaction Option[transactionID] `json:"transaction,omitzero"`
 }
 
-// Routes of statements that pair by what they do to their transaction, rather than by their text.
+// Routes of statements that end a transaction. BEGIN and SET can end one too, so these are routed by effect.
 const (
-	commitRoute              = model.Route("COMMIT")
-	rollbackRoute            = model.Route("ROLLBACK")
-	savepointRoute           = model.Route("SAVEPOINT")
-	releaseSavepointRoute    = model.Route("RELEASE SAVEPOINT")
-	rollbackToSavepointRoute = model.Route("ROLLBACK TO SAVEPOINT")
+	commitRoute   = model.Route("COMMIT")
+	rollbackRoute = model.Route("ROLLBACK")
 )
 
-// pairedBy returns the route and pairing of a statement's unit. Client stacks end transactions and name
+// pairedBy returns the pairing of a statement's unit. Client stacks end transactions and name
 // savepoints in different ways, so such statements pair by their effect, in their default database.
-func pairedBy(statement session.Statement, route model.Route, by pairing) (model.Route, pairing) {
+func pairedBy(statement session.Statement, by pairing) pairing {
 	by.Context = statement.Context
 	if outcome, ends := statement.Ends.Get(); ends {
 		by.Key, by.Outcome = normaliser.Key{Database: by.Key.Database}, Some(outcome)
@@ -59,29 +56,20 @@ func pairedBy(statement session.Statement, route model.Route, by pairing) (model
 	if change, ok := statement.Savepoint.Get(); ok {
 		by.Key, by.Savepoint = normaliser.Key{Database: by.Key.Database}, Some(change.Depth)
 	}
-	return routeOf(statement.Ends, statement.Savepoint, route), by
+	return by
 }
 
-// routeOf returns the route of a statement, given that of its text. One that pairs by its effect on its
-// transaction is routed by that effect, so its route never holds a savepoint's name.
-func routeOf(ends Option[session.Outcome], savepoint Option[session.SavepointChange], route model.Route) model.Route {
-	if outcome, ok := ends.Get(); ok {
-		if outcome == session.Rollback {
-			return rollbackRoute
-		}
-		return commitRoute
+// routeOf returns the route of a statement, given that of its command. Every use of a statement's
+// route needs this first, so that each statement that ends a transaction is routed alike.
+func routeOf(ends Option[session.Outcome], route model.Route) model.Route {
+	outcome, ok := ends.Get()
+	switch {
+	case !ok:
+		return route
+	case outcome == session.Rollback:
+		return rollbackRoute
 	}
-	if change, ok := savepoint.Get(); ok {
-		switch change.Action {
-		case session.SetSavepoint:
-			return savepointRoute
-		case session.ReleaseSavepoint:
-			return releaseSavepointRoute
-		case session.RollbackToSavepoint:
-			return rollbackToSavepointRoute
-		}
-	}
-	return route
+	return commitRoute
 }
 
 // scopedUnit is a reference unit, the request and pairing egress pairs it by, and the

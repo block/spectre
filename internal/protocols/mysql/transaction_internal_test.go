@@ -41,7 +41,8 @@ func TestPairingsAreMySQLPairings(t *testing.T) {
 	}
 }
 
-// Statements that end a transaction or change a savepoint pair by what they do, whatever their text.
+// Statements that end a transaction or change a savepoint pair by what they do, whatever their text. Those
+// that end one are also routed by it, while savepoint statements already are by their command.
 func TestTransactionStatementsPairByTheirEffect(t *testing.T) {
 	transaction := Some(session.Transaction(1))
 	key := normaliser.Key{Database: "app", Statement: "COMMIT WORK"}
@@ -52,7 +53,7 @@ func TestTransactionStatementsPairByTheirEffect(t *testing.T) {
 	}{
 		"Data": {
 			statement: session.Statement{Kind: session.Data, Transaction: transaction},
-			route:     "COMMIT", by: pairing{Key: key},
+			route:     "commit work", by: pairing{Key: key},
 		},
 		"Commit": {
 			statement: session.Statement{Kind: session.Begin, Transaction: transaction, Ends: Some(session.Commit)},
@@ -64,21 +65,20 @@ func TestTransactionStatementsPairByTheirEffect(t *testing.T) {
 		},
 		"Savepoint": {
 			statement: session.Statement{Kind: session.Savepoint, Savepoint: Some(session.SavepointChange{Action: session.SetSavepoint, Depth: 2})},
-			route:     savepointRoute, by: pairing{Key: normaliser.Key{Database: "app"}, Savepoint: Some(2)},
+			route:     "commit work", by: pairing{Key: normaliser.Key{Database: "app"}, Savepoint: Some(2)},
 		},
 		"ReleaseSavepoint": {
 			statement: session.Statement{Kind: session.Savepoint, Savepoint: Some(session.SavepointChange{Action: session.ReleaseSavepoint, Depth: 1})},
-			route:     releaseSavepointRoute, by: pairing{Key: normaliser.Key{Database: "app"}, Savepoint: Some(1)},
+			route:     "commit work", by: pairing{Key: normaliser.Key{Database: "app"}, Savepoint: Some(1)},
 		},
 		"RollbackToSavepoint": {
 			statement: session.Statement{Kind: session.Savepoint, Savepoint: Some(session.SavepointChange{Action: session.RollbackToSavepoint, Depth: 1})},
-			route:     rollbackToSavepointRoute, by: pairing{Key: normaliser.Key{Database: "app"}, Savepoint: Some(1)},
+			route:     "commit work", by: pairing{Key: normaliser.Key{Database: "app"}, Savepoint: Some(1)},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			route, by := pairedBy(test.statement, "COMMIT", pairing{Key: key})
-			assert.Equal(t, test.route, route)
-			assert.Equal(t, test.by, by)
+			assert.Equal(t, test.route, routeOf(test.statement.Ends, "commit work"))
+			assert.Equal(t, test.by, pairedBy(test.statement, pairing{Key: key}))
 		})
 	}
 }

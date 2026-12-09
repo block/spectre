@@ -1793,6 +1793,7 @@ func TestMySQLRequestIDsThatCannotBeReadQuarantine(t *testing.T) {
 	id, other := it.TestRequestID().String(), typeid.Must(typeid.New[engine.RequestID]())
 	for name, test := range map[string]struct {
 		reference bool
+		setUp     []string
 		statement string
 		// failure is how the candidate's statement fails, if it does.
 		failure string
@@ -1815,6 +1816,15 @@ func TestMySQLRequestIDsThatCannotBeReadQuarantine(t *testing.T) {
 		"MalformedOnASet":          {statement: "SET @mark = 1 /* srid_nonsense */", failure: "request ID is invalid", route: "set @mark = ?", detail: malformed},
 		"MalformedOnASettingsRead": {statement: "SELECT @@time_zone /* srid_nonsense */", failure: "request ID is invalid", route: "select @@time_zone", detail: malformed},
 		"MalformedOnASelection":    {statement: "USE information_schema /* srid_nonsense */", failure: "request ID is invalid", route: "use `information_schema`", detail: malformed},
+		// Savepoint names are the client's choice, so no route holds one, whether or not the savepoint exists.
+		"MalformedOnASavepoint": {statement: "SAVEPOINT sa_1 /* srid_nonsense */", failure: "request ID is invalid", route: "SAVEPOINT", detail: malformed},
+		"MalformedOnARollbackToAMissingSavepoint": {
+			statement: "ROLLBACK TO SAVEPOINT sa_1 /* srid_nonsense */", failure: "request ID is invalid", route: "ROLLBACK TO SAVEPOINT", detail: malformed,
+		},
+		"MalformedOnABeginThatCommits": {
+			setUp: []string{"BEGIN"}, statement: "BEGIN /* srid_nonsense */", failure: "request ID is invalid", route: "COMMIT", detail: malformed,
+		},
+		"ReferenceMalformedOnASavepoint": {reference: true, statement: "SAVEPOINT sa_1 /* srid_nonsense */", route: "SAVEPOINT", detail: malformed},
 		"ReferenceMalformedOnASelection": {
 			reference: true, statement: "USE information_schema /* srid_nonsense */", route: "use `information_schema`", detail: malformed,
 		},
@@ -1830,6 +1840,9 @@ func TestMySQLRequestIDsThatCannotBeReadQuarantine(t *testing.T) {
 			conn := m.MySQL().ConnectCandidate()
 			if test.reference {
 				conn = m.MySQL().ConnectReference()
+			}
+			for _, statement := range test.setUp {
+				executed(t, conn, statement)
 			}
 
 			_, err := conn.Execute(test.statement)
