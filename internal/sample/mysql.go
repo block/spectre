@@ -36,14 +36,29 @@ func OpenMySQL(address string) (*sql.DB, error) {
 	return sql.OpenDB(connector), nil
 }
 
-func selectUsers(ctx context.Context, database *sql.DB, id Option[string]) ([]*samplepb.User, error) {
+// selectUsers reads users from database. Revised, it reads them in UTC and with LIMIT 1
+// on a lookup by ID, which the sample scripts normalise.
+func selectUsers(ctx context.Context, database *sql.DB, revised bool, id Option[string]) ([]*samplepb.User, error) {
+	// One connection runs both statements, because the time zone is a session setting.
+	conn, err := database.Conn(ctx)
+	if err != nil {
+		return nil, errors.Wrap(err, "connect to MySQL")
+	}
+	defer conn.Close()
+	lookup := "SELECT data FROM users WHERE id = ?"
+	if revised {
+		// The proxy never pairs a SET statement, so it needs no request ID.
+		if _, err := conn.ExecContext(ctx, "SET time_zone = '+00:00'"); err != nil {
+			return nil, errors.Wrap(err, "set time zone")
+		}
+		lookup += " LIMIT 1"
+	}
 	comment := callComment(ctx)
 	var rows *sql.Rows
-	var err error
 	if want, ok := id.Get(); ok {
-		rows, err = database.QueryContext(ctx, "SELECT data FROM users WHERE id = ?"+comment, want)
+		rows, err = conn.QueryContext(ctx, lookup+comment, want)
 	} else {
-		rows, err = database.QueryContext(ctx, "SELECT data FROM users ORDER BY position"+comment)
+		rows, err = conn.QueryContext(ctx, "SELECT data FROM users ORDER BY position"+comment)
 	}
 	if err != nil {
 		return nil, errors.Wrap(err, "select users")

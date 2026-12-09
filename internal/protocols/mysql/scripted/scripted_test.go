@@ -362,6 +362,33 @@ func TestStatementsOfAPatternPairOnEitherSide(t *testing.T) {
 	}
 }
 
+// Units of statements that match patterns are routed by their statement's digest, as other statements are.
+func TestStatementsOfAPatternAreRoutedByTheirDigest(t *testing.T) {
+	const (
+		ordersRoute = "select `id` , `label` from `orders` where `merchant_id` = ? order by `id`"
+		itemsRoute  = "select `id` , `sku` from `items` where `order_id` = ? order by `id`"
+	)
+	for name, test := range map[string]struct {
+		script   string
+		sql      string
+		reply    normaliser.Rows
+		expected []model.Route
+	}{
+		"Combined": {script: combineScript, sql: "select ID, label from orders where merchant_id = 1 order by id /* tag */", reply: orders, expected: []model.Route{ordersRoute}},
+		"Split":    {script: splitScript, sql: joinOfMerchantOne, reply: join, expected: []model.Route{ordersRoute, itemsRoute, itemsRoute}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			units, err := newNormaliser(t, test.script).NewSession().Reference(t.Context(), parse(test.sql), test.reply)
+			assert.NoError(t, err)
+			routes := []model.Route{}
+			for _, unit := range units {
+				routes = append(routes, unit.Route)
+			}
+			assert.Equal(t, test.expected, routes)
+		})
+	}
+}
+
 // The reference reads a department's employees, its name, then each manager; the candidate
 // joins employees to their managers and department, and may find no manager.
 func TestOuterJoinedColumnsMayBeNull(t *testing.T) {

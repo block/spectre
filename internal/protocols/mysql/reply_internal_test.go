@@ -158,7 +158,7 @@ func TestRepliesBeyondTheBudgetQuarantineAndReturnIt(t *testing.T) {
 	assert.True(t, quarantined)
 	assert.Equal(t, model.QuarantineReason{
 		Kind:    model.QuarantineCapacity,
-		Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+		Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "select `id` , `sku` from `items`"}),
 		Detail:  "saved reference replies exceed the MySQL saved replies size",
 	}, quarantine.Reason)
 	assert.True(t, budget.Reserve(budget.Limit()))
@@ -178,11 +178,11 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 	}{
 		"NoRequest": {
 			command: mysql.COM_QUERY, text: "SELECT id, sku FROM items",
-			expected: Some(egressReason(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID")),
+			expected: Some(egressReason(model.QuarantinePairing, "select `id` , `sku` from `items`", "reference statement carries no SPECTRE request ID")),
 		},
 		"Malformed": {
 			command: mysql.COM_QUERY, text: "SELECT id, sku FROM items /* srid_nonsense */",
-			expected: Some(egressReason(model.QuarantinePairing, "SELECT", "statement carries a malformed SPECTRE request ID")),
+			expected: Some(egressReason(model.QuarantinePairing, "select `id` , `sku` from `items`", "statement carries a malformed SPECTRE request ID")),
 		},
 		"Prepared": {
 			command: mysql.COM_STMT_PREPARE, text: "SELECT sku FROM items WHERE id = ?",
@@ -210,14 +210,14 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 		// The server reports no transaction after BEGIN, so the session model is wrong.
 		"ServerDisagrees": {
 			command: mysql.COM_QUERY, text: "BEGIN", results: []normaliser.Reply{normaliser.OK{}},
-			expected: Some(egressReason(model.QuarantineUnable, "START", "session model disagrees with the server")),
+			expected: Some(egressReason(model.QuarantineUnable, "start transaction", "session model disagrees with the server")),
 		},
 		"CommitOfNoTransaction": {command: mysql.COM_QUERY, text: "COMMIT", results: []normaliser.Reply{normaliser.OK{}}, expected: None[model.QuarantineReason]()},
 		"Use":                   {command: mysql.COM_QUERY, text: "USE shop", results: []normaliser.Reply{normaliser.OK{}}, expected: None[model.QuarantineReason]()},
 		"InitDB":                {command: mysql.COM_INIT_DB, text: "shop", results: []normaliser.Reply{normaliser.OK{}}, expected: None[model.QuarantineReason]()},
 		"SetMalformed": {
 			command: mysql.COM_QUERY, text: "SET @mark = 1 /* srid_nonsense */", results: []normaliser.Reply{normaliser.OK{}},
-			expected: Some(egressReason(model.QuarantinePairing, "SET", "statement carries a malformed SPECTRE request ID")),
+			expected: Some(egressReason(model.QuarantinePairing, "set @mark = ?", "statement carries a malformed SPECTRE request ID")),
 		},
 		// Drivers end transactions themselves, so one outside any transaction carries no request ID.
 		"Rollback": {command: mysql.COM_QUERY, text: "ROLLBACK", results: []normaliser.Reply{normaliser.OK{}}, expected: None[model.QuarantineReason]()},
@@ -229,7 +229,7 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 		"SetAndOther": {
 			command: mysql.COM_QUERY, text: "SET @mark = 1; SELECT id, sku FROM items",
 			results:  []normaliser.Reply{normaliser.OK{}, items},
-			expected: Some(egressReason(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID")),
+			expected: Some(egressReason(model.QuarantinePairing, "select `id` , `sku` from `items`", "reference statement carries no SPECTRE request ID")),
 		},
 		// A procedure's results are not one for each statement, so they are followed but not offered.
 		"Procedure": {
@@ -283,7 +283,7 @@ func TestIgnoredReferenceStatementsArePairedOnlyInRequests(t *testing.T) {
 		},
 		"Other": {
 			text:     "SELECT id, sku FROM items WHERE id < 7",
-			expected: Some(egressReason(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID")),
+			expected: Some(egressReason(model.QuarantinePairing, "select `id` , `sku` from `items` where `id` < ?", "reference statement carries no SPECTRE request ID")),
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -400,7 +400,7 @@ func TestReferenceTransactionsPairByTheirRequest(t *testing.T) {
 			statements:         []string{"BEGIN", "SELECT id, sku FROM items" + named, "SET @mark = 1" + other},
 			statuses:           []uint16{inTransaction, inTransaction, inTransaction},
 			expectedRequests:   []Option[engine.RequestID]{Some(requestID)},
-			expectedQuarantine: Some(egressReason(model.QuarantinePairing, "SET", "transaction carries conflicting SPECTRE request IDs")),
+			expectedQuarantine: Some(egressReason(model.QuarantinePairing, "set @mark = ?", "transaction carries conflicting SPECTRE request IDs")),
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -443,7 +443,7 @@ func TestConnectionResetsEndTheTransactionsRequest(t *testing.T) {
 			reply:              frame(1, ok(0, 0, outsideTransaction, 0)),
 			status:             outsideTransaction,
 			expectedRequests:   []Option[engine.RequestID]{Some(requestID)},
-			expectedQuarantine: Some(egressReason(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID")),
+			expectedQuarantine: Some(egressReason(model.QuarantinePairing, "select `id` , `sku` from `items`", "reference statement carries no SPECTRE request ID")),
 		},
 		"Refused": {
 			reply:              frame(1, errorPayload(mysql.NewError(mysql.ER_UNKNOWN_ERROR, "refused"))),
@@ -519,11 +519,11 @@ func TestStatementsOfACommandOfferTheirOwnResults(t *testing.T) {
 	named := Some(typeid.Must(typeid.Parse[engine.RequestID](requestID)))
 	assert.Equal(t, []scopedUnit{
 		{
-			Unit:      normaliser.Unit{Route: "SELECT", Key: normaliser.Key{Statement: "SELECT `id`,`sku` FROM `items`"}, Reply: items},
+			Unit:      normaliser.Unit{Route: "select `id` , `sku` from `items`", Key: normaliser.Key{Statement: "SELECT `id`,`sku` FROM `items`"}, Reply: items},
 			requestID: named, pairing: pairing{Key: normaliser.Key{Statement: "SELECT `id`,`sku` FROM `items`"}, Context: Some(handshakeContext(map[string]session.Value{}))},
 		},
 		{
-			Unit:      normaliser.Unit{Route: "SELECT", Key: normaliser.Key{Statement: "SELECT `id` FROM `missing`"}, Reply: failure},
+			Unit:      normaliser.Unit{Route: "select `id` from `missing`", Key: normaliser.Key{Statement: "SELECT `id` FROM `missing`"}, Reply: failure},
 			requestID: named, pairing: pairing{
 				Key:     normaliser.Key{Statement: "SELECT `id` FROM `missing`"},
 				Context: Some(handshakeContext(map[string]session.Value{"mark": session.SignedValue(1)})),

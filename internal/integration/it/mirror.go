@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -497,6 +498,16 @@ func (m *Mirror) ExpectCalls(expected Calls) {
 func (m *Mirror) ExpectQuarantine(expected model.QuarantineReason) {
 	m.t.Helper()
 	assert.Equal(m.t, expected, m.awaitQuarantine(expected.Traffic))
+}
+
+// ExpectQuarantineOneOf is ExpectQuarantine for traffic of one direction that may quarantine
+// for any of the expected reasons, such as unpaired statements on both sides that race to expire.
+func (m *Mirror) ExpectQuarantineOneOf(expected ...model.QuarantineReason) {
+	m.t.Helper()
+	reason := m.awaitQuarantine(expected[0].Traffic)
+	assert.True(m.t, slices.ContainsFunc(expected, func(candidate model.QuarantineReason) bool {
+		return reflect.DeepEqual(candidate, reason)
+	}), "quarantine %+v is none of %+v", reason, expected)
 }
 
 // ExpectQuarantineDetailPrefix is ExpectQuarantine for a detail that ends with a

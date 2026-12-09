@@ -42,7 +42,7 @@ func (s *session) Reference(_ context.Context, command normaliser.Command, reply
 		}
 		return nil, nil
 	}
-	return []normaliser.Unit{{Route: normaliser.RouteOf(text), Key: s.key(text), Reply: reply}}, nil
+	return []normaliser.Unit{{Route: normaliser.CommandRoute(command), Key: s.key(text), Reply: reply}}, nil
 }
 
 // Candidate replays the reply of the same reference statement. Selecting a database
@@ -54,7 +54,7 @@ func (s *session) Candidate(ctx context.Context, command normaliser.Command, cla
 		s.database = database
 		return normaliser.OK{}, nil
 	}
-	return claim(ctx, normaliser.RouteOf(text), s.key(text))
+	return claim(ctx, normaliser.CommandRoute(command), s.key(text))
 }
 
 // pairing returns the text a statement pairs by, or the database it selects. A

@@ -267,6 +267,7 @@ func (o *observer) offered(command normaliser.Command, statement session.Stateme
 		}
 		return units
 	})
+	route = routeOf(statement.Ends, route)
 	unknown, isUnknown := statement.Unknown.Get()
 	switch {
 	case o.invalid(malformed, conflict, route):
@@ -283,7 +284,7 @@ func (o *observer) offered(command normaliser.Command, statement session.Stateme
 		return nil, route
 	}
 	for index := range units {
-		units[index].Route, units[index].pairing = pairedBy(statement, units[index].Route, units[index].pairing)
+		units[index].Route, units[index].pairing = routeOf(statement.Ends, units[index].Route), pairedBy(statement, units[index].pairing)
 	}
 	return units, route
 }

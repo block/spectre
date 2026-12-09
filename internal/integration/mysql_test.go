@@ -64,7 +64,10 @@ const (
 	selectMerchantOneOrders = "SELECT id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
 	selectOrdersDigest      = "SELECT `id` , `label` FROM `orders` WHERE `merchant_id` = ? ORDER BY `id`"
 	selectItemsDigest       = "SELECT `id` , `sku` , `quantity` FROM `items` WHERE `order_id` = ? ORDER BY `id`"
-	selectJoinDigest        = "SELECT `o` . `id` , `o` . `label` , `i` . `id` AS `item` , `i` . `sku` , `i` . `quantity` " +
+	// ordersRoute and itemsRoute are the routes egress reports the orders and items statements under.
+	ordersRoute      = "select `id` , `label` from `orders` where `merchant_id` = ? order by `id`"
+	itemsRoute       = "select `id` , `sku` , `quantity` from `items` where `order_id` = ? order by `id`"
+	selectJoinDigest = "SELECT `o` . `id` , `o` . `label` , `i` . `id` AS `item` , `i` . `sku` , `i` . `quantity` " +
 		"FROM `orders` `o` LEFT JOIN `items` `i` ON `i` . `order_id` = `o` . `id` WHERE `o` . `merchant_id` = ? ORDER BY `o` . `id` , `i` . `id`"
 
 	// Merchant 1's orders 7 and 9 have items; order 8 has none, so it has no totals.
@@ -104,7 +107,7 @@ func TestMySQLCandidateStatementTheReferenceNeverRanQuarantines(t *testing.T) {
 	// No reference statement read order 99's items, so the candidate gets an error, not rows.
 	_, err := selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 99)
 	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT", "no matching reference request within 500ms"))
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, itemsRoute, "no matching reference request within 500ms"))
 	m.MySQL().ExpectStatements(map[string]uint64{})
 }
 
@@ -115,7 +118,7 @@ func TestMySQLReferenceStatementTheCandidateNeverRanQuarantines(t *testing.T) {
 	items, err := selectItemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest, 7)
 	assert.NoError(t, err)
 	assert.Equal(t, []item{{ID: 1, SKU: Some("apple"), Quantity: 2}, {ID: 2, Quantity: 1}}, items)
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT", "no matching candidate request within 500ms"))
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, itemsRoute, "no matching candidate request within 500ms"))
 }
 
 func TestMySQLCandidateStatementWithoutARequestIDQuarantines(t *testing.T) {
@@ -123,7 +126,7 @@ func TestMySQLCandidateStatementWithoutARequestIDQuarantines(t *testing.T) {
 
 	_, err := m.MySQL().Candidate.ExecContext(t.Context(), "SELECT sku FROM items WHERE id = 3")
 	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, "SELECT", "candidate request carries no SPECTRE request ID"))
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, "select `sku` from `items` where `id` = ?", "candidate request carries no SPECTRE request ID"))
 }
 
 func TestMySQLCandidateStatementWithAMalformedRequestIDQuarantines(t *testing.T) {
@@ -131,7 +134,7 @@ func TestMySQLCandidateStatementWithAMalformedRequestIDQuarantines(t *testing.T)
 
 	_, err := m.MySQL().Candidate.ExecContext(t.Context(), "SELECT sku FROM items WHERE id = 3 /* srid_nonsense */")
 	assert.Contains(t, err.Error(), "SPECTRE: request ID is invalid")
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, "SELECT", "statement carries a malformed SPECTRE request ID"))
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, "select `sku` from `items` where `id` = ?", "statement carries a malformed SPECTRE request ID"))
 }
 
 // No candidate statement can pair with a reference statement that names no request, so it quarantines.
@@ -141,7 +144,7 @@ func TestMySQLReferenceStatementWithoutARequestIDQuarantines(t *testing.T) {
 	items, err := selectItemsOf(t.Context(), m.MySQL().Reference, func(statement string) string { return statement }, 7)
 	assert.NoError(t, err)
 	assert.Equal(t, []item{{ID: 1, SKU: Some("apple"), Quantity: 2}, {ID: 2, Quantity: 1}}, items)
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, "SELECT", "reference statement carries no SPECTRE request ID"))
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, itemsRoute, "reference statement carries no SPECTRE request ID"))
 }
 
 // A script lets the reference run a statement outside any request, as services do while they start.
@@ -209,7 +212,7 @@ func TestMySQLCandidateStatementUnderOtherSettingsDiverges(t *testing.T) {
 	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
 	m.ExpectQuarantine(model.QuarantineReason{
 		Kind:        model.QuarantineDivergent,
-		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: ordersRoute}),
 		Differences: []model.Difference{{Path: "$.context.settings.time_zone.minutes", Change: model.ChangeChanged, Count: 1}},
 	})
 }
@@ -259,7 +262,7 @@ func TestMySQLCandidateUnderAnotherSessionDiverges(t *testing.T) {
 			assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
 			m.ExpectQuarantine(model.QuarantineReason{
 				Kind:        model.QuarantineDivergent,
-				Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+				Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: ordersRoute}),
 				Differences: test.differences,
 			})
 		})
@@ -301,7 +304,7 @@ func TestMySQLStatementUnderAnUnknownSettingQuarantines(t *testing.T) {
 				assert.NoError(t, err)
 				assert.Equal(t, [][]Option[string]{{Some("7"), Some("A")}, {Some("8"), Some("B")}, {Some("9"), Some("C")}}, rowsOf(t, result))
 			}
-			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "SELECT", unknown))
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, ordersRoute, unknown))
 		})
 	}
 }
@@ -724,13 +727,14 @@ func TestMySQLCandidateSettingsReadsThatTheSessionCannotAnswerQuarantine(t *test
 	for name, test := range map[string]struct {
 		statements []string
 		read       string
+		route      string
 		detail     string
 	}{
-		"Global":           {read: "SELECT @@GLOBAL.time_zone", detail: "time_zone is unknown: global values are not read"},
-		"Volatile":         {read: "SELECT @@session.identity", detail: "identity is unknown: its value depends on the statements run or the time"},
-		"IgnoredButSet":    {statements: []string{"SET wait_timeout = 10"}, read: "SELECT @@wait_timeout", detail: "wait_timeout is unknown: the value it was set to is not evaluated"},
-		"UnknownValue":     {statements: []string{"SET time_zone = UPPER('+00:00')"}, read: "SELECT @@time_zone", detail: "time_zone is unknown: UPPER is not evaluated"},
-		"UnknownCollation": {statements: []string{"SET collation_connection = UPPER('latin1_bin')"}, read: "SELECT 'a'", detail: "collation_connection is unknown: UPPER is not evaluated"},
+		"Global":           {read: "SELECT @@GLOBAL.time_zone", route: "select @@global.time_zone", detail: "time_zone is unknown: global values are not read"},
+		"Volatile":         {read: "SELECT @@session.identity", route: "select @@session.identity", detail: "identity is unknown: its value depends on the statements run or the time"},
+		"IgnoredButSet":    {statements: []string{"SET wait_timeout = 10"}, read: "SELECT @@wait_timeout", route: "select @@wait_timeout", detail: "wait_timeout is unknown: the value it was set to is not evaluated"},
+		"UnknownValue":     {statements: []string{"SET time_zone = UPPER('+00:00')"}, read: "SELECT @@time_zone", route: "select @@time_zone", detail: "time_zone is unknown: UPPER is not evaluated"},
+		"UnknownCollation": {statements: []string{"SET collation_connection = UPPER('latin1_bin')"}, read: "SELECT 'a'", route: "select ?", detail: "collation_connection is unknown: UPPER is not evaluated"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := startOrdersMirror(t)
@@ -742,7 +746,7 @@ func TestMySQLCandidateSettingsReadsThatTheSessionCannotAnswerQuarantine(t *test
 			executed(t, reference, test.read)
 			_, err := candidate.Execute(test.read)
 			assert.Contains(t, err.Error(), "SPECTRE: "+test.detail)
-			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "SELECT", test.detail))
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, test.route, test.detail))
 		})
 	}
 }
@@ -1006,7 +1010,7 @@ func TestMySQLSettingsTheSessionCannotFollowQuarantine(t *testing.T) {
 
 			_, err := candidate.Execute(it.InTestRequest(selectMerchantOneOrders))
 			assert.Contains(t, err.Error(), "SPECTRE: "+test.detail)
-			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "SELECT", test.detail))
+			m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, ordersRoute, test.detail))
 		})
 	}
 }
@@ -1260,7 +1264,7 @@ func TestMySQLCandidateStatementWithOtherValuesDiverges(t *testing.T) {
 	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
 	m.ExpectQuarantine(model.QuarantineReason{
 		Kind:        model.QuarantineDivergent,
-		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: itemsRoute}),
 		Differences: []model.Difference{{Path: "$.key.statement", Change: model.ChangeChanged, Count: 1}},
 	})
 }
@@ -1270,7 +1274,7 @@ func TestMySQLReferenceRepliesBeyondTheSavedSizeQuarantine(t *testing.T) {
 
 	// The reference is answered in full, although the proxy has no room to save its replies.
 	m.Ingress.Get("/merchants/1/orders").ExpectStatus(http.StatusOK).ExpectBodyContains(merchantOneOrders)
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineCapacity, "SELECT", "saved reference replies exceed the MySQL saved replies size"))
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineCapacity, ordersRoute, "saved reference replies exceed the MySQL saved replies size"))
 }
 
 func TestMySQLCandidateWritesReplayTheReferenceReplies(t *testing.T) {
@@ -1403,10 +1407,10 @@ func TestMySQLTransactionThatNamesAnotherRequestQuarantines(t *testing.T) {
 		statement string
 		route     string
 	}{
-		"Reference":    {statement: "SELECT id FROM orders", route: "SELECT"},
-		"Candidate":    {candidate: true, statement: "SELECT id FROM orders", route: "SELECT"},
-		"ReferenceSet": {statement: "SET @other = 1", route: "SET"},
-		"CandidateSet": {candidate: true, statement: "SET @other = 1", route: "SET"},
+		"Reference":    {statement: "SELECT id FROM orders", route: "select `id` from `orders`"},
+		"Candidate":    {candidate: true, statement: "SELECT id FROM orders", route: "select `id` from `orders`"},
+		"ReferenceSet": {statement: "SET @other = 1", route: "set @other = ?"},
+		"CandidateSet": {candidate: true, statement: "SET @other = 1", route: "set @other = ?"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
@@ -1466,7 +1470,7 @@ func TestMySQLStatementsOfAnUnshadowedRunPassThrough(t *testing.T) {
 
 	_, err = selectItemsOf(t.Context(), m.MySQL().Candidate, inRun, 7)
 	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT", "no matching reference request within 500ms"))
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, itemsRoute, "no matching reference request within 500ms"))
 }
 
 // A pool resets the reference's connection between requests, which ends its transaction and turns
@@ -1614,7 +1618,7 @@ func TestMySQLCandidateTransactionWithOtherCharacteristicsDiverges(t *testing.T)
 			assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
 			m.ExpectQuarantine(model.QuarantineReason{
 				Kind:        model.QuarantineDivergent,
-				Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+				Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: ordersRoute}),
 				Differences: []model.Difference{{Path: test.path, Change: model.ChangeChanged, Count: 1}},
 			})
 		})
@@ -1655,7 +1659,7 @@ func TestMySQLSessionThatDisagreesWithTheServerQuarantines(t *testing.T) {
 	executed(t, reference, "BEGIN")
 	executed(t, reference, it.InTestRequest(selectMerchantOneOrders))
 	executed(t, reference, it.InTestRequest("LOCK TABLES orders READ"))
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "LOCK", "session model disagrees with the server"))
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnable, "lock tables `orders` read", "session model disagrees with the server"))
 }
 
 // The proxy refuses transaction statements that the database would refuse, with the database's error.
@@ -1710,9 +1714,15 @@ func TestMySQLStatementsPairByWhatTheyMean(t *testing.T) {
 		respacedUnknownHint = "/* candidate */ SELECT /*+\n  NO_INDEX(orders)  */ /* tag */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id /* tail */"
 		otherUnknownHint    = "SELECT /*+ NO_ICP(orders) */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id"
 	)
+	divergent := model.QuarantineReason{
+		Kind:        model.QuarantineDivergent,
+		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: ordersRoute}),
+		Differences: []model.Difference{{Path: "$.key.statement", Change: model.ChangeChanged, Count: 1}},
+	}
 	for name, test := range map[string]struct {
 		reference, candidate string
-		differs              bool
+		// quarantines are the reasons the candidate may be quarantined for, if its statement differs.
+		quarantines []model.QuarantineReason
 	}{
 		"KeywordCase":       {reference: selectMerchantOneOrders, candidate: "select id, label from orders where merchant_id = 1 order by id"},
 		"QuotedNames":       {reference: selectMerchantOneOrders, candidate: "SELECT `id`, `label` FROM `orders` WHERE `merchant_id` = 1 ORDER BY `id`"},
@@ -1720,14 +1730,20 @@ func TestMySQLStatementsPairByWhatTheyMean(t *testing.T) {
 		"ExecutableComment": {reference: selectMerchantOneOrders, candidate: "SELECT id, label FROM orders WHERE merchant_id = 1 /*!80000 ORDER BY id */"},
 		"OptimiserHint": {
 			reference: selectMerchantOneOrders, candidate: "SELECT /*+ MAX_EXECUTION_TIME(1000) */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id",
-			differs: true,
+			quarantines: []model.QuarantineReason{divergent},
 		},
 		// The parser does not know this hint, so the hint pairs the statement, however it is spaced.
-		"UnknownHint":      {reference: selectMerchantOneOrders, candidate: unknownHint, differs: true},
+		"UnknownHint":      {reference: selectMerchantOneOrders, candidate: unknownHint, quarantines: []model.QuarantineReason{divergent}},
 		"SameUnknownHint":  {reference: unknownHint, candidate: respacedUnknownHint},
-		"OtherUnknownHint": {reference: unknownHint, candidate: otherUnknownHint, differs: true},
+		"OtherUnknownHint": {reference: unknownHint, candidate: otherUnknownHint, quarantines: []model.QuarantineReason{divergent}},
+		// The executable hint is a keyword of the statement, so its route differs, and neither side's statement pairs.
 		"ExecutableHint": {
-			reference: selectMerchantOneOrders, candidate: "SELECT /*!80000 SQL_NO_CACHE */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id", differs: true,
+			reference: selectMerchantOneOrders, candidate: "SELECT /*!80000 SQL_NO_CACHE */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id",
+			quarantines: []model.QuarantineReason{
+				it.MySQLQuarantine(model.QuarantineUnmatched, ordersRoute, "no matching candidate request within 500ms"),
+				it.MySQLQuarantine(model.QuarantineUnmatched, "select sql_no_cache `id` , `label` from `orders` where `merchant_id` = ? order by `id`",
+					"no matching reference request within 500ms"),
+			},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1735,13 +1751,9 @@ func TestMySQLStatementsPairByWhatTheyMean(t *testing.T) {
 			expected := rowsOf(t, executed(t, m.MySQL().ConnectReference(), it.InTestRequest(test.reference)))
 
 			result, err := m.MySQL().ConnectCandidate().Execute(it.InTestRequest(test.candidate))
-			if test.differs {
+			if len(test.quarantines) > 0 {
 				assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
-				m.ExpectQuarantine(model.QuarantineReason{
-					Kind:        model.QuarantineDivergent,
-					Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
-					Differences: []model.Difference{{Path: "$.key.statement", Change: model.ChangeChanged, Count: 1}},
-				})
+				m.ExpectQuarantineOneOf(test.quarantines...)
 				return
 			}
 			assert.NoError(t, err)
@@ -1781,6 +1793,7 @@ func TestMySQLRequestIDsThatCannotBeReadQuarantine(t *testing.T) {
 	id, other := it.TestRequestID().String(), typeid.Must(typeid.New[engine.RequestID]())
 	for name, test := range map[string]struct {
 		reference bool
+		setUp     []string
 		statement string
 		// failure is how the candidate's statement fails, if it does.
 		failure string
@@ -1788,29 +1801,38 @@ func TestMySQLRequestIDsThatCannotBeReadQuarantine(t *testing.T) {
 		detail  string
 	}{
 		"InAString": {
-			statement: "SELECT id FROM orders WHERE label = '/* " + id + " */'", failure: "no matching reference reply", route: "SELECT", detail: noID,
+			statement: "SELECT id FROM orders WHERE label = '/* " + id + " */'", failure: "no matching reference reply", route: "select `id` from `orders` where `label` = ?", detail: noID,
 		},
 		"InAQuotedName": {
-			statement: "SELECT id AS `/* " + id + " */` FROM orders", failure: "no matching reference reply", route: "SELECT", detail: noID,
+			statement: "SELECT id AS `/* " + id + " */` FROM orders", failure: "no matching reference reply", route: "select `id` as `/* " + id + " */` from `orders`", detail: noID,
 		},
 		"InAnExecutableComment": {
-			statement: "SELECT id FROM orders /*! WHERE 1 = 1 -- " + id + "\n */", failure: "no matching reference reply", route: "SELECT", detail: noID,
+			statement: "SELECT id FROM orders /*! WHERE 1 = 1 -- " + id + "\n */", failure: "no matching reference reply", route: "select `id` from `orders` where ? = ?", detail: noID,
 		},
 		"Conflicting": {
 			statement: it.InRequest(other, it.InTestRequest(selectMerchantOneOrders)),
-			failure:   "request ID is invalid", route: "SELECT", detail: "statement carries conflicting SPECTRE request IDs",
+			failure:   "request ID is invalid", route: ordersRoute, detail: "statement carries conflicting SPECTRE request IDs",
 		},
-		"MalformedOnASet":          {statement: "SET @mark = 1 /* srid_nonsense */", failure: "request ID is invalid", route: "SET", detail: malformed},
-		"MalformedOnASettingsRead": {statement: "SELECT @@time_zone /* srid_nonsense */", failure: "request ID is invalid", route: "SELECT", detail: malformed},
-		"MalformedOnASelection":    {statement: "USE information_schema /* srid_nonsense */", failure: "request ID is invalid", route: "USE", detail: malformed},
+		"MalformedOnASet":          {statement: "SET @mark = 1 /* srid_nonsense */", failure: "request ID is invalid", route: "set @mark = ?", detail: malformed},
+		"MalformedOnASettingsRead": {statement: "SELECT @@time_zone /* srid_nonsense */", failure: "request ID is invalid", route: "select @@time_zone", detail: malformed},
+		"MalformedOnASelection":    {statement: "USE information_schema /* srid_nonsense */", failure: "request ID is invalid", route: "use `information_schema`", detail: malformed},
+		// Savepoint names are the client's choice, so no route holds one, whether or not the savepoint exists.
+		"MalformedOnASavepoint": {statement: "SAVEPOINT sa_1 /* srid_nonsense */", failure: "request ID is invalid", route: "SAVEPOINT", detail: malformed},
+		"MalformedOnARollbackToAMissingSavepoint": {
+			statement: "ROLLBACK TO SAVEPOINT sa_1 /* srid_nonsense */", failure: "request ID is invalid", route: "ROLLBACK TO SAVEPOINT", detail: malformed,
+		},
+		"MalformedOnABeginThatCommits": {
+			setUp: []string{"BEGIN"}, statement: "BEGIN /* srid_nonsense */", failure: "request ID is invalid", route: "COMMIT", detail: malformed,
+		},
+		"ReferenceMalformedOnASavepoint": {reference: true, statement: "SAVEPOINT sa_1 /* srid_nonsense */", route: "SAVEPOINT", detail: malformed},
 		"ReferenceMalformedOnASelection": {
-			reference: true, statement: "USE information_schema /* srid_nonsense */", route: "USE", detail: malformed,
+			reference: true, statement: "USE information_schema /* srid_nonsense */", route: "use `information_schema`", detail: malformed,
 		},
-		"ReferenceMalformed":       {reference: true, statement: selectMerchantOneOrders + " /* srid_nonsense */", route: "SELECT", detail: malformed},
-		"ReferenceMalformedOnASet": {reference: true, statement: "SET @mark = 1 /* srid_nonsense */", route: "SET", detail: malformed},
+		"ReferenceMalformed":       {reference: true, statement: selectMerchantOneOrders + " /* srid_nonsense */", route: ordersRoute, detail: malformed},
+		"ReferenceMalformedOnASet": {reference: true, statement: "SET @mark = 1 /* srid_nonsense */", route: "set @mark = ?", detail: malformed},
 		"ReferenceConflicting": {
 			reference: true, statement: "/* " + other.String() + " */ " + it.InTestRequest(selectMerchantOneOrders),
-			route: "SELECT", detail: "statement carries conflicting SPECTRE request IDs",
+			route: ordersRoute, detail: "statement carries conflicting SPECTRE request IDs",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1818,6 +1840,9 @@ func TestMySQLRequestIDsThatCannotBeReadQuarantine(t *testing.T) {
 			conn := m.MySQL().ConnectCandidate()
 			if test.reference {
 				conn = m.MySQL().ConnectReference()
+			}
+			for _, statement := range test.setUp {
+				executed(t, conn, statement)
 			}
 
 			_, err := conn.Execute(test.statement)
@@ -1844,7 +1869,7 @@ func TestMySQLStatementsOfDifferentRequestsDoNotPair(t *testing.T) {
 	executed(t, m.MySQL().ConnectReference(), it.InTestRequest(selectMerchantOneOrders))
 
 	assert.Contains(t, (<-failed).Error(), "SPECTRE: no matching reference reply")
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT", "no matching reference request within 500ms"))
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, ordersRoute, "no matching reference request within 500ms"))
 }
 
 // A candidate statement is compared with the only unclaimed reference statement of its request and route.
@@ -1858,7 +1883,7 @@ func TestMySQLCandidateStatementWithSeveralCandidatesGoesUnmatched(t *testing.T)
 	}
 	_, err := selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 9)
 	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT",
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, itemsRoute,
 		"no matching reference request within 500ms: 2 unclaimed reference requests on the route, so none is compared"))
 }
 
@@ -1916,7 +1941,7 @@ func TestMySQLReplacementStatementWithOtherValuesQuarantines(t *testing.T) {
 	assert.Equal(t, reference, candidate)
 	_, err = selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 9)
 	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
-	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "SELECT", "no matching reference request within 500ms"))
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, itemsRoute, "no matching reference request within 500ms"))
 	m.MySQL().ExpectStatements(map[string]uint64{selectItemsDigest: 1})
 }
 

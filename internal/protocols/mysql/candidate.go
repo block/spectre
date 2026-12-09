@@ -205,6 +205,7 @@ func (c *candidateConn) run(command normaliser.Command, statement session.Statem
 	}
 	refused := None[error]()
 	reply, err := c.session.Candidate(ctx, command, func(ctx context.Context, route model.Route, key normaliser.Key) (normaliser.Reply, error) {
+		route = routeOf(statement.Ends, route)
 		if invalid, ok := malformed.Get(); ok {
 			c.server.unpaired(ctx, route, invalid)
 			return nil, errors.WithStack(invalid)
@@ -225,8 +226,7 @@ func (c *candidateConn) run(command normaliser.Command, statement session.Statem
 			// The reference's unpaired statements are never offered, so the proxy accepts the candidate's.
 			return normaliser.OK{}, nil
 		}
-		route, by := pairedBy(statement, route, c.transactions.key(key))
-		saved, err := c.server.claim(ctx, &claimed, c.transactions.requestID(), route, by)
+		saved, err := c.server.claim(ctx, &claimed, c.transactions.requestID(), route, pairedBy(statement, c.transactions.key(key)))
 		if err != nil {
 			return nil, err
 		}
