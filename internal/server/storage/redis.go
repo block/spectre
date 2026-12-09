@@ -32,12 +32,15 @@ func init() {
 // cluster URLs with the plain schemes, so the suffix is the only way to tell.
 const clusterSuffix = "-cluster"
 
+// redisNamespace isolates storage and notifications across incompatible formats.
+const redisNamespace = "spectre:v2"
+
 // environmentsKey stores one JSON aggregate per service environment.
-const environmentsKey = "spectre:environments"
+const environmentsKey = redisNamespace + ":environments"
 
 // changesChannel announces each committed update, so every server sharing the
 // store can refresh its watchers. A message's payload names the changed field.
-const changesChannel = "spectre:changes"
+const changesChannel = redisNamespace + ":changes"
 
 // replaceIfUnchanged compares one field, so unrelated environments do not conflict.
 const replaceIfUnchanged = `
@@ -73,16 +76,6 @@ func NewRedis(ctx context.Context, storageURL *url.URL) (*Redis, error) {
 	if err := client.Ping(ctx).Err(); err != nil {
 		_ = client.Close() //nolint:errcheck // The connection failed, so closing has nothing to report.
 		return nil, errors.Wrap(err, "connect to Redis")
-	}
-	for _, key := range []string{"spectre:states", "spectre:divergences", "spectre:calls:{spectre:divergences}"} {
-		exists, err := client.Exists(ctx, key).Result()
-		if err != nil || exists > 0 {
-			_ = client.Close() //nolint:errcheck // Opening failed; close the unused client.
-			if err != nil {
-				return nil, errors.Wrap(err, "check Redis storage format")
-			}
-			return nil, errors.Errorf("Redis contains previous-format SPECTRE data in %s; keep the previous server or use a fresh database", key)
-		}
 	}
 	return &Redis{client: client}, nil
 }

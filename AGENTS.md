@@ -61,6 +61,9 @@
 # Compatibility
 
 - While the version is 0.x.y, make breaking changes freely. Do not add backwards-compatibility shims, deprecation paths, or migration code.
+- Bump the Redis namespace version in `internal/server/storage/redis.go` whenever
+  a change breaks compatibility with the persisted Redis format. Use that version
+  for both storage keys and change notifications so the server starts with fresh state.
 
 # Automation
 
