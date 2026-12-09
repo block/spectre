@@ -267,6 +267,7 @@ func (o *observer) offered(command normaliser.Command, statement session.Stateme
 		}
 		return units
 	})
+	route = routeOf(statement.Ends, statement.Savepoint, route)
 	unknown, isUnknown := statement.Unknown.Get()
 	switch {
 	case o.invalid(malformed, conflict, route):

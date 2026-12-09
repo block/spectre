@@ -85,7 +85,10 @@ With `--users-mysql=ADDRESS`, the user service reads its users from the
 a proxy's MySQL listener, instead of `--data`. Each statement carries the
 request's `spectre_request_id` in a comment, so a proxy pairs the reference's and
 candidate's statements. [users.sql](internal/sample/testdata/users.sql) creates
-and fills the table from the sample data.
+and fills the table from the sample data. With `--revised-mysql` as well, it
+reads users under a UTC session time zone and adds `LIMIT 1` to a lookup by ID.
+The [users script](internal/sample/scripts/users.ts) normalises both
+differences, so a revised candidate still pairs with the reference.
 
 `GET /_diverge` answers every request with a new random value, so a reference
 and candidate never agree on it. One request through a mirror's ingress
@@ -99,7 +102,8 @@ To run a whole mirror on unix sockets under `dist/sockets/`, with reloads on
 change, run `proctor`. Like the containers of a mirror pod, the
 [`Procfile`](Procfile) runs each of these as a process of its own: the forecast
 provider, a SPECTRE server, a MySQL server, reference and candidate samples in
-dependency mode, and `spectre proxy` in front of them. The samples read users
+dependency mode, with the candidate's MySQL statements revised, and `spectre
+proxy` in front of them. The samples read users
 from MySQL through the proxy's MySQL egress. [`sample-mysql`](scripts/sample-mysql)
 runs `mysql:8.4` in Docker on `127.0.0.1:53306`, so Docker must be running. It
 seeds the server afresh on each start, with a new password in `dist/mysql/`.

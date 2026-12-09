@@ -62,12 +62,13 @@ func sampleService(variations ...variation) it.Service {
 	}
 }
 
-// sampleMySQLService serves the sample's users from the mirror's database.
-func sampleMySQLService() it.Service {
+// sampleMySQLService serves the sample's users from the mirror's database, with
+// revised statements if revised.
+func sampleMySQLService(revised bool) it.Service {
 	return func(t *testing.T, backend it.Backend) {
 		t.Helper()
 		database := backend.MySQL.MustGet()
-		samplepbconnect.RegisterUserServiceHandler(backend.GRPC, sample.NewMySQL(database))
+		samplepbconnect.RegisterUserServiceHandler(backend.GRPC, sample.NewMySQL(database, revised))
 		backend.HTTP.HandleFunc("GET /_diverge/mysql", sample.MySQLDiverge(database))
 	}
 }
@@ -91,8 +92,8 @@ func TestSampleUsersFromMySQLPairEachStatement(t *testing.T) {
 	m := it.Start(t,
 		it.ScriptsDir("../sample/scripts"),
 		it.MySQL(sampleUsersSeed(t)...),
-		it.Reference(sampleMySQLService()),
-		it.Candidate(sampleMySQLService()),
+		it.Reference(sampleMySQLService(false)),
+		it.Candidate(sampleMySQLService(false)),
 	)
 
 	listUserOne(t, m)
@@ -101,19 +102,39 @@ func TestSampleUsersFromMySQLPairEachStatement(t *testing.T) {
 	m.MySQL().ExpectStatements(map[string]uint64{"SELECT DATA FROM `users` ORDER BY `position`": 1})
 }
 
+func TestSampleScriptsNormaliseRevisedMySQLStatements(t *testing.T) {
+	m := it.Start(t,
+		it.ScriptsDir("../sample/scripts"),
+		it.MySQL(sampleUsersSeed(t)...),
+		it.Reference(sampleMySQLService(false)),
+		it.Candidate(sampleMySQLService(true)),
+	)
+
+	listUserOne(t, m)
+	response, err := userClient(m).GetUser(t.Context(), &samplepb.GetUserRequest{Id: "user-2"})
+	assert.NoError(t, err)
+	assert.Equal(t, "user-2", response.GetUser().GetId())
+	m.ExpectCalls(it.Calls{listUsers: 1, getUser: 1})
+	// The candidate's statements were answered from the reference's replies.
+	m.MySQL().ExpectStatements(map[string]uint64{
+		"SELECT DATA FROM `users` ORDER BY `position`": 1,
+		"SELECT DATA FROM `users` WHERE `id` = ?":      1,
+	})
+}
+
 func TestMySQLDivergeQuarantinesCandidateEgress(t *testing.T) {
 	m := it.Start(t,
 		it.ScriptsDir("../sample/scripts"),
 		it.MySQL(sampleUsersSeed(t)...),
-		it.Reference(sampleMySQLService()),
-		it.Candidate(sampleMySQLService()),
+		it.Reference(sampleMySQLService(false)),
+		it.Candidate(sampleMySQLService(false)),
 	)
 
 	m.Ingress.Get("/_diverge/mysql").ExpectStatus(http.StatusOK)
 	// The egress quarantine stops ingress too, so the candidate's resulting 502 is never compared.
 	m.ExpectQuarantine(model.QuarantineReason{
 		Kind:        model.QuarantineDivergent,
-		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "SELECT"}),
+		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "select count ( ? ) from `users` where `id` = ?"}),
 		Differences: []model.Difference{{Path: "$.key.statement", Change: model.ChangeChanged, Count: 1}},
 	})
 }

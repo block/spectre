@@ -28,7 +28,7 @@ func TestReferenceOffersTheReplyUnderTheStatementAndDatabase(t *testing.T) {
 	units, err = session.Reference(t.Context(), statement(" select id FROM orders"), rows)
 	assert.NoError(t, err)
 	assert.Equal(t, []normaliser.Unit{{
-		Route: "SELECT",
+		Route: "select `id` from `orders`",
 		Key:   normaliser.Key{Database: "shop", Statement: "SELECT `id` FROM `orders`"},
 		Reply: rows,
 	}}, units)
@@ -42,7 +42,7 @@ func TestReferenceKeepsTheDatabaseThatCouldNotBeSelected(t *testing.T) {
 	units, err := session.Reference(t.Context(), statement("COMMIT"), normaliser.OK{})
 	assert.NoError(t, err)
 	assert.Equal(t, []normaliser.Unit{{
-		Route: "COMMIT",
+		Route: "commit",
 		Key:   normaliser.Key{Database: "", Statement: "COMMIT"},
 		Reply: normaliser.OK{},
 	}}, units)
@@ -66,8 +66,8 @@ func TestCandidateReplaysTheClaimedReply(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, normaliser.Reply(normaliser.OK{AffectedRows: 1}), reply)
 	assert.Equal(t, []claim{
-		{route: "SELECT", key: normaliser.Key{Database: "shop", Statement: "(SELECT 1)"}},
-		{route: "SELECT", key: normaliser.Key{Database: "shop", Statement: "SELECT 1"}},
+		{route: "( select ? )", key: normaliser.Key{Database: "shop", Statement: "(SELECT 1)"}},
+		{route: "select ?", key: normaliser.Key{Database: "shop", Statement: "SELECT 1"}},
 	}, claims)
 }
 

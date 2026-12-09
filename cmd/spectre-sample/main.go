@@ -29,9 +29,10 @@ func main() {
 		Listen  string           `default:"127.0.0.1:50051" help:"Address for the plaintext Connect server: host:port, or unix:<path|@abstract>."`
 		Data    string           `default:"internal/sample/testdata/users.json" type:"existingfile" help:"ProtoJSON sample users, served unless --users-mysql is set."`
 		// UsersMySQL usually points at a SPECTRE proxy's MySQL listener.
-		UsersMySQL string `name:"users-mysql" placeholder:"ADDRESS" help:"Read users from the sample database of the MySQL server at this address: host:port or unix:<path>."`
-		Weather    string `default:"internal/sample/testdata/weather.json" type:"existingfile" help:"Sample weather, keyed by location."`
-		Revision   string `default:"${version}" help:"Revision reported by the raw HTTP status endpoint."`
+		UsersMySQL   string `name:"users-mysql" placeholder:"ADDRESS" help:"Read users from the sample database of the MySQL server at this address: host:port or unix:<path>."`
+		RevisedMySQL bool   `name:"revised-mysql" help:"With --users-mysql, read users under a UTC session time zone and with LIMIT 1 on a lookup by ID. The sample scripts normalise both."`
+		Weather      string `default:"internal/sample/testdata/weather.json" type:"existingfile" help:"Sample weather, keyed by location."`
+		Revision     string `default:"${version}" help:"Revision reported by the raw HTTP status endpoint."`
 		// Forecasts enables dependency mode, usually pointing at an egress listener.
 		Forecasts     string `placeholder:"URL" help:"Fetch forecasts from a forecast provider at this URL: http, https, h2c, http+unix:<socket>, or h2c+unix:<socket>. Unset serves local forecasts."`
 		ForecastsHost string `default:"forecasts.example" help:"Host name sent to the forecast provider."`
@@ -49,7 +50,7 @@ func main() {
 		database, err := sample.OpenMySQL(cli.UsersMySQL)
 		kctx.FatalIfErrorf(err)
 		defer database.Close()
-		service = sample.NewMySQL(database)
+		service = sample.NewMySQL(database, cli.RevisedMySQL)
 		mysqlDiverge = Some(sample.MySQLDiverge(database))
 	} else {
 		data, err := os.ReadFile(cli.Data)

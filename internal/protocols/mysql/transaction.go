@@ -55,23 +55,33 @@ func pairedBy(statement session.Statement, route model.Route, by pairing) (model
 	by.Context = statement.Context
 	if outcome, ends := statement.Ends.Get(); ends {
 		by.Key, by.Outcome = normaliser.Key{Database: by.Key.Database}, Some(outcome)
-		if outcome == session.Rollback {
-			return rollbackRoute, by
-		}
-		return commitRoute, by
 	}
 	if change, ok := statement.Savepoint.Get(); ok {
 		by.Key, by.Savepoint = normaliser.Key{Database: by.Key.Database}, Some(change.Depth)
+	}
+	return routeOf(statement.Ends, statement.Savepoint, route), by
+}
+
+// routeOf returns the route of a statement, given that of its text. One that pairs by its effect on its
+// transaction is routed by that effect, so its route never holds a savepoint's name.
+func routeOf(ends Option[session.Outcome], savepoint Option[session.SavepointChange], route model.Route) model.Route {
+	if outcome, ok := ends.Get(); ok {
+		if outcome == session.Rollback {
+			return rollbackRoute
+		}
+		return commitRoute
+	}
+	if change, ok := savepoint.Get(); ok {
 		switch change.Action {
 		case session.SetSavepoint:
-			return savepointRoute, by
+			return savepointRoute
 		case session.ReleaseSavepoint:
-			return releaseSavepointRoute, by
+			return releaseSavepointRoute
 		case session.RollbackToSavepoint:
-			return rollbackToSavepointRoute, by
+			return rollbackToSavepointRoute
 		}
 	}
-	return route, by
+	return route
 }
 
 // scopedUnit is a reference unit, the request and pairing egress pairs it by, and the

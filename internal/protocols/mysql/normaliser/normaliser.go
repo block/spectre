@@ -99,6 +99,17 @@ func (q Query) Text() string {
 	return q.PairedBy(restored.String())
 }
 
+// restoredWithoutCharsets returns the text of the statement's tree with every name quoted alike, and
+// without the character set introducers that the parser gives strings, which a digest would keep.
+func (q Query) restoredWithoutCharsets() string {
+	var restored strings.Builder
+	flags := format.DefaultRestoreFlags | format.RestoreStringWithoutCharset
+	if err := q.Statement.Restore(format.NewRestoreCtx(flags, &restored)); err != nil {
+		return q.SQL
+	}
+	return restored.String()
+}
+
 // PairedBy returns the text a statement pairs by, given what its tree restores to. The hints that the tree
 // lacks are part of it, so statements that differ only in them do not pair.
 func (q Query) PairedBy(restored string) string {

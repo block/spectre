@@ -17,9 +17,6 @@ import (
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 )
 
-// route names the units of statements that match patterns.
-const route = model.Route("SELECT")
-
 // Normaliser pairs statements by the scripts' replacements, and others by its fallback.
 type Normaliser struct {
 	runner   runner
@@ -116,7 +113,7 @@ func (s *session) Reference(ctx context.Context, command normaliser.Command, rep
 				return s.split(ctx, rule, matched.values, reply)
 			}
 			if namesPattern(rule, matched.digest) {
-				return []normaliser.Unit{{Route: route, Key: keyOf(s.database, matched), Reply: reply}}, nil
+				return []normaliser.Unit{{Route: matched.route, Key: keyOf(s.database, matched), Reply: reply}}, nil
 			}
 		}
 	}
@@ -143,7 +140,7 @@ func (s *session) split(ctx context.Context, rule rule, values []normaliser.Valu
 			if err != nil {
 				return err
 			}
-			units = append(units, normaliser.Unit{Route: route, Key: statement.key(s.database, values), Reply: split})
+			units = append(units, normaliser.Unit{Route: statement.route(), Key: statement.key(s.database, values), Reply: split})
 			return nil
 		})
 	})
@@ -163,7 +160,7 @@ func (s *session) Candidate(ctx context.Context, command normaliser.Command, cla
 				return s.combine(ctx, rule, matched.values, claim)
 			}
 			if namesPattern(rule, matched.digest) {
-				return errors.WithStack2(claim(ctx, route, keyOf(s.database, matched)))
+				return errors.WithStack2(claim(ctx, matched.route, keyOf(s.database, matched)))
 			}
 		}
 	}
@@ -178,7 +175,7 @@ func (s *session) combine(ctx context.Context, rule rule, values []normaliser.Va
 	claims := make([]Claim, 0, len(rule.sources))
 	for _, source := range rule.sources {
 		claims = append(claims, func(values []Option[string]) ([]Row, error) {
-			reply, err := claim(ctx, route, source.key(s.database, values))
+			reply, err := claim(ctx, source.route(), source.key(s.database, values))
 			if err != nil {
 				return nil, newClaimError(err)
 			}
@@ -209,7 +206,7 @@ func (s *session) combine(ctx context.Context, rule rule, values []normaliser.Va
 		}
 	}
 	// The script failed, so the candidate statement cannot be answered.
-	return nil, normaliser.UnsupportedError{Route: route, Reason: err.Error()}
+	return nil, normaliser.UnsupportedError{Route: rule.statements[0].route(), Reason: err.Error()}
 }
 
 // namesPattern reports whether a pattern of a rule, on either side, matches a statement with the digest.
@@ -225,6 +222,8 @@ type matched struct {
 	digest   string
 	pairedBy string
 	values   []normaliser.Value
+	// route is that of the statement's tree, which is its pattern's, because they normalise alike.
+	route model.Route
 }
 
 // keyOf pairs a statement with the same statements of its pattern, in the same default database.
@@ -241,8 +240,8 @@ func (s *session) match(command normaliser.Command) (matched, bool) {
 	if _, selects := query.Statement.(*ast.SelectStmt); !selects {
 		return matched{}, false
 	}
-	text := digest(query.SQL)
-	return matched{digest: text, pairedBy: query.PairedBy(text), values: valuesOf(query.Statement)}, true
+	text := normaliser.Digest(query.SQL)
+	return matched{digest: text, pairedBy: query.PairedBy(text), values: valuesOf(query.Statement), route: normaliser.CommandRoute(query)}, true
 }
 
 // rowlessError carries a claimed reply that has no rows for the script to combine.

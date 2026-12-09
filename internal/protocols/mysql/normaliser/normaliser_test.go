@@ -313,18 +313,20 @@ func TestStatementsThatDoNotParseAreUnparsed(t *testing.T) {
 	}
 }
 
-// A command's route is its statement's leading keyword, so a selection is routed as USE.
-func TestCommandsAreRoutedByTheirFirstKeyword(t *testing.T) {
+// A command's route is its statement's digest, without values, comments or quoting, so a selection by ID is routed as USE.
+func TestCommandsAreRoutedByTheirDigest(t *testing.T) {
 	for name, test := range map[string]struct {
 		command  normaliser.Command
 		expected model.Route
 	}{
-		"Select":       {command: normaliser.NewParser().Parse("/* tag */ select 1")[0], expected: "SELECT"},
-		"Parenthesis":  {command: normaliser.NewParser().Parse("(SELECT 1)")[0], expected: "SELECT"},
-		"Use":          {command: normaliser.NewParser().Parse("use shop /* tag */")[0], expected: "USE"},
+		"Select":       {command: normaliser.NewParser().Parse("/* tag */ select id FROM orders WHERE id = 7")[0], expected: "select `id` from `orders` where `id` = ?"},
+		"QuotedNames":  {command: normaliser.NewParser().Parse("SELECT `data` FROM `users`")[0], expected: "select `data` from `users`"},
+		"KeywordNames": {command: normaliser.NewParser().Parse("SELECT data FROM users")[0], expected: "select `data` from `users`"},
+		"Parenthesis":  {command: normaliser.NewParser().Parse("(SELECT 1)")[0], expected: "( select ? )"},
+		"Use":          {command: normaliser.NewParser().Parse("use shop /* tag */")[0], expected: "use `shop`"},
 		"SelectedByID": {command: normaliser.UseDatabase{Name: "shop"}, expected: "USE"},
-		"Unparsed":     {command: normaliser.NewParser().Parse("SELEKT 1")[0], expected: "SELEKT"},
-		"NoKeyword":    {command: normaliser.NewParser().Parse("/* tag */ 1 SELEKT")[0], expected: "statement"},
+		"Unparsed":     {command: normaliser.NewParser().Parse("SELEKT 1 /* tag */")[0], expected: "`selekt` ?"},
+		"OnlyComment":  {command: normaliser.UnparsedQuery{SQL: "/* tag */"}, expected: "statement"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, test.expected, normaliser.CommandRoute(test.command))

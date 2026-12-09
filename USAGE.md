@@ -624,8 +624,8 @@ A candidate statement that no reference statement matches within
 `--match-window` gets an error, and quarantines the candidate as `unmatched`, as
 does a reference statement that no candidate statement claims. As for HTTP
 calls, a candidate statement with exactly one unclaimed reference statement of
-the same request and route is compared with it instead, and quarantines the
-candidate as `divergent`. The reason lists the paths where what the two
+the same request and route, which is the same statement with other values, is
+compared with it instead, and quarantines the candidate as `divergent`. The reason lists the paths where what the two
 statements pair by differs, such as `$.key.statement` or
 `$.context.settings.time_zone.minutes`, and never their values.
 
@@ -762,10 +762,17 @@ Saved replies wait for the candidate in memory. When they exceed
 `--mysql-saved-replies-bytes`, the reference is still answered in full, and the
 candidate is quarantined as `capacity`.
 
-MySQL quarantines are egress quarantines with the protocol `mysql`. Their route
-is the statement's first keyword, such as `SELECT` or `COMMIT`, or `statement`
-when it starts with none, or `command` for a command that is not a statement.
-They never include a statement or its values.
+MySQL calls and quarantines are egress traffic with the protocol `mysql`. Their
+route is the statement without its values, comments, optimiser hints or
+spacing, in lower case with every name quoted, such as
+``select `id` from `orders` where `merchant_id` = ?``. A list of two or more
+values is written `( ... )`, so the length of a list does not change the
+route. A statement that ends a transaction or names a savepoint is routed by
+what it does: `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT` or
+`ROLLBACK TO SAVEPOINT`. The command that selects a database without a
+statement is `USE`, any other command that is not a statement is `command`, and
+a statement with nothing left, such as a lone comment, is `statement`. Routes
+never include values.
 
 ### Events
 

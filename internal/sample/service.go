@@ -49,11 +49,11 @@ func New(data []byte) (*Service, error) {
 	}}, nil
 }
 
-// NewMySQL reads users from the users table of database, whose data column holds each
-// user as ProtoJSON. Each statement names the SPECTRE request it is sent for.
-func NewMySQL(database *sql.DB) *Service {
+// NewMySQL reads users as ProtoJSON from the users table of database, naming each
+// statement's SPECTRE request. Revised, it reads them as selectUsers describes.
+func NewMySQL(database *sql.DB, revised bool) *Service {
 	return &Service{users: func(ctx context.Context, id Option[string]) ([]*samplepb.User, error) {
-		return selectUsers(ctx, database, id)
+		return selectUsers(ctx, database, revised, id)
 	}}
 }
 

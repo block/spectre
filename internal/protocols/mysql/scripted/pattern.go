@@ -6,12 +6,12 @@ import (
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/opcode"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
 
+	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 )
 
@@ -20,7 +20,9 @@ import (
 type pattern struct {
 	text   string
 	digest string
-	fields []field
+	// statementRoute is the route of the pattern's statements, which normalise alike.
+	statementRoute model.Route
+	fields         []field
 }
 
 // newPattern reads a script's pattern, whose columns must all be named, each differently.
@@ -51,17 +53,17 @@ func newPattern(statements *normaliser.Parser, text string) (pattern, error) {
 		labels[resolved.label()] = true
 		fields = append(fields, resolved)
 	}
-	return pattern{text: text, digest: digest(text), fields: fields}, nil
-}
-
-// digest is a statement without its values, comments, or spacing.
-func digest(sql string) string {
-	return parser.Normalize(sql, "ON")
+	return pattern{text: text, digest: normaliser.Digest(text), statementRoute: normaliser.CommandRoute(query), fields: fields}, nil
 }
 
 // matches reports whether a statement with the digest matches the pattern.
 func (p pattern) matches(statement string) bool {
 	return p.digest == statement
+}
+
+// route groups the statements of the pattern, whichever side runs them.
+func (p pattern) route() model.Route {
+	return p.statementRoute
 }
 
 // key pairs a statement of the pattern with the same values, in the same default database.
