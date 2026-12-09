@@ -3,7 +3,6 @@
 package contain
 
 import (
-	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -11,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/alecthomas/assert/v2"
+	"github.com/alecthomas/errors"
 	"github.com/google/nftables"
 	"github.com/google/nftables/expr"
 	"golang.org/x/sys/unix"
@@ -22,8 +22,8 @@ var candidate = Config{CandidateUID: 1002, Redirects: []Redirect{
 	{UID: 1000, Port: 3306, LocalPort: 50070},
 }}
 
-// servers are the pod's name servers, which the candidate may query.
-var servers = []netip.Addr{netip.MustParseAddr("10.100.0.10"), netip.MustParseAddr("fd00::10")}
+// podNameServers are the pod's name servers, which the candidate may query.
+var podNameServers = []netip.Addr{netip.MustParseAddr("10.100.0.10"), netip.MustParseAddr("fd00::10")}
 
 func TestInstallReplacesRules(t *testing.T) {
 	type installed struct {
@@ -31,7 +31,7 @@ func TestInstallReplacesRules(t *testing.T) {
 	}
 	got := inNetworkNamespace(t, func() (installed, error) {
 		for range 2 {
-			if err := install(candidate, servers); err != nil {
+			if err := install(candidate, podNameServers); err != nil {
 				return installed{}, err
 			}
 		}
@@ -42,7 +42,7 @@ func TestInstallReplacesRules(t *testing.T) {
 		output, err := installedRules("output")
 		return installed{redirect: redirect, output: output}, err
 	})
-	assert.Equal(t, installed{redirect: redirectRules(candidate.Redirects), output: rules(candidate, servers)}, got)
+	assert.Equal(t, installed{redirect: redirectRules(candidate.Redirects), output: rules(candidate, podNameServers)}, got)
 }
 
 func TestRedirectReachesTheLocalPort(t *testing.T) {
