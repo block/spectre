@@ -158,6 +158,21 @@ MySQL, are ready.
 run at once, for ingress and for egress each. Beyond it the candidate is quarantined.
 A candidate's open [event](#events) run streams do not count toward it.
 
+HTTP bodies that the proxies hold are spooled: kept in memory, then moved to
+disk once memory runs out. These are the candidate's copy of each ingress
+request body, the reference responses that egress replays to the candidate, and
+the responses that ingress compares. A slow candidate therefore never delays
+the reference, and egress replays responses of any size, such as large
+downloads.
+
+- `--spool-memory-bytes` (32 MiB by default) limits the bytes in memory across
+  all bodies.
+- `--spool-disk-bytes` (1 GiB by default) limits the bytes on disk. A body
+  beyond it quarantines the candidate.
+- `--spool-dir` is where spool files go, the system temporary directory by
+  default. Each file is deleted as soon as it is created, so its space returns
+  once the body is no longer needed, or when the proxy exits.
+
 Containers running as different users connect to the shared sockets through
 the pod's shared `fsGroup`. A candidate that creates its own listening socket
 must make it group-writable too.

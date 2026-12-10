@@ -36,16 +36,18 @@ import (
 // Egress serves reference and candidate traffic on separate listeners. Candidate
 // requests never reach a dependency under any condition.
 type Egress struct {
-	serve            httpservice.ServeConfig
-	maxBodyBytes     int
-	transport        nethttp.RoundTripper
-	sourceResponse   func(route model.Route) Option[schema.TypeRef]
-	routes           *route.Matcher
-	destinations     []destination
-	listeners        []*netaddr.Endpoint
-	candidates       *proxy.Candidates
-	requests         chan struct{}
-	decoder          *message.Decoder
+	serve          httpservice.ServeConfig
+	maxBodyBytes   int
+	transport      nethttp.RoundTripper
+	sourceResponse func(route model.Route) Option[schema.TypeRef]
+	routes         *route.Matcher
+	destinations   []destination
+	listeners      []*netaddr.Endpoint
+	candidates     *proxy.Candidates
+	requests       chan struct{}
+	decoder        *message.Decoder
+	// memory holds decoded source responses, which outlive their recordings.
+	memory           *proxy.Budget
 	referencePoint   *point
 	candidatePoint   *point
 	referenceHandler nethttp.Handler
@@ -69,8 +71,8 @@ func NewEgress(
 	if transport == nil {
 		return nil, errors.New("transport is required")
 	}
-	if runtime.Scripts == nil || side.Candidates == nil || side.Health == nil || side.SourceResponse == nil {
-		return nil, errors.New("scripts, candidates, health and source responses are required")
+	if runtime.Scripts == nil || side.Spools == nil || side.Candidates == nil || side.Health == nil || side.SourceResponse == nil {
+		return nil, errors.New("scripts, spools, candidates, health and source responses are required")
 	}
 	candidateListen := netaddr.ParseListen(config.CandidateListen)
 	if !candidateListen.IsUnix() && !candidateListen.IsLoopback() {
@@ -93,9 +95,6 @@ func NewEgress(
 	if err != nil {
 		return nil, errors.Wrap(err, "configure request decoding")
 	}
-	// Recordings wait to be replayed, so all of them share one budget.
-	budget := proxy.NewBudget(config.RecordingBufferBytes)
-	recordingBudget := func() *proxy.Budget { return budget }
 	egress := &Egress{
 		serve:          config.ServeConfig(),
 		maxBodyBytes:   config.ComparisonMaxBodyBytes,
@@ -107,8 +106,10 @@ func NewEgress(
 		candidates:     side.Candidates,
 		requests:       make(chan struct{}, config.MaxInFlightRequests),
 		decoder:        decoder,
-		referencePoint: newPoint(side.Reference, recordingBudget, false, true),
-		candidatePoint: newPoint(side.Candidate, recordingBudget, false, true),
+		// Recordings are replayed, so they keep bodies of any size the spools hold.
+		referencePoint: newPoint(side.Reference, side.Spools, None[int](), false, true),
+		candidatePoint: newPoint(side.Candidate, side.Spools, None[int](), false, true),
+		memory:         side.Spools.Memory(),
 		health:         side.Health,
 	}
 	egress.referenceHandler = logging.New(nethttp.HandlerFunc(egress.serveReference), logger.EventReceived)
@@ -241,12 +242,12 @@ func (e *Egress) sourceDecode(request *nethttp.Request, route model.Route) decod
 	}
 	method, header := request.Method, request.Header.Clone()
 	return func(_ context.Context, recorded *recording) engine.Content {
-		response, err := recorded.response()
+		response, err := recorded.response(e.maxBodyBytes)
 		if err != nil {
 			return engine.Content{Failure: Some(err)}
 		}
 		// The decoded response outlives the recording, so it holds memory of its own.
-		hold, err := recorded.hold()
+		hold, err := reserve(e.memory, len(response.Body))
 		if err != nil {
 			return engine.Content{Failure: Some(err)}
 		}

@@ -1,7 +1,6 @@
 package http
 
 import (
-	"bytes"
 	"io"
 	nethttp "net/http"
 	"strconv"
@@ -9,15 +8,19 @@ import (
 	"time"
 
 	"github.com/alecthomas/errors"
+	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/protocols/http/message"
 	"github.com/block/spectre/internal/proxy"
+	"github.com/block/spectre/internal/spool"
 )
 
-// recording captures one response, both to decode it for comparison and to
-// replay it to a candidate. The transport writes it once; readers wait for it to finish.
+// recording captures one response, both to decode it for comparison and to replay
+// it to a candidate. The transport writes it once; readers wait for it to finish.
 type recording struct {
-	budget  *proxy.Budget
+	body *spool.Spool
+	// limit bounds the body of a recording that is only decoded, never replayed.
+	limit   Option[int]
 	started time.Time
 
 	mu            sync.Mutex
@@ -26,18 +29,15 @@ type recording struct {
 	status        int
 	header        nethttp.Header
 	contentLength int64
-	body          []byte
 	trailer       nethttp.Header
 	err           error
-	overBudget    bool
-	reserved      int
-	released      bool
+	// incomplete is why the body was not recorded whole.
+	incomplete error
 }
 
-// newRecording reserves body bytes from budget, which bounds either one response
-// or every recording that shares it.
-func newRecording(budget *proxy.Budget) *recording {
-	return &recording{budget: budget, started: time.Now()}
+// newRecording records into body, which it releases.
+func newRecording(body *spool.Spool, limit Option[int]) *recording {
+	return &recording{body: body, limit: limit, started: time.Now()}
 }
 
 // start records the response head once the upstream has answered.
@@ -50,20 +50,22 @@ func (r *recording) start(response *nethttp.Response) {
 	r.contentLength = response.ContentLength
 }
 
-// write appends body data, dropping the whole body once it exceeds the budget.
+// write appends body data, dropping the whole body once it cannot be recorded.
 func (r *recording) write(data []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.released || r.overBudget || len(data) == 0 {
+	if r.incomplete != nil || len(data) == 0 {
 		return
 	}
-	if !r.budget.Reserve(len(data)) {
-		r.overBudget = true
-		r.dropBody()
+	if limit, ok := r.limit.Get(); ok && r.body.Size()+int64(len(data)) > int64(limit) {
+		r.incomplete = errors.Errorf("response exceeds the %d byte comparison limit", limit)
+		r.body.Release()
 		return
 	}
-	r.reserved += len(data)
-	r.body = append(r.body, data...)
+	if _, err := r.body.Write(data); err != nil {
+		r.incomplete = errors.Wrap(err, "record response")
+		r.body.Release()
+	}
 }
 
 // finish completes the recording. Only the first call has any effect.
@@ -76,33 +78,16 @@ func (r *recording) finish(trailer nethttp.Header, err error) {
 	r.finished = true
 	r.trailer = trailer.Clone()
 	r.err = err
-}
-
-// Release returns the recorded body to the budget. Replay must have finished.
-func (r *recording) Release() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.released = true
-	r.dropBody()
-}
-
-// dropBody frees the body and its reservation. Callers hold r.mu.
-func (r *recording) dropBody() {
-	r.budget.Release(r.reserved)
-	r.reserved = 0
-	r.body = nil
-}
-
-// hold reserves as much memory again as the recorded body, for a decoded copy
-// of it that outlives the recording.
-func (r *recording) hold() (*reservation, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	size := len(r.body)
-	if !r.budget.Reserve(size) {
-		return nil, errors.Errorf("decoded response exceeds the %d byte recording budget", r.budget.Limit())
+	if err != nil {
+		r.body.CloseWithError(err)
+		return
 	}
-	return newReservation(r.budget, size), nil
+	_ = r.body.Close()
+}
+
+// Release frees the recorded body once every replay of it has finished.
+func (r *recording) Release() {
+	r.body.Release()
 }
 
 // reservation is memory reserved from a budget, which Release returns once.
@@ -112,8 +97,12 @@ type reservation struct {
 	once   sync.Once
 }
 
-func newReservation(budget *proxy.Budget, size int) *reservation {
-	return &reservation{budget: budget, size: size}
+// reserve claims size bytes of budget for a copy decoded from a recording that outlives it.
+func reserve(budget *proxy.Budget, size int) (*reservation, error) {
+	if !budget.Reserve(size) {
+		return nil, errors.Errorf("decoded response exceeds the %d byte spool memory limit", budget.Limit())
+	}
+	return &reservation{budget: budget, size: size}, nil
 }
 
 func (r *reservation) Release() {
@@ -124,10 +113,7 @@ func (r *reservation) Release() {
 func (r *recording) complete() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.overBudget {
-		return errors.Errorf("response exceeds the %d byte recording budget", r.budget.Limit())
-	}
-	return nil
+	return r.incomplete
 }
 
 // failure returns the transport failure, if the response did not finish.
@@ -150,18 +136,31 @@ func (r *recording) latency() time.Duration {
 	return r.firstByte.Sub(r.started)
 }
 
-// response returns the finished response for decoding, or the transport failure.
-func (r *recording) response() (message.Response, error) {
+// response reads the finished response into memory for decoding, or returns the
+// transport failure. A body larger than limit is not read.
+func (r *recording) response(limit int) (message.Response, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.err != nil {
-		return message.Response{}, errors.Wrap(r.err, "response failed")
+	response := message.Response{StatusCode: r.status, Header: r.header, Trailer: r.trailer}
+	err := r.err
+	r.mu.Unlock()
+	if err != nil {
+		return message.Response{}, errors.Wrap(err, "response failed")
 	}
-	return message.Response{StatusCode: r.status, Header: r.header, Trailer: r.trailer, Body: r.body}, nil
+	if size := r.body.Size(); size > int64(limit) {
+		return message.Response{}, errors.Errorf("response of %d bytes exceeds the %d byte comparison limit", size, limit)
+	}
+	reader := r.body.Reader()
+	defer reader.Close()
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		return message.Response{}, errors.Wrap(err, "read recorded response")
+	}
+	response.Body = body
+	return response, nil
 }
 
 // RoundTrip replays the finished recording, including a reference transport
-// failure, so the candidate sees what the reference saw.
+// failure, so the candidate sees what the reference saw. The body streams from the spool.
 func (r *recording) RoundTrip(request *nethttp.Request) (*nethttp.Response, error) {
 	if request.Body != nil {
 		if err := request.Body.Close(); err != nil {
@@ -180,7 +179,7 @@ func (r *recording) RoundTrip(request *nethttp.Request) (*nethttp.Response, erro
 		ProtoMajor:    1,
 		ProtoMinor:    1,
 		Header:        r.header.Clone(),
-		Body:          io.NopCloser(bytes.NewReader(r.body)),
+		Body:          r.body.Reader(),
 		ContentLength: r.contentLength,
 		Trailer:       r.trailer.Clone(),
 		Request:       request,

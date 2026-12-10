@@ -12,10 +12,11 @@ import (
 	"github.com/block/spectre/internal/proxy"
 	"github.com/block/spectre/internal/server/client"
 	"github.com/block/spectre/internal/server/reporter"
+	"github.com/block/spectre/internal/spool"
 )
 
 // Config contains the command-line configuration that the proxies share: scripts,
-// migration state, candidate admission, health and reporting. Providers own the rest.
+// migration state, candidate admission, spooling, health and reporting. Providers own the rest.
 type Config struct {
 	// ScriptsDir holds the comparison scripts passed to every protocol.
 	ScriptsDir string `type:"existingdir" placeholder:"DIR" help:"Directory of comparison scripts passed to both proxies."`
@@ -29,6 +30,8 @@ type Config struct {
 	MatchWindow time.Duration `default:"5s" help:"Maximum time a candidate egress call waits for an equivalent reference call before a 502."`
 	// Candidates limits candidate admission in each direction.
 	Candidates proxy.CandidatesConfig `embed:""`
+	// Spool holds request and response bodies for every protocol.
+	Spool spool.Config `embed:"" prefix:"spool-"`
 	// EgressHealthListen serves the egress proxies' own health endpoints.
 	EgressHealthListen string `default:"127.0.0.1:50062" help:"Address of the egress proxies' own /livez and /readyz, which cover every protocol's egress: host:port, or unix:<path|@abstract>."`
 	// HealthListen serves the health of every proxy, for probes.
@@ -64,6 +67,9 @@ func (c Config) Validate() error {
 		return errors.New("match window must be positive")
 	}
 	if err := c.Candidates.Validate(); err != nil {
+		return errors.WithStack(err)
+	}
+	if err := c.Spool.Validate(); err != nil {
 		return errors.WithStack(err)
 	}
 	return errors.WithStack(c.Server.Validate())

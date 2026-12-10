@@ -9,6 +9,7 @@ import (
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/proxy"
 	"github.com/block/spectre/internal/schema"
+	"github.com/block/spectre/internal/spool"
 	"github.com/block/spectre/internal/state"
 )
 
@@ -45,6 +46,8 @@ type Side struct {
 	Health *health.Handler
 	// Nodes are the migration-state nodes with this kind, when the mirror has a state.
 	Nodes Option[[]state.KindNode]
+	// Spools holds bodies too large for memory. Every protocol and direction shares its budgets.
+	Spools *spool.Store
 	// SourceResponse is the type that replacements read an endpoint's responses as.
 	// It is None for every ingress route.
 	SourceResponse func(route model.Route) Option[schema.TypeRef]

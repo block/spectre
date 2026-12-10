@@ -18,6 +18,7 @@ import (
 	"github.com/block/spectre/internal/protocols/http/script"
 	"github.com/block/spectre/internal/proxy"
 	"github.com/block/spectre/internal/schema"
+	"github.com/block/spectre/internal/spool"
 	"github.com/block/spectre/internal/state"
 )
 
@@ -29,13 +30,25 @@ type shared struct {
 	EgressCandidates  *proxy.Candidates
 	Calls             *proxy.CallCounter
 	Requests          *proxy.RequestCounter
+	Spools            *spool.Store
 	HTTP              script.Handle
 }
 
-func newShared(ctx context.Context, t *testing.T, engineConfig engine.Config, candidates proxy.CandidatesConfig) *shared {
+// newSpoolConfig is the default spool configuration, in a directory the test removes.
+func newSpoolConfig(t *testing.T) spool.Config {
+	t.Helper()
+	config := spool.NewConfig()
+	config.Dir = t.TempDir()
+	return config
+}
+
+func newShared(ctx context.Context, t *testing.T, engineConfig engine.Config, candidates proxy.CandidatesConfig, spools spool.Config) *shared {
 	t.Helper()
 	quarantine := proxy.NewSharedQuarantine()
+	store, err := spool.New(spools)
+	assert.NoError(t, err)
 	built := &shared{
+		Spools:            store,
 		IngressCandidates: proxy.NewCandidates(candidates, model.Ingress, quarantine),
 		EgressCandidates:  proxy.NewCandidates(candidates, model.Egress, quarantine),
 		Calls:             proxy.NewCallCounter(),
@@ -62,6 +75,7 @@ func (s *shared) runtime(nodes Option[[]state.KindNode]) protocols.Runtime {
 			Quarantiner:    s.IngressCandidates,
 			Health:         health.New(http.NotFoundHandler()),
 			Nodes:          nodes,
+			Spools:         s.Spools,
 			SourceResponse: func(model.Route) Option[schema.TypeRef] { return None[schema.TypeRef]() },
 		}),
 		Egress: Some(protocols.Side{
@@ -71,6 +85,7 @@ func (s *shared) runtime(nodes Option[[]state.KindNode]) protocols.Runtime {
 			Candidates:  s.EgressCandidates,
 			Quarantiner: s.EgressCandidates,
 			Health:      health.New(http.NotFoundHandler()),
+			Spools:      s.Spools,
 			SourceResponse: func(route model.Route) Option[schema.TypeRef] {
 				return s.Engine.EgressSourceResponse(script.Protocol, route)
 			},
@@ -137,7 +152,7 @@ func newIngressWithState(
 	migration Option[state.State],
 ) (*testIngress, error) {
 	t.Helper()
-	return newIngressOn(t, newShared(t.Context(), t, engineConfig, proxy.NewCandidatesConfig()), config, transport, loader, migration)
+	return newIngressOn(t, newShared(t.Context(), t, engineConfig, proxy.NewCandidatesConfig(), newSpoolConfig(t)), config, transport, loader, migration)
 }
 
 func newIngressOn(

@@ -15,8 +15,6 @@ type EgressConfig struct {
 	// Destinations maps each request host to its upstream URL, using the backend
 	// URL forms that ingress accepts.
 	Destinations map[string]string `name:"destination" placeholder:"HOST=URL" help:"Upstream URL for requests to HOST: http, https, h2c, http+unix:<socket>, or h2c+unix:<socket>. HOST may be a glob, such as *.example. Repeat for each dependency."`
-	// RecordingBufferBytes limits recorded reference responses across all requests.
-	RecordingBufferBytes int `default:"33554432" help:"Maximum reference response bytes recorded across all requests."`
 	// ServerConfig holds the configuration shared with ingress.
 	ServerConfig `embed:""`
 }
@@ -32,8 +30,5 @@ func NewEgressConfig() EgressConfig {
 
 // Validate checks that the egress has usable resource limits.
 func (c EgressConfig) Validate() error {
-	if err := requirePositive(limit[int]{name: "recording buffer size", value: c.RecordingBufferBytes}); err != nil {
-		return err
-	}
 	return errors.WithStack(c.ServerConfig.Validate())
 }
