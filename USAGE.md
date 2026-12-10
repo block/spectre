@@ -193,6 +193,15 @@ connection never reaches it. Run the proxy as a user that no redirect names,
 or its own connections to the database are redirected back to it. Redirecting
 uid 0 is refused.
 
+A client that dials its dependency by host name, such as a Java service's
+database, needs DNS before any redirect applies. Add `--allow-dns` to let the
+candidate's queries, over UDP and TCP to port 53, reach the name servers that
+`/etc/resolv.conf` lists, and only those. The candidate then resolves every
+name as the pod does, but still connects only where a redirect sends it.
+`--allow-dns` fails when `/etc/resolv.conf` lists no name server. A service
+mesh that sends DNS queries to a local agent instead, such as Istio's DNS
+capture, is not supported.
+
 ## What a mirror does
 
 ### Ingress
