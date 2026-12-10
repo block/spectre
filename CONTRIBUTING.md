@@ -6,14 +6,6 @@ See [USAGE.md](USAGE.md) for how to run and configure SPECTRE.
 
 Build the local Alpine-based image with `bit container`.
 
-Build the [demo](demo/README.md) image with `bit demo`. It carries the sample
-services and their comparison config for the containers of
-[`demo/mirror-pod.yaml`](demo/mirror-pod.yaml).
-
-`bit test-mirror-pod` runs that pod in a local kind cluster with Docker and
-checks that it mirrors, replays egress, and refuses the candidate's direct IP
-traffic.
-
 ## Web frontend
 
 The SPECTRE server's web frontend is a React and TypeScript app in

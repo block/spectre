@@ -161,7 +161,6 @@ A candidate's open [event](#events) run streams do not count toward it.
 Containers running as different users connect to the shared sockets through
 the pod's shared `fsGroup`. A candidate that creates its own listening socket
 must make it group-writable too.
-[`demo/mirror-pod.yaml`](demo/mirror-pod.yaml) lays out such a pod.
 
 ### Containing a candidate container
 

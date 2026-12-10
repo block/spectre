@@ -99,7 +99,7 @@ jobs:
       - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
       - id: cache-day
         run: echo "day=$(TZ=Australia/Sydney date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
-      # Reads the Test job's cache, so building the images' binaries reuses its
+      # Reads the Test job's cache, so building the image's binaries reuses its
       # compiled Go packages. Only the Test job saves it.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
         with:
@@ -108,5 +108,3 @@ jobs:
           restore-keys: build-test-${{ steps.cache-day.outputs.day }}-
       - name: Build and test container
         run: bit test-container
-      - name: Build demo container
-        run: bit demo
