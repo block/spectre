@@ -35,11 +35,11 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
+      - uses: actions/checkout@v7.0.1
+      - uses: cashapp/activate-hermit@v1.1.6
       - id: cache-day
         run: echo "day=$(TZ=Australia/Sydney date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
+      - uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ env.BUILD_CACHE_PATHS }}
           key: build-test-${{ steps.cache-day.outputs.day }}-${{ github.sha }}
@@ -47,7 +47,7 @@ jobs:
       - name: Run tests
         run: bit test
       - if: github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/save@v6.1.0
+        uses: actions/cache/save@v6.1.0
         with:
           path: ${{ env.BUILD_CACHE_PATHS }}
           key: build-test-${{ steps.cache-day.outputs.day }}-${{ github.sha }}
@@ -56,13 +56,13 @@ jobs:
     name: Integration
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
+      - uses: actions/checkout@v7.0.1
+      - uses: cashapp/activate-hermit@v1.1.6
       - id: cache-day
         run: echo "day=$(TZ=Australia/Sydney date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
       # Reads the Test job's cache, which holds most of the packages these
       # tests compile. Only the Test job saves it.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
+      - uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ env.BUILD_CACHE_PATHS }}
           key: build-test-${{ steps.cache-day.outputs.day }}-${{ github.sha }}
@@ -74,11 +74,11 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
+      - uses: actions/checkout@v7.0.1
+      - uses: cashapp/activate-hermit@v1.1.6
       - id: cache-day
         run: echo "day=$(TZ=Australia/Sydney date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
+      - uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ env.BUILD_CACHE_PATHS }}
           key: build-lint-${{ steps.cache-day.outputs.day }}-${{ github.sha }}
@@ -86,7 +86,7 @@ jobs:
       - name: Run lint checks
         run: bit lint
       - if: github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/save@v6.1.0
+        uses: actions/cache/save@v6.1.0
         with:
           path: ${{ env.BUILD_CACHE_PATHS }}
           key: build-lint-${{ steps.cache-day.outputs.day }}-${{ github.sha }}
@@ -95,13 +95,13 @@ jobs:
     name: Container
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
+      - uses: actions/checkout@v7.0.1
+      - uses: cashapp/activate-hermit@v1.1.6
       - id: cache-day
         run: echo "day=$(TZ=Australia/Sydney date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
       # Reads the Test job's cache, so building the image's binaries reuses its
       # compiled Go packages. Only the Test job saves it.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
+      - uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ env.BUILD_CACHE_PATHS }}
           key: build-test-${{ steps.cache-day.outputs.day }}-${{ github.sha }}
