@@ -125,11 +125,6 @@ explicit test-container(version = "dev") = exec.test {
   command = "container.test.sh #{local-image(version = version).ref} #{version}"
   inputs = ["scripts/container.test.sh"]
 }
-# Runs the demo image as a multi-container mirror pod in a local kind cluster.
-explicit test-mirror-pod = exec.test {
-  command = "mirror-pod.test.sh #{demo-image.ref}"
-  inputs = ["scripts/mirror-pod.test.sh", "demo/mirror-pod.yaml", "bin/kind", "bin/kubectl"]
-}
 fmt-go[go-module] = go.fmt { dir = go-module }
 fmt-check-go[go-module] = go.fmt-l { dir = go-module }
 fmt-action-pins = exec {
@@ -216,18 +211,6 @@ explicit local-image(version = "dev") = docker.image {
   build_contexts = { binaries = "dist/image/#{version}" }
   depends_on = [image-bin[host-goarch, "spectre"](version = version)]
 }
-# The demo image carries the sample descriptors, so generate them first.
-explicit demo-image = docker.image {
-  tag = "spectre-demo"
-  dockerfile = "demo/Dockerfile"
-  build_contexts = { binaries = "dist/image/demo" }
-  depends_on = [
-    sample-descriptors,
-    image-bin[host-goarch, "spectre"](version = "demo"),
-    image-bin[host-goarch, "spectre-sample"](version = "demo"),
-    image-bin[host-goarch, "spectre-sample-forecasts"](version = "demo"),
-  ]
-}
 explicit publish-release-image(registry : string, image-tag : string, version : string) = docker.image {
   tag = "#{registry}/spectre:#{image-tag}"
   platform = ["linux/amd64", "linux/arm64"]
@@ -243,9 +226,6 @@ group sample = [sample-bin, sample-forecasts-bin]
 
 # Build the spectre container image.
 group container = [local-image]
-
-# Build the demo container image.
-group demo = [demo-image]
 
 # Publish the spectre container image.
 group publish-container(registry : string, image-tag : string, version : string) = [publish-release-image(registry = registry, image-tag = image-tag, version = version)]
