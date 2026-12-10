@@ -31,10 +31,10 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
+      - uses: cashapp/activate-hermit@v1.1.6
       - uses: $/.github/actions/build-cache
         with:
           name: test
@@ -47,10 +47,10 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
+      - uses: cashapp/activate-hermit@v1.1.6
       # Reads the Test job's cache, which holds most of the packages these
       # tests compile. Only the Test job saves it.
       - uses: $/.github/actions/build-cache
@@ -64,10 +64,10 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
+      - uses: cashapp/activate-hermit@v1.1.6
       - uses: $/.github/actions/build-cache
         with:
           name: lint
@@ -83,10 +83,10 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
+      - uses: cashapp/activate-hermit@v1.1.6
       # Reads the Test job's cache, so building the image's binaries reuses its
       # compiled Go packages. Only the Test job saves it.
       - uses: $/.github/actions/build-cache
