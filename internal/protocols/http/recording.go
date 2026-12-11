@@ -20,7 +20,8 @@ import (
 // it to a candidate. The transport writes it once; readers wait for it to finish.
 type recording struct {
 	body *spool.Spool
-	// limit bounds the body of a recording that is only decoded, never replayed.
+	// limit bounds the body of a recording that is only decoded, never replayed. Such a
+	// recording reports a body it could not keep only to decodings that read it.
 	limit Option[int]
 	// digests hashes the whole body, even past limit, for responses compared as Bytes.
 	digests bool
@@ -34,12 +35,10 @@ type recording struct {
 	contentLength int64
 	trailer       nethttp.Header
 	err           error
-	// incomplete is why the body was not recorded whole.
+	// incomplete is why the body was not recorded whole. A digest still covers all of it.
 	incomplete error
 	// digester hashes the body once the response starts, if the recording digests it.
 	digester Option[*message.Digester]
-	// overflow reports that a digested body exceeded limit, so only its digest is kept.
-	overflow bool
 }
 
 // newRecording records into body, which it releases.
@@ -67,15 +66,11 @@ func (r *recording) write(data []byte) {
 	if digester, ok := r.digester.Get(); ok {
 		digester.Append(data)
 	}
-	if r.incomplete != nil || r.overflow || len(data) == 0 {
+	if r.incomplete != nil || len(data) == 0 {
 		return
 	}
 	if limit, ok := r.limit.Get(); ok && r.body.Size()+int64(len(data)) > int64(limit) {
-		if r.digests {
-			r.overflow = true
-		} else {
-			r.incomplete = errors.Errorf("response exceeds the %d byte comparison limit", limit)
-		}
+		r.incomplete = errors.Errorf("response exceeds the %d byte comparison limit", limit)
 		r.body.Release()
 		return
 	}
@@ -133,10 +128,14 @@ func (r *reservation) Release() {
 	r.once.Do(func() { r.budget.Release(r.size) })
 }
 
-// complete reports whether the finished recording holds the whole response body.
+// complete reports why a finished recording that is replayed does not hold the whole
+// response body. One that is only decoded reports it when a decoding reads the body.
 func (r *recording) complete() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.limit.Ok() {
+		return nil
+	}
 	return r.incomplete
 }
 
@@ -174,7 +173,7 @@ func (r *recording) response(ctx context.Context, limit int, budget *proxy.Budge
 // transport failure. A rule can be selected from it before the body is copied.
 func (r *recording) head(ctx context.Context) (message.Response, error) {
 	r.mu.Lock()
-	response := message.Response{StatusCode: r.status, Header: r.header, Trailer: r.trailer, Overflow: r.overflow}
+	response := message.Response{StatusCode: r.status, Header: r.header, Trailer: r.trailer}
 	err := r.err
 	digester := r.digester
 	r.mu.Unlock()
@@ -195,8 +194,11 @@ func (r *recording) head(ctx context.Context) (message.Response, error) {
 // withBody adds a copy of the recorded body, up to limit, to head. The copy holds
 // memory from budget until the caller releases it.
 func (r *recording) withBody(head message.Response, limit int, budget *proxy.Budget) (message.Response, *reservation, error) {
-	if head.Overflow {
-		return head, newReservation(budget, 0), nil
+	r.mu.Lock()
+	incomplete := r.incomplete
+	r.mu.Unlock()
+	if incomplete != nil {
+		return message.Response{}, nil, incomplete
 	}
 	size := r.body.Size()
 	if size > int64(limit) {

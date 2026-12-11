@@ -413,12 +413,12 @@ func TestDecodesDigestedResponses(t *testing.T) {
 	`)
 	digested := func(status int, digest message.Digest) message.Response {
 		response := httpResponse(status, "application/octet-stream", "")
-		response.Overflow, response.Digest = true, Some(message.DigestResult{Digest: digest})
+		response.Digest = Some(message.DigestResult{Digest: digest})
 		return response
 	}
 	failedDigest := func(err error) message.Response {
 		response := httpResponse(http.StatusOK, "application/octet-stream", "")
-		response.Overflow, response.Digest = true, Some(message.DigestResult{Err: err})
+		response.Digest = Some(message.DigestResult{Err: err})
 		return response
 	}
 	withDigestFailure := func(response message.Response) message.Response {
@@ -453,10 +453,6 @@ func TestDecodesDigestedResponses(t *testing.T) {
 			method: http.MethodGet, path: "/text", response: withDigestFailure(httpResponse(http.StatusOK, "text/plain", "small")),
 			expected: decoded{status: Some("200"), message: Some(typedValue{declared: "string", value: "small"})},
 		},
-		"TextOverflow": {
-			method: http.MethodGet, path: "/text", response: digested(http.StatusOK, message.Digest{}),
-			expected: decoded{status: Some("200"), failure: "response exceeds the comparison size limit"},
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			content := decoder.Responses(test.method, test.path, "", http.Header{}).Decode(t.Context(), test.response)
@@ -466,6 +462,8 @@ func TestDecodesDigestedResponses(t *testing.T) {
 	}
 	assert.True(t, decoder.Responses(http.MethodGet, "/download", "", http.Header{}).Digests())
 	assert.False(t, decoder.Responses(http.MethodGet, "/text", "", http.Header{}).Digests())
+	assert.False(t, decoder.Responses(http.MethodGet, "/download", "", http.Header{}).Select(t.Context(), http.StatusOK, http.Header{}).ReadsBody())
+	assert.True(t, decoder.Responses(http.MethodGet, "/text", "", http.Header{}).Select(t.Context(), http.StatusOK, http.Header{}).ReadsBody())
 }
 
 func TestRulesDecodeUnionResponses(t *testing.T) {

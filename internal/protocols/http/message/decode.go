@@ -59,8 +59,6 @@ type Response struct {
 	Trailer    http.Header
 	// Body contains at most the configured capture limit.
 	Body []byte
-	// Overflow reports that the body exceeded that limit, so only a Bytes match can compare it.
-	Overflow bool
 	// Digest is the whole body's, for responses that may be compared as Bytes.
 	Digest Option[DigestResult]
 }
@@ -225,9 +223,6 @@ func (p decoding) decode(response Response) engine.Content {
 	if isDigest(p.declared) {
 		message, err := p.decodeDigest(response.StatusCode, response.Digest)
 		return newContent(status, message, err)
-	}
-	if response.Overflow {
-		return engine.Content{Status: status, Failure: Some(errors.New("response exceeds the comparison size limit"))}
 	}
 	if _, text := p.declared.(schema.StringType); text {
 		message, err := p.decodeText(response)

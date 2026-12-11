@@ -462,16 +462,17 @@ func TestComparisonNeedsSpoolMemoryForResponseCopy(t *testing.T) {
 	assert.NoError(t, handler.Shutdown(t.Context()))
 }
 
-// A rule that never reads the body, such as a Bytes match or ignore(), needs no memory
-// to copy it.
-func TestRulesThatSkipTheBodyNeedNoSpoolMemory(t *testing.T) {
+// A rule that never reads the body, such as a Bytes match or ignore(), needs no spool
+// to record or copy it. A rule that reads it fails when the spool cannot hold it.
+func TestRulesThatSkipTheBodyNeedNoSpool(t *testing.T) {
 	candidateAddress := acceptingAddress(t)
 	for name, test := range map[string]struct {
 		path     string
 		expected comparisonRecord
 	}{
-		"Bytes":  {path: "/download/object", expected: comparisonRecord{Route: "GET /download/object", Outcome: "equivalent"}},
-		"Ignore": {path: "/archive/object", expected: comparisonRecord{Route: "GET /archive/object", Outcome: "skipped", Reason: `rule http("GET /archive/{name}") ignores the response`}},
+		"Bytes":    {path: "/download/object", expected: comparisonRecord{Route: "GET /download/object", Outcome: "equivalent"}},
+		"Ignore":   {path: "/archive/object", expected: comparisonRecord{Route: "GET /archive/object", Outcome: "skipped", Reason: `rule http("GET /archive/{name}") ignores the response`}},
+		"Compared": {path: "/compared/item", expected: comparisonRecord{Route: "GET /compared/item", Outcome: "unable", Reason: "reference: record response: spooled data exceeds the 0 byte disk limit"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
@@ -481,7 +482,7 @@ func TestRulesThatSkipTheBodyNeedNoSpoolMemory(t *testing.T) {
 			ctx := withLogs(t, logs)
 			config := newTestConfig(t, "http://"+acceptingAddress(t), "http://"+candidateAddress)
 			spools := newSpoolConfig(t)
-			spools.MemoryBytes = 0
+			spools.MemoryBytes, spools.DiskBytes = 0, 0
 			handler, err := newIngressOn(t, newShared(ctx, t, newEngineConfig(t), proxy.NewCandidatesConfig(), spools), config, transport,
 				Some[httpprotocol.DescriptorLoader](matchingDescriptorLoader()), None[state.State]())
 			assert.NoError(t, err)
