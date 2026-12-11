@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/alecthomas/assert/v2"
+	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/engine"
@@ -412,7 +413,16 @@ func TestDecodesDigestedResponses(t *testing.T) {
 	`)
 	digested := func(status int, digest message.Digest) message.Response {
 		response := httpResponse(status, "application/octet-stream", "")
-		response.Overflow, response.Digest = true, Some(digest)
+		response.Overflow, response.Digest = true, Some(message.DigestResult{Digest: digest})
+		return response
+	}
+	failedDigest := func(err error) message.Response {
+		response := httpResponse(http.StatusOK, "application/octet-stream", "")
+		response.Overflow, response.Digest = true, Some(message.DigestResult{Err: err})
+		return response
+	}
+	withDigestFailure := func(response message.Response) message.Response {
+		response.Digest = Some(message.DigestResult{Err: errors.New("unsupported Content-Encoding")})
 		return response
 	}
 	for name, test := range map[string]struct {
@@ -434,6 +444,14 @@ func TestDecodesDigestedResponses(t *testing.T) {
 		"BytesWithoutDigest": {
 			method: http.MethodGet, path: "/download", response: httpResponse(http.StatusOK, "text/plain", "small"),
 			expected: decoded{status: Some("200"), failure: "response body was not digested"},
+		},
+		"BytesDigestFailed": {
+			method: http.MethodGet, path: "/download", response: failedDigest(errors.New("unsupported Content-Encoding")),
+			expected: decoded{status: Some("200"), failure: "digest response body: unsupported Content-Encoding"},
+		},
+		"TextIgnoresDigestFailure": {
+			method: http.MethodGet, path: "/text", response: withDigestFailure(httpResponse(http.StatusOK, "text/plain", "small")),
+			expected: decoded{status: Some("200"), message: Some(typedValue{declared: "string", value: "small"})},
 		},
 		"TextOverflow": {
 			method: http.MethodGet, path: "/text", response: digested(http.StatusOK, message.Digest{}),

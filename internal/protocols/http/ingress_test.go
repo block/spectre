@@ -604,6 +604,46 @@ func TestComparesLargeResponsesAsBytes(t *testing.T) {
 	}
 }
 
+// Only a selected Bytes rule needs a body's digest, and a bodyless response has no
+// encoding to remove.
+func TestBytesRulesTolerateUndigestibleResponses(t *testing.T) {
+	candidateAddress := acceptingAddress(t)
+	for name, test := range map[string]struct {
+		method   string
+		path     string
+		encoding string
+		body     string
+		expected comparisonRecord
+	}{
+		"BodylessGzip": {
+			method: http.MethodHead, path: "/download/object", encoding: "gzip",
+			expected: comparisonRecord{Route: "HEAD /download/object", Outcome: "equivalent"},
+		},
+		"IgnoredUnsupportedEncoding": {
+			method: http.MethodGet, path: "/archive/object", encoding: "br", body: "compressed",
+			expected: comparisonRecord{Route: "GET /archive/object", Outcome: "skipped", Reason: `rule http("GET /archive/{name}") ignores the response`},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+				header := http.Header{"Content-Type": {"application/octet-stream"}, "Content-Encoding": {test.encoding}}
+				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(test.body)), Request: request}, nil
+			})
+			logs := &syncBuffer{}
+			ctx := withLogs(t, logs)
+			handler := newTestHandlerWithFakeBackends(t, candidateAddress, transport)
+			serveIngress(ctx, t, handler)
+
+			handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, test.method, "http://proxy.example"+test.path, nil))
+
+			test.expected.Event, test.expected.Protocol = "correlation", "http"
+			assert.Equal(t, []comparisonRecord{test.expected}, waitForRecords[comparisonRecord](t, logs, "Response comparison completed", 1))
+			assert.False(t, handler.Candidates().QuarantineStatus().Ok())
+			assert.NoError(t, handler.Shutdown(t.Context()))
+		})
+	}
+}
+
 func TestClassifiesResponsesForComparison(t *testing.T) {
 	candidateAddress := acceptingAddress(t)
 	for name, test := range map[string]struct {
@@ -1840,7 +1880,9 @@ ingress.http("GET /failing/{name}").status((status) => status >= 500).match<Text
 ingress.http("GET /compared/{name}").match<Payload>();
 ingress.http("POST /compared/{name}").match<Payload>();
 ingress.http("GET /ignored/{name}").ignore();
-ingress.http("GET /download/{name}").match<Bytes>();
+ingress.http("/download/{name}").match<Bytes>();
+ingress.http("GET /archive/{name}").responseHeader("X-Archive", "yes").match<Bytes>();
+ingress.http("GET /archive/{name}").ignore();
 `
 
 // comparisonRecord is a "Response comparison completed" log record without its timing.

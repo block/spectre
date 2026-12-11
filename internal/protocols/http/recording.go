@@ -172,11 +172,12 @@ func (r *recording) response(ctx context.Context, limit int, budget *proxy.Budge
 		return message.Response{}, nil, errors.Wrap(err, "response failed")
 	}
 	if digester, ok := digester.Get(); ok {
-		digest, err := digester.Wait(ctx)
+		// A digest failure only matters if a Bytes rule selects the response.
+		result, err := digester.Result(ctx)
 		if err != nil {
 			return message.Response{}, nil, errors.Wrap(err, "digest response")
 		}
-		response.Digest = Some(digest)
+		response.Digest = Some(result)
 	}
 	if response.Overflow {
 		return response, newReservation(budget, 0), nil

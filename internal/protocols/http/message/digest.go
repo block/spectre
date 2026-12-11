@@ -27,18 +27,20 @@ type Digest struct {
 // writes never fail or stall, even on a bad encoding, so it can follow a body bound elsewhere.
 type Digester struct {
 	writer *io.PipeWriter
-	result *future.Future[digested]
+	result *future.Future[DigestResult]
 }
 
-type digested struct {
-	digest Digest
-	err    error
+// DigestResult is a body's digest, or why it could not be taken. A response keeps a
+// failure until a rule is selected, because only a Bytes match needs the digest.
+type DigestResult struct {
+	Digest Digest
+	Err    error
 }
 
 // NewDigester returns a digester for a body sent with header, which names its encodings.
 func NewDigester(header http.Header) *Digester {
 	reader, writer := io.Pipe()
-	digester := &Digester{writer: writer, result: future.New[digested]()}
+	digester := &Digester{writer: writer, result: future.New[DigestResult]()}
 	go digester.run(reader, header.Values("Content-Encoding"))
 	return digester
 }
@@ -51,7 +53,7 @@ func (d *Digester) run(reader *io.PipeReader, encodings []string) {
 	if err == nil && drainErr != nil {
 		err = errors.Wrap(drainErr, "read body")
 	}
-	d.result.Set(digested{digest: digest, err: err})
+	d.result.Set(DigestResult{Digest: digest, Err: err})
 }
 
 // Append hashes data, waiting until it is consumed. It never fails, even on a bad
@@ -77,11 +79,18 @@ func (d *Digester) Close(err error) {
 
 // Wait returns the digest of the whole body once it is closed.
 func (d *Digester) Wait(ctx context.Context) (Digest, error) {
-	result, err := d.result.Wait(ctx)
+	result, err := d.Result(ctx)
 	if err != nil {
-		return Digest{}, errors.Wrap(err, "wait for body digest")
+		return Digest{}, err
 	}
-	return result.digest, result.err
+	return result.Digest, result.Err
+}
+
+// Result returns the digest or its failure once the body is closed. It fails only
+// when ctx ends first.
+func (d *Digester) Result(ctx context.Context) (DigestResult, error) {
+	result, err := d.result.Wait(ctx)
+	return result, errors.Wrap(err, "wait for body digest")
 }
 
 // digestBody hashes body after removing its encodings. S3's aws-chunked framing is
@@ -95,7 +104,13 @@ func digestBody(body io.Reader, values []string) (Digest, error) {
 			}
 		}
 	}
-	decoded := body
+	buffered := bufio.NewReader(body)
+	// Bodyless responses, such as HEAD and 304, keep their Content-Encoding, so an empty
+	// body has no encoding to remove.
+	if _, err := buffered.Peek(1); errors.Is(err, io.EOF) {
+		encodings = nil
+	}
+	var decoded io.Reader = buffered
 	if index := slices.Index(encodings, "aws-chunked"); index >= 0 {
 		decoded = newAWSChunkedReader(decoded)
 		encodings = slices.Delete(encodings, index, index+1)

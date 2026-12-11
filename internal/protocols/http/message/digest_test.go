@@ -63,6 +63,21 @@ func TestDigestsDecodedBodies(t *testing.T) {
 	}
 }
 
+// Bodyless responses keep their Content-Encoding, but have nothing to decode.
+func TestDigestsEmptyEncodedBodyAsEmpty(t *testing.T) {
+	for _, encoding := range []string{"gzip", "aws-chunked", "br"} {
+		t.Run(encoding, func(t *testing.T) {
+			digester := message.NewDigester(http.Header{"Content-Encoding": {encoding}})
+			digester.Close(nil)
+
+			digest, err := digester.Wait(t.Context())
+
+			assert.NoError(t, err)
+			assert.Equal(t, message.Digest{SHA256: sha256Hex("")}, digest)
+		})
+	}
+}
+
 func TestDigestOfIncompleteBodyFails(t *testing.T) {
 	digester := message.NewDigester(http.Header{})
 	_, err := digester.Write([]byte("partial"))

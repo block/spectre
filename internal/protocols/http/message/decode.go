@@ -62,7 +62,7 @@ type Response struct {
 	// Overflow reports that the body exceeded that limit, so only a Bytes match can compare it.
 	Overflow bool
 	// Digest is the whole body's, for responses that may be compared as Bytes.
-	Digest Option[Digest]
+	Digest Option[DigestResult]
 }
 
 // ResponsePlan decodes the responses to one ingress request. Its rules select
@@ -244,11 +244,15 @@ func (p decoding) decodeText(response Response) (Option[schema.Value], error) {
 
 // decodeDigest compares the body by its digest, except for empty HEAD, 204, and 304
 // responses, which have no message.
-func (p decoding) decodeDigest(statusCode int, digested Option[Digest]) (Option[schema.Value], error) {
-	digest, ok := digested.Get()
+func (p decoding) decodeDigest(statusCode int, digested Option[DigestResult]) (Option[schema.Value], error) {
+	result, ok := digested.Get()
 	if !ok {
 		return None[schema.Value](), errors.New("response body was not digested")
 	}
+	if result.Err != nil {
+		return None[schema.Value](), errors.Wrap(result.Err, "digest response body")
+	}
+	digest := result.Digest
 	if p.bodyless(statusCode) && digest.Size == 0 {
 		return None[schema.Value](), nil
 	}
