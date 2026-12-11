@@ -1087,12 +1087,17 @@ func TestSpoolsRequestBodyLargerThanMemoryForSlowCandidate(t *testing.T) {
 	handler, err := newIngressOn(t, newShared(t.Context(), t, newEngineConfig(t), proxy.NewCandidatesConfig(), spools), config, transport,
 		Some[httpprotocol.DescriptorLoader](matchingDescriptorLoader()), None[state.State]())
 	assert.NoError(t, err)
-	serveIngress(t.Context(), t, handler)
+	logs := &syncBuffer{}
+	ctx := withLogs(t, logs)
+	serveIngress(ctx, t, handler)
 	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "http://proxy.example/upload", strings.NewReader(body)))
+	handler.ServeHTTP(response, httptest.NewRequestWithContext(ctx, http.MethodPost, "http://proxy.example/compared/upload", strings.NewReader(body)))
 
 	assert.Equal(t, http.StatusNoContent, response.Code)
 	assert.Equal(t, body, <-candidateBody)
+	// Comparison finishes after both responses, so wait for it before checking quarantine.
+	assert.Equal(t, []comparisonRecord{{Event: "correlation", Protocol: "http", Route: "POST /compared/upload", Outcome: "equivalent"}},
+		waitForRecords[comparisonRecord](t, logs, "Response comparison completed", 1))
 	assert.False(t, handler.Candidates().QuarantineStatus().Ok())
 	assert.NoError(t, handler.Shutdown(t.Context()))
 }
