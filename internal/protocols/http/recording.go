@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"io"
 	nethttp "net/http"
 	"strconv"
@@ -19,8 +20,11 @@ import (
 // it to a candidate. The transport writes it once; readers wait for it to finish.
 type recording struct {
 	body *spool.Spool
-	// limit bounds the body of a recording that is only decoded, never replayed.
-	limit   Option[int]
+	// limit bounds the body of a recording that is only decoded, never replayed. Such a
+	// recording reports a body it could not keep only to decodings that read it.
+	limit Option[int]
+	// digests hashes the whole body, even past limit, for responses compared as Bytes.
+	digests bool
 	started time.Time
 
 	mu            sync.Mutex
@@ -31,13 +35,15 @@ type recording struct {
 	contentLength int64
 	trailer       nethttp.Header
 	err           error
-	// incomplete is why the body was not recorded whole.
+	// incomplete is why the body was not recorded whole. A digest still covers all of it.
 	incomplete error
+	// digester hashes the body once the response starts, if the recording digests it.
+	digester Option[*message.Digester]
 }
 
 // newRecording records into body, which it releases.
-func newRecording(body *spool.Spool, limit Option[int]) *recording {
-	return &recording{body: body, limit: limit, started: time.Now()}
+func newRecording(body *spool.Spool, limit Option[int], digests bool) *recording {
+	return &recording{body: body, limit: limit, digests: digests, started: time.Now()}
 }
 
 // start records the response head once the upstream has answered.
@@ -48,12 +54,18 @@ func (r *recording) start(response *nethttp.Response) {
 	r.status = response.StatusCode
 	r.header = response.Header.Clone()
 	r.contentLength = response.ContentLength
+	if r.digests {
+		r.digester = Some(message.NewDigester(response.Header))
+	}
 }
 
 // write appends body data, dropping the whole body once it cannot be recorded.
 func (r *recording) write(data []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if digester, ok := r.digester.Get(); ok {
+		digester.Append(data)
+	}
 	if r.incomplete != nil || len(data) == 0 {
 		return
 	}
@@ -78,6 +90,9 @@ func (r *recording) finish(trailer nethttp.Header, err error) {
 	r.finished = true
 	r.trailer = trailer.Clone()
 	r.err = err
+	if digester, ok := r.digester.Get(); ok {
+		digester.Close(err)
+	}
 	if err != nil {
 		r.body.CloseWithError(err)
 		return
@@ -97,22 +112,30 @@ type reservation struct {
 	once   sync.Once
 }
 
+func newReservation(budget *proxy.Budget, size int) *reservation {
+	return &reservation{budget: budget, size: size}
+}
+
 // reserve claims size bytes of budget for a copy of a recorded body.
 func reserve(budget *proxy.Budget, size int) (*reservation, error) {
 	if !budget.Reserve(size) {
 		return nil, errors.Errorf("response copy exceeds the %d byte spool memory limit", budget.Limit())
 	}
-	return &reservation{budget: budget, size: size}, nil
+	return newReservation(budget, size), nil
 }
 
 func (r *reservation) Release() {
 	r.once.Do(func() { r.budget.Release(r.size) })
 }
 
-// complete reports whether the finished recording holds the whole response body.
+// complete reports why a finished recording that is replayed does not hold the whole
+// response body. One that is only decoded reports it when a decoding reads the body.
 func (r *recording) complete() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.limit.Ok() {
+		return nil
+	}
 	return r.incomplete
 }
 
@@ -138,13 +161,44 @@ func (r *recording) latency() time.Duration {
 
 // response copies the finished response, up to limit, for decoding, or returns the
 // transport failure. The copy holds memory from budget until the caller releases it.
-func (r *recording) response(limit int, budget *proxy.Budget) (message.Response, *reservation, error) {
+func (r *recording) response(ctx context.Context, limit int, budget *proxy.Budget) (message.Response, *reservation, error) {
+	head, err := r.head(ctx)
+	if err != nil {
+		return message.Response{}, nil, err
+	}
+	return r.withBody(head, limit, budget)
+}
+
+// head returns the finished response without its body, but with its digest, or the
+// transport failure. A rule can be selected from it before the body is copied.
+func (r *recording) head(ctx context.Context) (message.Response, error) {
 	r.mu.Lock()
 	response := message.Response{StatusCode: r.status, Header: r.header, Trailer: r.trailer}
 	err := r.err
+	digester := r.digester
 	r.mu.Unlock()
 	if err != nil {
-		return message.Response{}, nil, errors.Wrap(err, "response failed")
+		return message.Response{}, errors.Wrap(err, "response failed")
+	}
+	if digester, ok := digester.Get(); ok {
+		// A digest failure only matters if a Bytes rule selects the response.
+		result, err := digester.Result(ctx)
+		if err != nil {
+			return message.Response{}, errors.Wrap(err, "digest response")
+		}
+		response.Digest = Some(result)
+	}
+	return response, nil
+}
+
+// withBody adds a copy of the recorded body, up to limit, to head. The copy holds
+// memory from budget until the caller releases it.
+func (r *recording) withBody(head message.Response, limit int, budget *proxy.Budget) (message.Response, *reservation, error) {
+	r.mu.Lock()
+	incomplete := r.incomplete
+	r.mu.Unlock()
+	if incomplete != nil {
+		return message.Response{}, nil, incomplete
 	}
 	size := r.body.Size()
 	if size > int64(limit) {
@@ -161,8 +215,8 @@ func (r *recording) response(limit int, budget *proxy.Budget) (message.Response,
 		hold.Release()
 		return message.Response{}, nil, errors.Wrap(err, "read recorded response")
 	}
-	response.Body = body
-	return response, hold, nil
+	head.Body = body
+	return head, hold, nil
 }
 
 // RoundTrip replays the finished recording, including a reference transport

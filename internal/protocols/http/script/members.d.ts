@@ -15,7 +15,7 @@ declare module "spectre" {
   /** The comparable parts of a response. Members left out are not compared. */
   export interface Response<T> {
     status?: number;
-    body?: T extends Text ? string : T;
+    body?: T extends Text ? string : T extends Bytes ? import("spectre.http").Digest : T;
   }
 
   /** Selects responses; rules apply in declaration order, and the first that selects a response decides. */
@@ -27,7 +27,7 @@ declare module "spectre" {
     requestHeader(name: string, select: HeaderSelect): IngressHTTPRule;
     /** Narrows the rule to responses whose header matches, as requestHeader does. Each side selects by its own. */
     responseHeader(name: string, select: HeaderSelect): IngressHTTPRule;
-    /** Decodes the selected responses' bodies as T, Text, or unknown, then normalises each response. */
+    /** Decodes the selected responses' bodies as T, Text, Bytes, or unknown, then normalises each response. */
     match<T>(normalise?: (response: Response<T>) => Response<T>): void;
     /** Skips comparison of the selected responses; they are never quarantined. */
     ignore(): void;
@@ -41,7 +41,7 @@ declare module "spectre" {
   export interface EgressHTTPRule {
     /** Lets reference requests here that no candidate request claims in the match window expire unquarantined. */
     optional(): EgressHTTPRule;
-    /** Decodes the selected requests' bodies as T. */
+    /** Decodes the selected requests' bodies as T, or pairs them by exact path, query, and body as Text or Bytes. */
     match<T extends object>(): void;
     /** Replaces reference requests to source, declared with match<S>(), and decodes its responses as U. */
     replaces<S extends object, U extends object>(source: string): EgressReplacement<S, U>;

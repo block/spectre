@@ -232,13 +232,16 @@ func typeArguments(checker *ts.Checker, call spectreCall, spectre spectreFiles) 
 			values = append(values, path)
 			continue
 		}
-		body := index == 0 && call.arguments == TypeArgumentsBody
-		name, err := bodyTypeName(resolved, body, spectre)
+		arguments := TypeArgumentsSchema
+		if index == 0 {
+			arguments = call.arguments
+		}
+		name, err := bodyTypeName(resolved, arguments, spectre)
 		if err != nil {
 			return insertion{}, nil, errors.Errorf("%s: spectre.%s type argument %s: %v", ts.Location(node), call.display, checker.TypeToString(resolved), err)
 		}
-		if name != TextTypeName && name != UnknownTypeName {
-			references = append(references, schema.Reference{Node: node, AllowsUnion: body})
+		if name != TextTypeName && name != BytesTypeName && name != UnknownTypeName {
+			references = append(references, schema.Reference{Node: node, AllowsUnion: arguments == TypeArgumentsBody})
 		}
 		values = append(values, string(name))
 	}
@@ -254,10 +257,11 @@ func typeArguments(checker *ts.Checker, call spectreCall, spectre spectreFiles) 
 	return insertion{offset: call.node.AsCallExpression().Arguments.Loc.Pos(), text: strings.Join(encoded, ", ")}, references, nil
 }
 
-// bodyTypeName names a schema type, or the spectre Text type or unknown where a rule's body may have them.
-func bodyTypeName(resolved *ts.Type, body bool, spectre spectreFiles) (schema.TypeRef, error) {
+// bodyTypeName names a schema type, or the spectre Text or Bytes type or unknown where
+// arguments allow them.
+func bodyTypeName(resolved *ts.Type, arguments TypeArguments, spectre spectreFiles) (schema.TypeRef, error) {
 	if resolved.Flags()&ts.TypeFlagsUnknown != 0 {
-		if !body {
+		if arguments != TypeArgumentsBody {
 			return "", errors.New("only ingress rules may compare bodies as unknown")
 		}
 		return UnknownTypeName, nil
@@ -266,8 +270,14 @@ func bodyTypeName(resolved *ts.Type, body bool, spectre spectreFiles) (schema.Ty
 	if symbol == nil || len(symbol.Declarations()) == 0 || !spectre.declares(symbol.Declarations()[0]) {
 		return errors.WithStack2(schema.TypeName(resolved))
 	}
-	if !body || symbol.Name() != "Text" {
-		return "", errors.New("only ingress rules may compare bodies as Text")
+	if arguments != TypeArgumentsBody && arguments != TypeArgumentsRequest {
+		return "", errors.Errorf("only HTTP match calls may compare bodies as %s", symbol.Name())
 	}
-	return TextTypeName, nil
+	switch symbol.Name() {
+	case "Text":
+		return TextTypeName, nil
+	case "Bytes":
+		return BytesTypeName, nil
+	}
+	return "", errors.Errorf("%s is not a body type", symbol.Name())
 }

@@ -2,8 +2,10 @@ package http_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -362,6 +364,74 @@ func TestPairsRequestsByDeclaredEndpointPattern(t *testing.T) {
 		{Event: "correlation", Protocol: "http", Route: pattern},
 		{Event: "correlation", Protocol: "http", Route: pattern},
 	}, waitForRecords[matchRecord](t, harness.Logs, "Candidate request matched a reference request", 2))
+}
+
+func TestPairsRequestsByExactBody(t *testing.T) {
+	var calls atomic.Int32
+	upstream := newUpstream(t, func(writer http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		body, _ := io.ReadAll(request.Body)
+		_, _ = io.WriteString(writer, fmt.Sprintf("stored %d bytes", len(body)))
+	})
+	upload := strings.Repeat("large object ", 100)
+	chunked := http.Header{"Content-Encoding": {"aws-chunked"}}
+	unmatched := responseView{Status: http.StatusBadGateway, Body: "no matching reference response\n"}
+	for name, test := range map[string]struct {
+		method string
+		path   string
+		// candidatePath is the candidate's path when it differs from the reference's.
+		candidatePath string
+		header        http.Header
+		reference     string
+		candidate     string
+		expected      responseView
+	}{
+		// Each side signs its chunks differently, but the decoded uploads are the same.
+		"Bytes": {
+			method: http.MethodPut, path: "/objects/a/b", header: chunked,
+			reference: awsChunkedBody(upload, "reference"), candidate: awsChunkedBody(upload, "candidate"),
+			expected: responseView{Status: http.StatusOK, Body: fmt.Sprintf("stored %d bytes", len(awsChunkedBody(upload, "reference")))},
+		},
+		"BytesDiffer": {
+			method: http.MethodPut, path: "/objects/a/b", header: chunked,
+			reference: awsChunkedBody(upload, "reference"), candidate: awsChunkedBody(upload+"!", "candidate"),
+			expected: unmatched,
+		},
+		"BytesPathDiffers": {
+			method: http.MethodPut, path: "/objects/a/b", candidatePath: "/objects/a/c", header: chunked,
+			reference: awsChunkedBody(upload, "reference"), candidate: awsChunkedBody(upload, "candidate"),
+			expected: unmatched,
+		},
+		"Text": {
+			method: http.MethodPost, path: "/search", header: http.Header{"Content-Type": {"application/xml"}},
+			reference: "<q>rain</q>", candidate: "<q>rain</q>",
+			expected: responseView{Status: http.StatusOK, Body: "stored 11 bytes"},
+		},
+		"TextDiffers": {
+			method: http.MethodPost, path: "/search", header: http.Header{"Content-Type": {"application/xml"}},
+			reference: "<q>rain</q>", candidate: "<q>snow</q>",
+			expected: unmatched,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls.Store(0)
+			harness := newHarness(t, upstream)
+			harness.Config.ComparisonMaxBodyBytes = 16
+			harness.Engine.MatchWindow = 200 * time.Millisecond
+			harness.declareEndpoints(t, `
+spectre.egress.http("PUT weather.example/objects/{key...}").match<spectre.Bytes>();
+spectre.egress.http("POST weather.example/search").match<spectre.Text>();
+`)
+			harness.Start(t)
+			candidatePath := cmp.Or(test.candidatePath, test.path)
+
+			sendRaw(t, harness.Reference, test.method, test.path, test.header, test.reference)
+			response := sendRaw(t, harness.Candidate, test.method, candidatePath, test.header, test.candidate)
+
+			assert.Equal(t, test.expected, responseView{Status: response.Status, Body: response.Body})
+			assert.Equal(t, int32(1), calls.Load())
+		})
+	}
 }
 
 func TestServeShutsDownWhileCandidateWaits(t *testing.T) {
@@ -752,6 +822,21 @@ func sendWithBaggage(t *testing.T, listener net.Listener, host string, body stri
 		request.Header.Add("Baggage", line)
 	}
 	return do(t, request, host)
+}
+
+// sendRaw makes a request with header and body for the dependency through one egress listener.
+func sendRaw(t *testing.T, listener net.Listener, method, requestPath string, header http.Header, body string) responseView {
+	t.Helper()
+	request, err := http.NewRequest(method, "http://"+listener.Addr().String()+requestPath, strings.NewReader(body))
+	assert.NoError(t, err)
+	request.Header = header.Clone()
+	request.Header.Set("Baggage", requestBaggage)
+	return do(t, request, dependencyHost)
+}
+
+// awsChunkedBody frames content as one S3 aws-chunked chunk signed with signature.
+func awsChunkedBody(content, signature string) string {
+	return fmt.Sprintf("%x;chunk-signature=%s\r\n%s\r\n0;chunk-signature=%s\r\n\r\n", len(content), signature, content, signature)
 }
 
 // getPath makes a GET request for the dependency through one egress listener.

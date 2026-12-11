@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/alecthomas/assert/v2"
+	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/engine"
@@ -403,6 +404,66 @@ func TestRulesSelectEachResponse(t *testing.T) {
 			assert.Equal(t, test.rule != "", content.Normalise.Ok())
 		})
 	}
+}
+
+func TestDecodesDigestedResponses(t *testing.T) {
+	decoder := newDecoder(t, `
+		spectre.ingress.http("/download").match<spectre.Bytes>();
+		spectre.ingress.http("GET /text").match<spectre.Text>();
+	`)
+	digested := func(status int, digest message.Digest) message.Response {
+		response := httpResponse(status, "application/octet-stream", "")
+		response.Digest = Some(message.DigestResult{Digest: digest})
+		return response
+	}
+	failedDigest := func(err error) message.Response {
+		response := httpResponse(http.StatusOK, "application/octet-stream", "")
+		response.Digest = Some(message.DigestResult{Err: err})
+		return response
+	}
+	withDigestFailure := func(response message.Response) message.Response {
+		response.Digest = Some(message.DigestResult{Err: errors.New("unsupported Content-Encoding")})
+		return response
+	}
+	for name, test := range map[string]struct {
+		method   string
+		path     string
+		response message.Response
+		expected decoded
+	}{
+		"Bytes": {
+			method: http.MethodGet, path: "/download", response: digested(http.StatusOK, message.Digest{Size: 1 << 30, SHA256: "abc"}),
+			expected: decoded{status: Some("200"), message: Some(typedValue{
+				declared: script.Digest, value: map[string]any{"size": float64(1 << 30), "sha256": "abc"},
+			})},
+		},
+		"BytesHead": {
+			method: http.MethodHead, path: "/download", response: digested(http.StatusOK, message.Digest{SHA256: "empty"}),
+			expected: decoded{status: Some("200")},
+		},
+		"BytesWithoutDigest": {
+			method: http.MethodGet, path: "/download", response: httpResponse(http.StatusOK, "text/plain", "small"),
+			expected: decoded{status: Some("200"), failure: "response body was not digested"},
+		},
+		"BytesDigestFailed": {
+			method: http.MethodGet, path: "/download", response: failedDigest(errors.New("unsupported Content-Encoding")),
+			expected: decoded{status: Some("200"), failure: "digest response body: unsupported Content-Encoding"},
+		},
+		"TextIgnoresDigestFailure": {
+			method: http.MethodGet, path: "/text", response: withDigestFailure(httpResponse(http.StatusOK, "text/plain", "small")),
+			expected: decoded{status: Some("200"), message: Some(typedValue{declared: "string", value: "small"})},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			content := decoder.Responses(test.method, test.path, "", http.Header{}).Decode(t.Context(), test.response)
+
+			assert.Equal(t, test.expected, describe(t, content))
+		})
+	}
+	assert.True(t, decoder.Responses(http.MethodGet, "/download", "", http.Header{}).Digests())
+	assert.False(t, decoder.Responses(http.MethodGet, "/text", "", http.Header{}).Digests())
+	assert.False(t, decoder.Responses(http.MethodGet, "/download", "", http.Header{}).Select(t.Context(), http.StatusOK, http.Header{}).ReadsBody())
+	assert.True(t, decoder.Responses(http.MethodGet, "/text", "", http.Header{}).Select(t.Context(), http.StatusOK, http.Header{}).ReadsBody())
 }
 
 func TestRulesDecodeUnionResponses(t *testing.T) {

@@ -1,6 +1,8 @@
 package http_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -460,6 +462,41 @@ func TestComparisonNeedsSpoolMemoryForResponseCopy(t *testing.T) {
 	assert.NoError(t, handler.Shutdown(t.Context()))
 }
 
+// A rule that never reads the body, such as a Bytes match or ignore(), needs no spool
+// to record or copy it. A rule that reads it fails when the spool cannot hold it.
+func TestRulesThatSkipTheBodyNeedNoSpool(t *testing.T) {
+	candidateAddress := acceptingAddress(t)
+	for name, test := range map[string]struct {
+		path     string
+		expected comparisonRecord
+	}{
+		"Bytes":    {path: "/download/object", expected: comparisonRecord{Route: "GET /download/object", Outcome: "equivalent"}},
+		"Ignore":   {path: "/archive/object", expected: comparisonRecord{Route: "GET /archive/object", Outcome: "skipped", Reason: `rule http("GET /archive/{name}") ignores the response`}},
+		"Compared": {path: "/compared/item", expected: comparisonRecord{Route: "GET /compared/item", Outcome: "unable", Reason: "reference: record response: spooled data exceeds the 0 byte disk limit"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("small")), Request: request}, nil
+			})
+			logs := &syncBuffer{}
+			ctx := withLogs(t, logs)
+			config := newTestConfig(t, "http://"+acceptingAddress(t), "http://"+candidateAddress)
+			spools := newSpoolConfig(t)
+			spools.MemoryBytes, spools.DiskBytes = 0, 0
+			handler, err := newIngressOn(t, newShared(ctx, t, newEngineConfig(t), proxy.NewCandidatesConfig(), spools), config, transport,
+				Some[httpprotocol.DescriptorLoader](matchingDescriptorLoader()), None[state.State]())
+			assert.NoError(t, err)
+			serveIngress(ctx, t, handler)
+
+			handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodGet, "http://proxy.example"+test.path, nil))
+
+			test.expected.Event, test.expected.Protocol = "correlation", "http"
+			assert.Equal(t, []comparisonRecord{test.expected}, waitForRecords[comparisonRecord](t, logs, "Response comparison completed", 1))
+			assert.NoError(t, handler.Shutdown(t.Context()))
+		})
+	}
+}
+
 // A request no rule declares and whose content type is unrecognised is a gap in the
 // scripts, so it quarantines rather than skips.
 func TestUndeclaredContentTypeQuarantinesCandidate(t *testing.T) {
@@ -553,6 +590,90 @@ func TestRulesCompareOnlyTheStatusOfServerErrors(t *testing.T) {
 
 			test.expected.Event, test.expected.Protocol, test.expected.Route = "correlation", "http", "GET /failing/item"
 			assert.Equal(t, []comparisonRecord{test.expected}, waitForRecords[comparisonRecord](t, logs, "Response comparison completed", 1))
+			assert.NoError(t, handler.Shutdown(t.Context()))
+		})
+	}
+}
+
+// Bytes compares bodies past the comparison limit by their decoded digest.
+func TestComparesLargeResponsesAsBytes(t *testing.T) {
+	candidateAddress := acceptingAddress(t)
+	download := strings.Repeat("large object ", 100)
+	for name, test := range map[string]struct {
+		candidate string
+		gzip      bool
+		expected  comparisonRecord
+	}{
+		"Same":        {candidate: download, expected: comparisonRecord{Outcome: "equivalent"}},
+		"SameGzipped": {candidate: download, gzip: true, expected: comparisonRecord{Outcome: "equivalent"}},
+		"Different":   {candidate: download + "!", expected: comparisonRecord{Outcome: "divergent", Differences: []string{"~ $.sha256", "~ $.size"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+				header, body := http.Header{"Content-Type": {"application/octet-stream"}}, []byte(download)
+				if request.URL.Host == candidateAddress {
+					body = []byte(test.candidate)
+					if test.gzip {
+						header.Set("Content-Encoding", "gzip")
+						body = gzipped(t, body)
+					}
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(body)), Request: request}, nil
+			})
+			logs := &syncBuffer{}
+			ctx := withLogs(t, logs)
+			config := newTestConfig(t, "http://"+acceptingAddress(t), "http://"+candidateAddress)
+			config.ComparisonMaxBodyBytes = 16
+			handler, err := newIngress(t, config, newEngineConfig(t), transport, Some[httpprotocol.DescriptorLoader](matchingDescriptorLoader()))
+			assert.NoError(t, err)
+			serveIngress(ctx, t, handler)
+
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://proxy.example/download/object", nil))
+
+			assert.Equal(t, download, response.Body.String())
+			test.expected.Event, test.expected.Protocol, test.expected.Route = "correlation", "http", "GET /download/object"
+			assert.Equal(t, []comparisonRecord{test.expected}, waitForRecords[comparisonRecord](t, logs, "Response comparison completed", 1))
+			assert.NoError(t, handler.Shutdown(t.Context()))
+		})
+	}
+}
+
+// Only a selected Bytes rule needs a body's digest, and a bodyless response has no
+// encoding to remove.
+func TestBytesRulesTolerateUndigestibleResponses(t *testing.T) {
+	candidateAddress := acceptingAddress(t)
+	for name, test := range map[string]struct {
+		method   string
+		path     string
+		encoding string
+		body     string
+		expected comparisonRecord
+	}{
+		"BodylessGzip": {
+			method: http.MethodHead, path: "/download/object", encoding: "gzip",
+			expected: comparisonRecord{Route: "HEAD /download/object", Outcome: "equivalent"},
+		},
+		"IgnoredUnsupportedEncoding": {
+			method: http.MethodGet, path: "/archive/object", encoding: "br", body: "compressed",
+			expected: comparisonRecord{Route: "GET /archive/object", Outcome: "skipped", Reason: `rule http("GET /archive/{name}") ignores the response`},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+				header := http.Header{"Content-Type": {"application/octet-stream"}, "Content-Encoding": {test.encoding}}
+				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(test.body)), Request: request}, nil
+			})
+			logs := &syncBuffer{}
+			ctx := withLogs(t, logs)
+			handler := newTestHandlerWithFakeBackends(t, candidateAddress, transport)
+			serveIngress(ctx, t, handler)
+
+			handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, test.method, "http://proxy.example"+test.path, nil))
+
+			test.expected.Event, test.expected.Protocol = "correlation", "http"
+			assert.Equal(t, []comparisonRecord{test.expected}, waitForRecords[comparisonRecord](t, logs, "Response comparison completed", 1))
+			assert.False(t, handler.Candidates().QuarantineStatus().Ok())
 			assert.NoError(t, handler.Shutdown(t.Context()))
 		})
 	}
@@ -1788,12 +1909,15 @@ func acceptingAddress(t *testing.T) string {
 // ingressScript compares or ignores the /compared and /ignored fixture routes, and
 // compares only the status of /failing server errors.
 const ingressScript = `
-import { ingress, type Text } from "spectre";
+import { ingress, type Bytes, type Text } from "spectre";
 import type { Payload } from "test";
 ingress.http("GET /failing/{name}").status((status) => status >= 500).match<Text>(({ status }) => ({ status }));
 ingress.http("GET /compared/{name}").match<Payload>();
 ingress.http("POST /compared/{name}").match<Payload>();
 ingress.http("GET /ignored/{name}").ignore();
+ingress.http("/download/{name}").match<Bytes>();
+ingress.http("GET /archive/{name}").responseHeader("X-Archive", "yes").match<Bytes>();
+ingress.http("GET /archive/{name}").ignore();
 `
 
 // comparisonRecord is a "Response comparison completed" log record without its timing.
@@ -1805,6 +1929,16 @@ type comparisonRecord struct {
 	// Differences are diff lines, as in spectre status.
 	Differences []string `json:"differences"`
 	Reason      string   `json:"reason"`
+}
+
+func gzipped(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buffer bytes.Buffer
+	writer := gzip.NewWriter(&buffer)
+	_, err := writer.Write(data)
+	assert.NoError(t, err)
+	assert.NoError(t, writer.Close())
+	return buffer.Bytes()
 }
 
 func newTestHandler(t *testing.T, reference, candidate string) *testIngress {

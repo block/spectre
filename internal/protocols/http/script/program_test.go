@@ -29,6 +29,21 @@ func TestDeclaresRulesAndEndpoints(t *testing.T) {
 	assert.Equal(t, []endpoint{}, endpoints(program, model.Ingress))
 }
 
+func TestDeclaresTextAndBytesBodies(t *testing.T) {
+	program, handle, err := newProgram(t, `
+		spectre.ingress.http("GET /v1/download").match<spectre.Bytes>(({ status, body }) => ({ status, body: { size: body?.size ?? 0, sha256: "" } }));
+		spectre.egress.http("PUT storage.example/{bucket}/{key...}").match<spectre.Bytes>();
+		spectre.egress.http("POST storage.example/{bucket}/{key...}").match<spectre.Text>();
+	`)
+	assert.NoError(t, err)
+
+	assert.Equal(t, []rule{{`http("GET /v1/download")`, script.ActionMatch{Type: objectType(t, program, script.Digest), Normalises: true}}}, rules(program, handle))
+	assert.Equal(t, []endpoint{
+		{script.Protocol, "PUT storage.example/{bucket}/{key...}", script.BytesRequest},
+		{script.Protocol, "POST storage.example/{bucket}/{key...}", script.TextRequest},
+	}, endpoints(program, model.Egress))
+}
+
 func TestMatchesNamedUnions(t *testing.T) {
 	program, handle, err := newProgram(t, `
 		type Local = v1.Square | v1.Circle;
@@ -190,10 +205,6 @@ func TestRejectsUncheckedRegistrations(t *testing.T) {
 		"IgnoreTypeArgument": {
 			files:   fstest.MapFS{"test.ts": scriptFile(`spectre.ingress.http("GET /_status").ignore<v1.Response>();`)},
 			message: "Expected 0 type arguments, but got 1.",
-		},
-		"TextEgress": {
-			files:   fstest.MapFS{"test.ts": scriptFile(`spectre.egress.http("GET weather.example/v1/forecast").match<spectre.Text>();`)},
-			message: "only ingress rules may compare bodies as Text",
 		},
 		"UnknownEgress": {
 			files:   fstest.MapFS{"test.ts": scriptFile(`spectre.egress.http("GET weather.example/v1/forecast").match<unknown>();`)},

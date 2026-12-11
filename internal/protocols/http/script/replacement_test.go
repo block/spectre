@@ -120,7 +120,7 @@ func TestRejectsInvalidReplacements(t *testing.T) {
 		"TextSourceResponse": {
 			body:    rule + `.replaces<v1.User, spectre.Text>("POST users.example/v1/users");`,
 			typed:   true,
-			message: "only ingress rules may compare bodies as Text",
+			message: "only HTTP match calls may compare bodies as Text",
 		},
 		"ResponseFunctionReturnsWrongType": {
 			body:    replaces + `.using<v1.User, v1.Response>((request) => request, () => ({ name: "" }));`,

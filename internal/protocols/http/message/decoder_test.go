@@ -323,6 +323,54 @@ func TestBindsTextWithoutDescriptors(t *testing.T) {
 	}
 }
 
+func TestDecodesExactRequests(t *testing.T) {
+	decoder := newDecoder(t, `
+		spectre.egress.http("PUT objects.example/{key...}").match<spectre.Bytes>();
+		spectre.egress.http("POST objects.example/search").match<spectre.Text>();
+	`)
+	upload := func(digest Option[message.Digest]) message.Request {
+		return message.Request{Method: http.MethodPut, Host: "objects.example", Path: "/a/b", RawQuery: "x=1", Header: http.Header{}, Digest: digest}
+	}
+	search := func(header http.Header, body []byte) message.Request {
+		return message.Request{Method: http.MethodPost, Host: "objects.example", Path: "/search", Header: header, Body: body}
+	}
+	for name, test := range map[string]struct {
+		request  message.Request
+		expected typedValue
+		message  string
+	}{
+		"Bytes": {
+			request: upload(Some(message.Digest{Size: 3, SHA256: "abc"})),
+			expected: typedValue{declared: script.BytesRequest, value: map[string]any{
+				"path": "/a/b", "query": "x=1", "body": map[string]any{"size": float64(3), "sha256": "abc"},
+			}},
+		},
+		"BytesWithoutDigest": {request: upload(None[message.Digest]()), message: "request body was not digested"},
+		"Text": {
+			request:  search(http.Header{}, []byte("<query/>")),
+			expected: typedValue{declared: script.TextRequest, value: map[string]any{"path": "/search", "query": "", "body": "<query/>"}},
+		},
+		"GzipText": {
+			request:  search(http.Header{"Content-Encoding": []string{"gzip"}}, gzipBytes(t, []byte("<query/>"))),
+			expected: typedValue{declared: script.TextRequest, value: map[string]any{"path": "/search", "query": "", "body": "<query/>"}},
+		},
+		"BinaryText": {request: search(http.Header{}, []byte{0xff}), message: "Text body is not UTF-8"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			decoded, err := decoder.Request(test.request)
+			if test.message != "" {
+				assert.Error(t, err)
+				assert.Contains(t, err.Error(), test.message)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, test.expected, typedOf(t, decoded))
+		})
+	}
+	assert.True(t, decoder.DigestsRequest(http.MethodPut, "objects.example", "/a/b"))
+	assert.False(t, decoder.DigestsRequest(http.MethodPost, "objects.example", "/search"))
+}
+
 // buildDecoder loads the scripts and reads their endpoints, as servers do.
 func buildDecoder(t *testing.T, set *descriptorpb.FileDescriptorSet, declarations, scripts map[string]string) (*message.Decoder, error) {
 	t.Helper()

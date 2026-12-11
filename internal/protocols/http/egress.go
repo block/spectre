@@ -198,7 +198,10 @@ func (e *Egress) serveReference(writer nethttp.ResponseWriter, request *nethttp.
 	upstream := e.upstream(request)
 	// Snapshot the request now, because the engine may decode it after the handler returns.
 	snapshot := newMessageRequest(request)
-	captured := newRequestCapture(e.maxBodyBytes)
+	var captured requestSink = newRequestCapture(e.maxBodyBytes)
+	if e.decoder.DigestsRequest(snapshot.Method, snapshot.Host, snapshot.Path) {
+		captured = newRequestDigest(request.Header)
+	}
 	outbound := request.Clone(ctx)
 	switch {
 	case !upstream.Ok():
@@ -213,11 +216,9 @@ func (e *Egress) serveReference(writer nethttp.ResponseWriter, request *nethttp.
 		if _, configured := e.destination(snapshot.Host); !configured {
 			return nil, errors.Errorf("reference request to unconfigured host %q", snapshot.Host)
 		}
-		body, overflow, err := captured.wait(ctx)
-		if err != nil {
+		if err := captured.fill(ctx, &snapshot); err != nil {
 			return nil, err
 		}
-		snapshot.Body, snapshot.Overflow = body, overflow
 		return errors.WithStack2(e.decoder.Request(snapshot))
 	}
 	route := e.route(request)
@@ -235,22 +236,22 @@ func (e *Egress) serveReference(writer nethttp.ResponseWriter, request *nethttp.
 }
 
 // sourceDecode decodes the reference responses that replacements read, and no others.
-func (e *Egress) sourceDecode(request *nethttp.Request, route model.Route) decodeFunc {
+func (e *Egress) sourceDecode(request *nethttp.Request, route model.Route) responseDecoder {
 	name, source := e.sourceResponse(route).Get()
 	if !source {
-		return noDecode
+		return noDecode()
 	}
 	method, header := request.Method, request.Header.Clone()
-	return func(_ context.Context, recorded *recording) engine.Content {
+	return newResponseDecoder(func(ctx context.Context, recorded *recording) engine.Content {
 		// The decoded response outlives the recording, so it keeps the copy's memory.
-		response, hold, err := recorded.response(e.maxBodyBytes, e.memory)
+		response, hold, err := recorded.response(ctx, e.maxBodyBytes, e.memory)
 		if err != nil {
 			return engine.Content{Failure: Some(err)}
 		}
 		content := e.decoder.SourceResponse(method, header, name, response)
 		content.Hold = Some[engine.Raw](hold)
 		return content
-	}
+	}, false)
 }
 
 // destination returns the upstream of the first destination that matches a host,
@@ -308,16 +309,28 @@ func (e *Egress) serveCandidate(writer nethttp.ResponseWriter, request *nethttp.
 		nethttp.Error(writer, "request ID is invalid", nethttp.StatusBadGateway)
 		return
 	}
-	payload := func(context.Context) (schema.Value, error) {
+	payload := func(ctx context.Context) (schema.Value, error) {
 		if _, configured := e.destination(request.Host); !configured {
 			return nil, errors.Errorf("candidate request to unconfigured host %q", request.Host)
+		}
+		captured := newMessageRequest(request)
+		if e.decoder.DigestsRequest(captured.Method, captured.Host, captured.Path) {
+			// The body is never forwarded, so only its digest is kept.
+			digester := message.NewDigester(request.Header)
+			_, err := io.Copy(digester, request.Body)
+			digester.Close(err)
+			digest, err := digester.Wait(ctx)
+			if err != nil {
+				return nil, errors.Wrap(err, "digest candidate request body")
+			}
+			captured.Digest = Some(digest)
+			return errors.WithStack2(e.decoder.Request(captured))
 		}
 		limit := e.maxBodyBytes
 		body, err := io.ReadAll(io.LimitReader(request.Body, int64(limit)+1))
 		if err != nil {
 			return nil, errors.Wrap(err, "read candidate request body")
 		}
-		captured := newMessageRequest(request)
 		captured.Body, captured.Overflow = body[:min(len(body), limit)], len(body) > limit
 		return errors.WithStack2(e.decoder.Request(captured))
 	}
@@ -330,7 +343,7 @@ func (e *Egress) serveCandidate(writer nethttp.ResponseWriter, request *nethttp.
 		e.answer(writer, request, route, answer.Message)
 		return
 	}
-	e.candidatePoint.respond(writer, request, decision, None[*httputil.ReverseProxy](), noDecode)
+	e.candidatePoint.respond(writer, request, decision, None[*httputil.ReverseProxy](), noDecode())
 }
 
 // answer writes a replacement response. One that cannot be encoded quarantines the

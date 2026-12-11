@@ -146,6 +146,12 @@ func (d *definition) matchEndpoint(pattern string, optional bool, call sobek.Fun
 		panic(d.runtime.NewTypeError("spectre.%s requires a type name", qualified))
 	}
 	typeName := d.scope.TypeNameArgument(call, 0, qualified, "type name")
+	switch typeName {
+	case javascript.TextTypeName:
+		typeName = TextRequest
+	case javascript.BytesTypeName:
+		typeName = BytesRequest
+	}
 	d.scope.DeclareEndpoint(javascript.NewEndpoint(model.Egress, Protocol, pattern, typeName, optional))
 }
 
@@ -298,6 +304,8 @@ func (d *definition) bodyType(name schema.TypeRef) schema.Type {
 	switch name {
 	case javascript.TextTypeName:
 		return schema.StringType{}
+	case javascript.BytesTypeName:
+		name = Digest
 	case javascript.UnknownTypeName:
 		return schema.UnknownType{}
 	}
