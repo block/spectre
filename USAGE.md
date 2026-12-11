@@ -698,18 +698,24 @@ do this.
 When the candidate reads the same data with different statements, for example
 one JOIN where the reference ran a statement per row, a script can declare that
 the candidate's statements replace the reference's. Each statement is a
-`SELECT` pattern with `?` in place of each value, and it must name its columns
-rather than select `*`. A statement matches a pattern when the two normalise
-alike: values, comments, spacing and case do not matter. A statement that
-matches any pattern pairs by pattern and values, whichever side runs it, so the
-candidate can still run one of the reference's statements unchanged. Statements
-that match no pattern pair as before.
+`SELECT` pattern with `?` in place of each value. A statement matches a pattern
+when the two normalise alike: values, comments, spacing and case do not matter.
+A statement that matches any pattern pairs by pattern and values, whichever side
+runs it, so the candidate can still run one of the reference's statements
+unchanged. Statements that match no pattern pair as before.
+
+A reference pattern may select `*` or `t.*`, as Rails' `find_by` does, because
+its reply names the columns. `t.*` selects the reply's columns of the table the
+statement calls `t`, and `*` every column, each leaving one column for each named
+column after it. SPECTRE builds the replies to candidate statements, so a
+candidate pattern must name its columns.
 
 Scripts see values and rows as text, with `null` for NULL. A row's fields are
 named as MySQL names the reply's columns: by each column's `AS` name, or by the
 column's own name, so `o.id` is `id`. A pattern that gives two columns the same
-name, as a self join can, fails to load until `AS` renames one. One side has a
-single statement, and that decides where `using` runs:
+name, as a self join can, fails to load until `AS` renames one. A reply whose
+`*` selects two columns of the same name is not split, and its claim throws. One
+side has a single statement, and that decides where `using` runs:
 
 - `egress.mysql.statement(...).replaces(...)` replaces the reference's
   statements with one candidate statement. `using` runs for each candidate
