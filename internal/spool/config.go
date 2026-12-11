@@ -11,6 +11,8 @@ type Config struct {
 	Dir string `placeholder:"DIR" help:"Directory for spool files, which are deleted as soon as they are created. Defaults to the system temporary directory."`
 	// MemoryBytes is shared by every spool before any spills to disk.
 	MemoryBytes int `default:"33554432" help:"Maximum bytes spooled in memory across all requests and responses. Beyond it, spools move to disk."`
+	// StreamMemoryBytes stops one spool from taking all of MemoryBytes.
+	StreamMemoryBytes int `default:"4194304" help:"Maximum bytes one request or response keeps in memory. Beyond it, that spool moves to disk."`
 	// DiskBytes is shared by every spool once it spills to disk.
 	DiskBytes int `default:"1073741824" help:"Maximum bytes spooled to disk across all requests and responses. Beyond it, the candidate is quarantined."`
 }
@@ -28,6 +30,9 @@ func NewConfig() Config {
 func (c Config) Validate() error {
 	if c.MemoryBytes < 0 {
 		return errors.New("spool memory size must not be negative")
+	}
+	if c.StreamMemoryBytes < 0 {
+		return errors.New("spool stream memory size must not be negative")
 	}
 	if c.DiskBytes < 0 {
 		return errors.New("spool disk size must not be negative")

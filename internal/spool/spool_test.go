@@ -16,27 +16,34 @@ import (
 
 func newStore(t *testing.T, memory, disk int) (*spool.Store, string) {
 	t.Helper()
-	dir := t.TempDir()
-	store, err := spool.New(spool.Config{Dir: dir, MemoryBytes: memory, DiskBytes: disk})
+	return newStoreWith(t, spool.Config{MemoryBytes: memory, StreamMemoryBytes: memory, DiskBytes: disk})
+}
+
+func newStoreWith(t *testing.T, config spool.Config) (*spool.Store, string) {
+	t.Helper()
+	config.Dir = t.TempDir()
+	store, err := spool.New(config)
 	assert.NoError(t, err)
-	return store, dir
+	return store, config.Dir
 }
 
 func TestSpoolKeepsData(t *testing.T) {
 	data := bytes.Repeat([]byte("0123456789"), 2000)
 	tests := []struct {
-		name   string
-		memory int
+		name         string
+		memory       int
+		streamMemory int
 		// spilled is whether the data reaches the directory, which then lists no files.
 		spilled bool
 	}{
-		{name: "InMemory", memory: len(data) * 2},
-		{name: "SpillsToDisk", memory: 8 * 1024, spilled: true},
-		{name: "OnlyDisk", memory: 0, spilled: true},
+		{name: "InMemory", memory: len(data) * 2, streamMemory: len(data)},
+		{name: "SpillsToDisk", memory: 8 * 1024, streamMemory: len(data), spilled: true},
+		{name: "SpillsAtStreamLimit", memory: len(data) * 2, streamMemory: 8 * 1024, spilled: true},
+		{name: "OnlyDisk", memory: 0, streamMemory: len(data), spilled: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			store, dir := newStore(t, test.memory, len(data))
+			store, dir := newStoreWith(t, spool.Config{MemoryBytes: test.memory, StreamMemoryBytes: test.streamMemory, DiskBytes: len(data)})
 			spooled := store.Create()
 			for chunk := range slices.Chunk(data, 3000) {
 				_, err := spooled.Write(chunk)

@@ -20,9 +20,10 @@ var ErrReleased = errors.New("spool is released")
 
 // Store creates spools that share its memory and disk budgets.
 type Store struct {
-	dir    string
-	memory *proxy.Budget
-	disk   *proxy.Budget
+	dir          string
+	memory       *proxy.Budget
+	streamMemory int
+	disk         *proxy.Budget
 }
 
 // New returns a store with the configured directory and budgets.
@@ -39,7 +40,12 @@ func New(config Config) (*Store, error) {
 			return nil, errors.Errorf("spool directory %s is not a directory", config.Dir)
 		}
 	}
-	return &Store{dir: config.Dir, memory: proxy.NewBudget(config.MemoryBytes), disk: proxy.NewBudget(config.DiskBytes)}, nil
+	return &Store{
+		dir:          config.Dir,
+		memory:       proxy.NewBudget(config.MemoryBytes),
+		streamMemory: config.StreamMemoryBytes,
+		disk:         proxy.NewBudget(config.DiskBytes),
+	}, nil
 }
 
 // Memory is the memory budget that spools share. Copies decoded from a spool
@@ -50,7 +56,7 @@ func (s *Store) Memory() *proxy.Budget {
 
 // Create returns an empty spool, which its owner must release.
 func (s *Store) Create() *Spool {
-	return newSpool(s, newTier("memory", s.memory, newMemoryBuffer()))
+	return newSpool(s, newTier("memory", s.memory.Child(s.streamMemory), newMemoryBuffer()))
 }
 
 // diskTier returns an empty tier in a new file, deleted as soon as it is created

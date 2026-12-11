@@ -167,6 +167,9 @@ downloads.
 
 - `--spool-memory-bytes` (32 MiB by default) limits the bytes in memory across
   all bodies.
+- `--spool-stream-memory-bytes` (4 MiB by default) limits the bytes one body
+  keeps in memory, so a single large body cannot use up the shared memory. A
+  body beyond it moves to disk.
 - `--spool-disk-bytes` (1 GiB by default) limits the bytes on disk. A body
   beyond it quarantines the candidate.
 - `--spool-dir` is where spool files go, the system temporary directory by
