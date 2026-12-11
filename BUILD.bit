@@ -124,7 +124,7 @@ test-launcher = exec.test {
 # Only the integration build tag includes these tests, and CI runs them in their own
 # job. They read the sample's scripts, schema and descriptors, which go cannot see, so
 # -count=1 stops it caching the result.
-test-integration(run = ".") = go.test {
+explicit test-integration(run = ".") = go.test {
   package = "./internal/integration"
   flags = ["-tags=integration", "-count=1", "-timeout=5m", "-run=#{run}"]
   inputs = go-inputs + ["internal/**/*.ts", "internal/sample/testdata/*.json"]
@@ -149,7 +149,7 @@ explicit test-container(version = "dev") = exec.test {
   inputs = ["scripts/container.test.sh"]
 }
 fmt-go[go-module] = go.fmt { dir = go-module }
-fmt-check-go[go-module] = go.fmt-l { dir = go-module }
+lint-fmt-go[go-module] = go.fmt-l { dir = go-module }
 fmt-action-pins = exec {
   command = "ratchet pin .github/workflows/*.yml"
   inputs = [".github/workflows/*.yml", "bin/ratchet"]
@@ -254,10 +254,10 @@ group container = [local-image]
 group publish-container(registry : string, image-tag : string, version : string) = [publish-release-image(registry = registry, image-tag = image-tag, version = version)]
 
 # Run all tests
-group test = [test-go, test-web, test-launcher, test-release-version, test-container-images, test-tsk]
+group test = [test-*]
 
 # Lint everything
-group lint = [lint-go-modules, lint-tsk, lint-proto, lint-actions, lint-action-pins, lint-dockerfile, lint-release, lint-scripts, lint-script-api, fmt-check-go, lint-web, lint-web-types]
+group lint = [lint-*]
 
 # Format everything
-group fmt = [fmt-go, fmt-action-pins, fmt-toml, fmt-tsk, fmt-web]
+group fmt = [fmt-*]
