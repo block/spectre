@@ -8,17 +8,24 @@ import (
 
 	"github.com/alecthomas/assert/v2"
 
-	"github.com/block/spectre/internal/proxy"
+	"github.com/block/spectre/internal/spool"
 )
 
-func TestStreamBodyAbortsBeforeReaderSeesIncompleteBody(t *testing.T) {
+func TestMirrorSinkAbortsBeforeReaderSeesIncompleteBody(t *testing.T) {
 	type readResult struct {
 		err          error
 		abortedFirst bool
 	}
+	config := spool.NewConfig()
+	config.Dir = t.TempDir()
+	store, err := spool.New(config)
+	assert.NoError(t, err)
+	spooled := store.Create()
+	body := newCandidateBody(spooled)
+	defer body.Close()
 	readDone := make(chan struct{})
 	var aborted atomic.Bool
-	body := newStreamBody(proxy.NewBudget(bufferBlockSize), func(error) {}, func() {
+	sink := newMirrorSink(spooled, func(error) {}, func() {
 		// Waiting lets a reader that is not held back finish first and fail the test.
 		select {
 		case <-readDone:
@@ -33,7 +40,7 @@ func TestStreamBodyAbortsBeforeReaderSeesIncompleteBody(t *testing.T) {
 		close(readDone)
 	}()
 
-	body.closeWriter(io.ErrUnexpectedEOF)
+	sink.closeWriter(io.ErrUnexpectedEOF)
 	result := <-results
 	assert.IsError(t, result.err, io.ErrUnexpectedEOF)
 	assert.True(t, result.abortedFirst, "reader saw the incomplete body before the candidate was aborted")

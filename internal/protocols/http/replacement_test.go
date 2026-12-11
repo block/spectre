@@ -83,8 +83,8 @@ func TestQuarantinesReplacingRequestWhenDecodedSourceExceedsBudget(t *testing.T)
 		_, _ = writer.Write(body)
 	})
 	harness := newReplacingHarness(t, upstream)
-	// The recording fits, but a decoded copy of it does not.
-	harness.Config.RecordingBufferBytes = len(body)
+	// The recording spills to disk, but memory has no room for a decoded copy of it.
+	harness.Spool.MemoryBytes = 1
 	harness.Start(t)
 
 	reference := sendProto(t, harness.Reference.Addr().String(), listUsers, &samplepb.ListUsersRequest{Ids: []string{"bob"}})
@@ -92,7 +92,7 @@ func TestQuarantinesReplacingRequestWhenDecodedSourceExceedsBudget(t *testing.T)
 
 	assert.Equal(t, http.StatusOK, reference.Status)
 	assert.Equal(t, http.StatusBadGateway, candidate.Status)
-	assert.Contains(t, harness.QuarantineReason(t), "decoded response exceeds the")
+	assert.Contains(t, harness.QuarantineReason(t), "response copy exceeds the")
 }
 
 // newReplacingHarness answers GetUser from ListUsers references.

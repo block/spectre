@@ -13,8 +13,8 @@ import (
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
-	"github.com/block/spectre/internal/proxy"
 	"github.com/block/spectre/internal/schema"
+	"github.com/block/spectre/internal/spool"
 )
 
 // errAborted explains a response that ReverseProxy could not finish copying.
@@ -37,8 +37,10 @@ func unreadRequest(context.Context) (schema.Value, error) {
 // replay, and reporting. Only how requests reach it differs.
 type point struct {
 	acceptor engine.Acceptor
-	// budget returns the budget for one recording.
-	budget func() *proxy.Budget
+	spools   *spool.Store
+	// limit bounds each recorded body at points that only decode responses. Points
+	// that replay them record bodies of any size.
+	limit Option[int]
 	// abortCancels reports an aborted response as cancelled, because the client
 	// may have caused it.
 	abortCancels bool
@@ -47,8 +49,8 @@ type point struct {
 	replaysFailures bool
 }
 
-func newPoint(acceptor engine.Acceptor, budget func() *proxy.Budget, abortCancels, replaysFailures bool) *point {
-	return &point{acceptor: acceptor, budget: budget, abortCancels: abortCancels, replaysFailures: replaysFailures}
+func newPoint(acceptor engine.Acceptor, spools *spool.Store, limit Option[int], abortCancels, replaysFailures bool) *point {
+	return &point{acceptor: acceptor, spools: spools, limit: limit, abortCancels: abortCancels, replaysFailures: replaysFailures}
 }
 
 // process asks the engine what to do with a request.
@@ -90,7 +92,7 @@ func (p *point) forward(writer nethttp.ResponseWriter, request *nethttp.Request,
 		writer.WriteHeader(nethttp.StatusBadGateway)
 		return cancelled
 	}
-	recorded := newRecording(p.budget())
+	recorded := newRecording(p.spools.Create(), p.limit)
 	reported := false
 	// ReverseProxy panics to abort a response, so report before the panic continues.
 	defer func() {

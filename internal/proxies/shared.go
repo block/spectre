@@ -10,6 +10,7 @@ import (
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/proxy"
+	"github.com/block/spectre/internal/spool"
 	"github.com/block/spectre/internal/state"
 )
 
@@ -23,13 +24,18 @@ type shared struct {
 	IngressQuarantiner *nodeQuarantiner
 	Calls              *proxy.CallCounter
 	Requests           *proxy.RequestCounter
+	Spools             *spool.Store
 }
 
 // newShared loads the scripts once and builds the engine, which quarantines each
 // direction's candidates through that direction's admission.
-func newShared(ctx context.Context, config engine.Config, candidates proxy.CandidatesConfig,
+func newShared(ctx context.Context, config engine.Config, candidates proxy.CandidatesConfig, spools spool.Config,
 	bindings []javascript.Binding, migration Option[state.State],
 ) (*shared, error) {
+	store, err := spool.New(spools)
+	if err != nil {
+		return nil, errors.Wrap(err, "configure spooling")
+	}
 	quarantine := proxy.NewSharedQuarantine()
 	ingressCandidates := proxy.NewCandidates(candidates, model.Ingress, quarantine)
 	egressCandidates := proxy.NewCandidates(candidates, model.Egress, quarantine)
@@ -48,6 +54,7 @@ func newShared(ctx context.Context, config engine.Config, candidates proxy.Candi
 		IngressQuarantiner: ingressQuarantiner,
 		Calls:              calls,
 		Requests:           requests,
+		Spools:             store,
 	}, nil
 }
 

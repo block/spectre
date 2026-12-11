@@ -28,8 +28,6 @@ type IngressConfig struct {
 	Reflection bool `default:"true" negatable:"" help:"Load backend descriptors with gRPC reflection and require them to match."`
 	// ReflectionTimeout limits the startup descriptor comparison.
 	ReflectionTimeout time.Duration `default:"10s" help:"Maximum duration of the startup gRPC reflection check."`
-	// CandidateBufferBytes limits queued request data across all candidates.
-	CandidateBufferBytes int `default:"1048576" help:"Maximum request bytes buffered across candidates before quarantine."`
 	// ServerConfig holds the configuration shared with egress.
 	ServerConfig `embed:""`
 }
@@ -59,9 +57,6 @@ func (c IngressConfig) Validate() error {
 		limit[time.Duration]{name: "candidate startup timeout", value: c.CandidateStartupTimeout},
 		limit[time.Duration]{name: "reflection timeout", value: c.ReflectionTimeout},
 	); err != nil {
-		return err
-	}
-	if err := requirePositive(limit[int]{name: "candidate buffer size", value: c.CandidateBufferBytes}); err != nil {
 		return err
 	}
 	return errors.WithStack(c.ServerConfig.Validate())

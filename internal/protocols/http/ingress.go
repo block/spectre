@@ -31,6 +31,7 @@ import (
 	"github.com/block/spectre/internal/protocols/http/route"
 	"github.com/block/spectre/internal/protocols/http/script"
 	"github.com/block/spectre/internal/proxy"
+	"github.com/block/spectre/internal/spool"
 	"github.com/block/spectre/internal/state"
 )
 
@@ -51,7 +52,7 @@ type Ingress struct {
 	scripts   *comparison.Scripts
 	handle    script.Handle
 	routes    *route.Matcher
-	buffer    *proxy.Budget
+	spools    *spool.Store
 	requests  chan struct{}
 	// health is the shared readiness, and requestHandler serves its endpoints in front of ingress.
 	health         *health.Handler
@@ -92,8 +93,8 @@ func NewIngress(
 	if transport == nil {
 		return nil, errors.New("transport is required")
 	}
-	if runtime.Scripts == nil || side.Candidates == nil || side.Quarantiner == nil || side.Health == nil {
-		return nil, errors.New("scripts, candidates, quarantiner and health are required")
+	if runtime.Scripts == nil || side.Spools == nil || side.Candidates == nil || side.Quarantiner == nil || side.Health == nil {
+		return nil, errors.New("scripts, spools, candidates, quarantiner and health are required")
 	}
 	if config.Reflection && !loader.Ok() {
 		return nil, errors.New("descriptor loader is required")
@@ -122,20 +123,20 @@ func NewIngress(
 	if err != nil {
 		return nil, errors.Wrap(err, "configure response comparison")
 	}
-	// Each response is decoded and dropped, so its recording needs only its own limit.
-	responseBudget := func() *proxy.Budget { return proxy.NewBudget(config.ComparisonMaxBodyBytes) }
+	// Each response is decoded and dropped, so its recording needs only the comparison limit.
+	responseLimit := Some(config.ComparisonMaxBodyBytes)
 	ingress := &Ingress{
 		referenceProxy:   referenceProxy,
 		candidateProxy:   candidateProxy,
 		referenceBackend: reference,
 		candidateBackend: candidate,
-		reference:        newPoint(side.Reference, responseBudget, true, false),
-		candidate:        newPoint(side.Candidate, responseBudget, false, false),
+		reference:        newPoint(side.Reference, side.Spools, responseLimit, true, false),
+		candidate:        newPoint(side.Candidate, side.Spools, responseLimit, false, false),
 		config:           config,
 		scripts:          runtime.Scripts,
 		handle:           handle,
 		routes:           routes,
-		buffer:           proxy.NewBudget(config.CandidateBufferBytes),
+		spools:           side.Spools,
 		requests:         make(chan struct{}, config.MaxInFlightRequests),
 		descriptors:      loader,
 		static:           static,
@@ -287,7 +288,7 @@ func (i *Ingress) serveProxy(writer nethttp.ResponseWriter, request *nethttp.Req
 		go func() {
 			defer cancel()
 			defer i.candidates.Finish(run)
-			defer body.closeReader()
+			defer body.Close()
 			i.serveCandidate(candidateRequest, candidate, decode)
 		}()
 	}
@@ -332,15 +333,17 @@ func (i *Ingress) mirrors(request *nethttp.Request) bool {
 }
 
 // mirror makes the reference request body the sole producer of the candidate's body.
-func (i *Ingress) mirror(ctx context.Context, request, referenceRequest *nethttp.Request, abort context.CancelFunc) *streamBody {
-	body := newStreamBody(i.buffer, func(err error) {
+func (i *Ingress) mirror(ctx context.Context, request, referenceRequest *nethttp.Request, abort context.CancelFunc) *candidateBody {
+	spooled := i.spools.Create()
+	sink := newMirrorSink(spooled, func(err error) {
 		i.quarantiner.Quarantine(ctx, i.reason(model.QuarantineCapacity, request, err.Error()))
 	}, abort)
+	body := newCandidateBody(spooled)
 	if request.Body == nil || request.Body == nethttp.NoBody {
-		body.closeWriter(io.EOF)
+		sink.closeWriter(io.EOF)
 		return body
 	}
-	referenceRequest.Body = newTeeBody(request.Body, body)
+	referenceRequest.Body = newTeeBody(request.Body, sink)
 	return body
 }
 
@@ -355,10 +358,11 @@ func (i *Ingress) classify(request *nethttp.Request) (ignored, unsupported Optio
 	}
 	plan := decoder.Responses(request.Method, request.URL.EscapedPath(), request.URL.RawQuery, request.Header)
 	return plan.Ignored(), plan.Unsupported(), func(ctx context.Context, recorded *recording) engine.Content {
-		response, err := recorded.response()
+		response, hold, err := recorded.response(i.config.ComparisonMaxBodyBytes, i.spools.Memory())
 		if err != nil {
 			return engine.Content{Failure: Some(err)}
 		}
+		defer hold.Release()
 		return plan.Decode(ctx, response)
 	}
 }

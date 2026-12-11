@@ -435,6 +435,31 @@ func TestReferenceFailureQuarantinesCandidate(t *testing.T) {
 	assert.NoError(t, handler.Shutdown(t.Context()))
 }
 
+// A recorded response is copied into memory for decoding only once the spool memory
+// budget has room for the copy.
+func TestComparisonNeedsSpoolMemoryForResponseCopy(t *testing.T) {
+	candidateAddress := acceptingAddress(t)
+	transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		return jsonResponse(request, `{"value":"same"}`), nil
+	})
+	logs := &syncBuffer{}
+	ctx := withLogs(t, logs)
+	config := newTestConfig(t, "http://"+acceptingAddress(t), "http://"+candidateAddress)
+	spools := newSpoolConfig(t)
+	spools.MemoryBytes = 0
+	handler, err := newIngressOn(t, newShared(ctx, t, newEngineConfig(t), proxy.NewCandidatesConfig(), spools), config, transport,
+		Some[httpprotocol.DescriptorLoader](matchingDescriptorLoader()), None[state.State]())
+	assert.NoError(t, err)
+	serveIngress(ctx, t, handler)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://proxy.example/compared/copy", nil))
+
+	assert.Equal(t, http.StatusOK, response.Code)
+	reason := waitForRecords[quarantineRecord](t, logs, "Candidate quarantined", 1)[0].Reason
+	assert.Contains(t, reason, "response copy exceeds the 0 byte spool memory limit")
+	assert.NoError(t, handler.Shutdown(t.Context()))
+}
+
 // A request no rule declares and whose content type is unrecognised is a gap in the
 // scripts, so it quarantines rather than skips.
 func TestUndeclaredContentTypeQuarantinesCandidate(t *testing.T) {
@@ -1035,7 +1060,49 @@ func TestStreamsRequestBodyToCandidate(t *testing.T) {
 	assert.NoError(t, handler.Shutdown(t.Context()))
 }
 
-func TestCandidateBufferOverflowQuarantinesCandidate(t *testing.T) {
+func TestSpoolsRequestBodyLargerThanMemoryForSlowCandidate(t *testing.T) {
+	referenceAddress := acceptingAddress(t)
+	candidateAddress := acceptingAddress(t)
+	body := strings.Repeat("0123456789abcdef", 16*1024)
+	referenceDone := make(chan struct{})
+	candidateBody := make(chan string, 1)
+	transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Host == candidateAddress {
+			// The candidate reads only once the reference has read the whole body.
+			<-referenceDone
+		}
+		data, err := io.ReadAll(request.Body)
+		assert.NoError(t, err)
+		if request.URL.Host == candidateAddress {
+			candidateBody <- string(data)
+		} else {
+			assert.Equal(t, body, string(data))
+			close(referenceDone)
+		}
+		return noContentResponse(request), nil
+	})
+	config := newTestConfig(t, "http://"+referenceAddress, "http://"+candidateAddress)
+	spools := newSpoolConfig(t)
+	spools.MemoryBytes, spools.DiskBytes = 4096, len(body)
+	handler, err := newIngressOn(t, newShared(t.Context(), t, newEngineConfig(t), proxy.NewCandidatesConfig(), spools), config, transport,
+		Some[httpprotocol.DescriptorLoader](matchingDescriptorLoader()), None[state.State]())
+	assert.NoError(t, err)
+	logs := &syncBuffer{}
+	ctx := withLogs(t, logs)
+	serveIngress(ctx, t, handler)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequestWithContext(ctx, http.MethodPost, "http://proxy.example/compared/upload", strings.NewReader(body)))
+
+	assert.Equal(t, http.StatusNoContent, response.Code)
+	assert.Equal(t, body, <-candidateBody)
+	// Comparison finishes after both responses, so wait for it before checking quarantine.
+	assert.Equal(t, []comparisonRecord{{Event: "correlation", Protocol: "http", Route: "POST /compared/upload", Outcome: "equivalent"}},
+		waitForRecords[comparisonRecord](t, logs, "Response comparison completed", 1))
+	assert.False(t, handler.Candidates().QuarantineStatus().Ok())
+	assert.NoError(t, handler.Shutdown(t.Context()))
+}
+
+func TestCandidateSpoolOverflowQuarantinesCandidate(t *testing.T) {
 	referenceAddress := acceptingAddress(t)
 	candidateAddress := acceptingAddress(t)
 	candidateStarted := make(chan struct{})
@@ -1065,8 +1132,10 @@ func TestCandidateBufferOverflowQuarantinesCandidate(t *testing.T) {
 		}, nil
 	})
 	config := newTestConfig(t, "http://"+referenceAddress, "http://"+candidateAddress)
-	config.CandidateBufferBytes = 4
-	handler, err := newIngress(t, config, newEngineConfig(t), transport, Some[httpprotocol.DescriptorLoader](matchingDescriptorLoader()))
+	spools := newSpoolConfig(t)
+	spools.MemoryBytes, spools.DiskBytes = 0, 4
+	handler, err := newIngressOn(t, newShared(t.Context(), t, newEngineConfig(t), proxy.NewCandidatesConfig(), spools), config, transport,
+		Some[httpprotocol.DescriptorLoader](matchingDescriptorLoader()), None[state.State]())
 	assert.NoError(t, err)
 	serveIngress(t.Context(), t, handler)
 	request := httptest.NewRequest(http.MethodPost, "http://proxy.example/overflow", strings.NewReader("12345"))
@@ -1078,7 +1147,7 @@ func TestCandidateBufferOverflowQuarantinesCandidate(t *testing.T) {
 	select {
 	case <-candidateCancelled:
 	case <-time.After(time.Second):
-		t.Fatal("candidate was not cancelled after exceeding the shared buffer")
+		t.Fatal("candidate was not cancelled after exceeding the spool")
 	}
 	secondResponse := httptest.NewRecorder()
 	handler.ServeHTTP(secondResponse, httptest.NewRequest(http.MethodPost, "http://proxy.example/quarantined", strings.NewReader("later")))
@@ -1090,7 +1159,7 @@ func TestCandidateBufferOverflowQuarantinesCandidate(t *testing.T) {
 	assert.NoError(t, handler.Shutdown(t.Context()))
 }
 
-func TestDefaultBufferSupportsCandidateConcurrencyLimit(t *testing.T) {
+func TestDefaultSpoolSupportsCandidateConcurrencyLimit(t *testing.T) {
 	referenceAddress := acceptingAddress(t)
 	candidateAddress := acceptingAddress(t)
 	candidateStarted := make(chan struct{})
@@ -1123,7 +1192,7 @@ func TestDefaultBufferSupportsCandidateConcurrencyLimit(t *testing.T) {
 		select {
 		case <-candidateStarted:
 		case <-time.After(time.Second):
-			t.Fatal("default buffer quarantined the candidate before reaching its concurrency limit")
+			t.Fatal("default spool quarantined the candidate before reaching its concurrency limit")
 		}
 	}
 	release()
@@ -1421,7 +1490,7 @@ func TestCandidateConcurrencyLimitQuarantinesAllRequests(t *testing.T) {
 		return noContentResponse(request), nil
 	})
 	config := newTestConfig(t, "http://"+referenceAddress, "http://"+candidateAddress)
-	handler, err := newIngressOn(t, newShared(t.Context(), t, newEngineConfig(t), proxy.CandidatesConfig{CandidateMaxInFlight: 2}),
+	handler, err := newIngressOn(t, newShared(t.Context(), t, newEngineConfig(t), proxy.CandidatesConfig{CandidateMaxInFlight: 2}, newSpoolConfig(t)),
 		config, transport, Some[httpprotocol.DescriptorLoader](matchingDescriptorLoader()), None[state.State]())
 	assert.NoError(t, err)
 	serveIngress(t.Context(), t, handler)

@@ -9,10 +9,8 @@ import (
 	"github.com/alecthomas/errors"
 
 	"github.com/block/spectre/internal/future"
-	"github.com/block/spectre/internal/proxy"
+	"github.com/block/spectre/internal/spool"
 )
-
-const bufferBlockSize = 4 * 1024
 
 // bodySink receives a body's data as a teeBody reads it. closeWriter ends the
 // data with io.EOF when it is complete; only its first call has any effect.
@@ -58,147 +56,56 @@ func (b *teeBody) Close() error {
 	return errors.Wrap(err, "close body")
 }
 
-// streamBody is a one-producer, one-consumer queue that never blocks its producer.
-// Its allocation is charged to the shared budget until read or discarded.
-type streamBody struct {
-	mu           sync.Mutex
-	ready        *sync.Cond
-	head         *bufferChunk
-	tail         *bufferChunk
-	offset       int
-	allocated    int
-	budget       *proxy.Budget
-	overflow     func(error)
-	abort        context.CancelFunc
-	writerError  error
-	writerClosed bool
-	readerClosed bool
+// mirrorSink spools a reference request body for the candidate, so the reference
+// never waits for a slow candidate.
+type mirrorSink struct {
+	spool *spool.Spool
+	// overflow quarantines the candidate once, when the spool cannot hold the body.
+	overflow func(error)
+	once     sync.Once
+	// abort cancels the candidate when the body ends incomplete, because its request would be incomplete too.
+	abort context.CancelFunc
 }
 
-// bufferChunk keeps queue allocation in bounded blocks for exact budget accounting.
-type bufferChunk struct {
-	data []byte
-	next *bufferChunk
+func newMirrorSink(spooled *spool.Spool, overflow func(error), abort context.CancelFunc) *mirrorSink {
+	return &mirrorSink{spool: spooled, overflow: overflow, abort: abort}
 }
 
-// newStreamBody calls abort when its data ends incomplete, because the reader's
-// request would be incomplete too.
-func newStreamBody(budget *proxy.Budget, overflow func(error), abort context.CancelFunc) *streamBody {
-	body := &streamBody{budget: budget, overflow: overflow, abort: abort}
-	body.ready = sync.NewCond(&body.mu)
-	return body
-}
-
-func (b *streamBody) Read(data []byte) (int, error) {
-	if len(data) == 0 {
-		return 0, nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	// The producer never waits for this reader, so a slow candidate cannot delay reference traffic.
-	for b.head == nil && !b.writerClosed && !b.readerClosed {
-		b.ready.Wait()
-	}
-	if b.head != nil {
-		chunk := b.head
-		n := copy(data, chunk.data[b.offset:])
-		b.offset += n
-		if b.offset == len(chunk.data) {
-			b.head = chunk.next
-			if b.head == nil {
-				b.tail = nil
-			}
-			b.offset = 0
-			b.allocated -= cap(chunk.data)
-			b.budget.Release(cap(chunk.data))
-		}
-		return n, nil
-	}
-	if b.readerClosed {
-		return 0, errors.Wrap(io.ErrClosedPipe, "read mirrored request body")
-	}
-	if errors.Is(b.writerError, io.EOF) {
-		return 0, io.EOF
-	}
-	return 0, errors.Wrap(b.writerError, "read mirrored request body")
-}
-
-func (b *streamBody) append(data []byte) {
-	b.mu.Lock()
-	if b.readerClosed || b.writerClosed {
-		b.mu.Unlock()
+func (s *mirrorSink) append(data []byte) {
+	_, err := s.spool.Write(data)
+	// A released spool means the candidate stopped reading, so the rest is not needed.
+	if err == nil || errors.Is(err, spool.ErrReleased) {
 		return
 	}
-	for len(data) > 0 {
-		if b.tail == nil || len(b.tail.data) == cap(b.tail.data) {
-			capacity := min(bufferBlockSize, b.budget.Limit())
-			if !b.budget.Reserve(capacity) {
-				overflowError := errors.Errorf("candidate request buffer exceeded %d bytes", b.budget.Limit())
-				b.writerClosed = true
-				b.writerError = overflowError
-				b.clearBuffer()
-				b.ready.Broadcast()
-				b.mu.Unlock()
-				// Quarantine may cancel this reader, so invoke it after releasing the body lock.
-				b.overflow(overflowError)
-				return
-			}
-			chunk := &bufferChunk{data: make([]byte, 0, capacity)}
-			if b.tail == nil {
-				b.head = chunk
-			} else {
-				b.tail.next = chunk
-			}
-			b.tail = chunk
-			b.allocated += capacity
-		}
-		available := cap(b.tail.data) - len(b.tail.data)
-		written := min(available, len(data))
-		start := len(b.tail.data)
-		b.tail.data = b.tail.data[:start+written]
-		copy(b.tail.data[start:], data[:written])
-		data = data[written:]
-	}
-	b.ready.Signal()
-	b.mu.Unlock()
+	s.once.Do(func() { s.overflow(err) })
 }
 
-func (b *streamBody) Close() error {
-	b.closeReader()
-	return nil
-}
-
-func (b *streamBody) closeReader() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.readerClosed = true
-	b.clearBuffer()
-	b.ready.Broadcast()
-}
-
-func (b *streamBody) closeWriter(err error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.writerClosed {
+func (s *mirrorSink) closeWriter(err error) {
+	if errors.Is(err, io.EOF) {
+		_ = s.spool.Close()
 		return
 	}
 	// Abort before the reader can see the error, or the candidate reports its own
-	// failure and is quarantined. Cancelling a context never calls back into the body.
-	if !errors.Is(err, io.EOF) {
-		b.abort()
-	}
-	b.writerClosed = true
-	b.writerError = err
-	b.ready.Broadcast()
+	// failure and is quarantined.
+	s.abort()
+	s.spool.CloseWithError(err)
 }
 
-func (b *streamBody) clearBuffer() {
-	// Callers hold b.mu so chunks cannot be consumed while their budget is released.
-	b.budget.Release(b.allocated)
-	b.head = nil
-	b.tail = nil
-	b.offset = 0
-	b.allocated = 0
+// candidateBody is the candidate's request body, read from the spooled reference
+// body. Closing it releases the spool.
+type candidateBody struct {
+	*spool.Reader
+	spool *spool.Spool
+}
+
+func newCandidateBody(spooled *spool.Spool) *candidateBody {
+	return &candidateBody{Reader: spooled.Reader(), spool: spooled}
+}
+
+func (b *candidateBody) Close() error {
+	err := b.Reader.Close()
+	b.spool.Release()
+	return errors.Wrap(err, "close candidate body")
 }
 
 // requestCapture keeps the first limit bytes of a request body, so the engine

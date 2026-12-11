@@ -173,7 +173,7 @@ func TestStopMarksUnreadyAndClosesCandidatesBeforeCancellingServers(t *testing.T
 	config.SchemaDir = t.TempDir()
 	m := testMirror(t, config)
 	bindings := []javascript.Binding{javascripttest.Binding()}
-	built, err := newShared(t.Context(), m.engineConfig(), m.config.Candidates, bindings, m.migration)
+	built, err := newShared(t.Context(), m.engineConfig(), m.config.Candidates, m.config.Spool, bindings, m.migration)
 	assert.NoError(t, err)
 	m.shared = Some(built)
 	handler := health.New(http.NotFoundHandler())

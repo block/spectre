@@ -29,6 +29,7 @@ import (
 	"github.com/block/spectre/internal/httpservice/health"
 	httpprotocol "github.com/block/spectre/internal/protocols/http"
 	"github.com/block/spectre/internal/proxy"
+	"github.com/block/spectre/internal/spool"
 	"github.com/block/spectre/internal/state"
 )
 
@@ -67,6 +68,24 @@ func TestReplaysReferenceResponseToCandidate(t *testing.T) {
 	assert.Equal(t, int32(1), calls.Load())
 	assert.Equal(t, []matchRecord{{Event: "correlation", Protocol: "http", Route: "POST " + dependencyHost + forecastPath}},
 		logRecords[matchRecord](t, harness.Logs, "Candidate request matched a reference request"))
+}
+
+func TestReplaysReferenceResponseLargerThanMemory(t *testing.T) {
+	body := strings.Repeat("0123456789abcdef", 64*1024)
+	upstream := newUpstream(t, func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(writer, body)
+	})
+	harness := newHarness(t, upstream)
+	// The response spills to disk after the first block of memory.
+	harness.Spool.MemoryBytes, harness.Spool.DiskBytes = 4096, len(body)
+	harness.Start(t)
+
+	reference := send(t, harness.Reference, dependencyHost, london)
+	candidate := send(t, harness.Candidate, dependencyHost, london)
+
+	assert.Equal(t, body, reference.Body)
+	assert.Equal(t, reference, candidate)
+	assert.False(t, strings.Contains(harness.Logs.String(), "Candidate quarantined"))
 }
 
 func TestReplaysRawJSONWithoutDescriptors(t *testing.T) {
@@ -162,11 +181,13 @@ func TestQuarantinesUnmatchedCandidate(t *testing.T) {
 			host:   dependencyHost,
 			reason: "no matching reference request within 50ms",
 		},
-		"BudgetOverflow": {
-			update:    func(harness *harness) { harness.Config.RecordingBufferBytes = 4 },
+		"SpoolOverflow": {
+			update: func(harness *harness) {
+				harness.Spool.MemoryBytes, harness.Spool.DiskBytes = 0, 4
+			},
 			reference: true,
 			host:      dependencyHost,
-			reason:    "reference response cannot be replayed: response exceeds the 4 byte recording budget",
+			reason:    "reference response cannot be replayed: record response: spooled data exceeds the 4 byte disk limit",
 		},
 		"UnconfiguredHost": {
 			update: func(*harness) {},
@@ -476,6 +497,7 @@ func TestEgressRejectsUndecodableEndpoints(t *testing.T) {
 type harness struct {
 	Config    httpprotocol.EgressConfig
 	Engine    engine.Config
+	Spool     spool.Config
 	Reference net.Listener
 	Candidate net.Listener
 	Health    net.Listener
@@ -495,6 +517,7 @@ func newHarness(t *testing.T, upstream string) *harness {
 	return &harness{
 		Config:    config,
 		Engine:    newEgressEngineConfig(t),
+		Spool:     newSpoolConfig(t),
 		Reference: reference,
 		Candidate: candidate,
 		Health:    health,
@@ -506,7 +529,7 @@ func newHarness(t *testing.T, upstream string) *harness {
 func (h *harness) Start(t *testing.T) (stop func() error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(withLogs(t, h.Logs))
-	built := newShared(ctx, t, h.Engine, proxy.NewCandidatesConfig())
+	built := newShared(ctx, t, h.Engine, proxy.NewCandidatesConfig(), h.Spool)
 	runtime := built.runtime(None[[]state.KindNode]())
 	egressProxy, err := httpprotocol.NewEgress(ctx, h.Config, built.HTTP, runtime, runtime.Egress.MustGet(), http.DefaultTransport)
 	assert.NoError(t, err)
@@ -571,7 +594,7 @@ func (h *harness) WaitForCandidateHash(t *testing.T) {
 // newEgress builds an egress as the spectre-egress command does.
 func newEgress(t *testing.T, config httpprotocol.EgressConfig, engineConfig engine.Config) (*httpprotocol.Egress, error) {
 	t.Helper()
-	built := newShared(t.Context(), t, engineConfig, proxy.NewCandidatesConfig())
+	built := newShared(t.Context(), t, engineConfig, proxy.NewCandidatesConfig(), newSpoolConfig(t))
 	runtime := built.runtime(None[[]state.KindNode]())
 	return errors.WithStack2(httpprotocol.NewEgress(t.Context(), config, built.HTTP, runtime, runtime.Egress.MustGet(), http.DefaultTransport))
 }

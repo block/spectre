@@ -18,7 +18,6 @@ import (
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/netaddr"
 	"github.com/block/spectre/internal/protocols"
-	"github.com/block/spectre/internal/proxy"
 	"github.com/block/spectre/internal/schema"
 	"github.com/block/spectre/internal/server/client"
 	"github.com/block/spectre/internal/server/reporter"
@@ -189,7 +188,7 @@ func (m *Mirror) startAll(ctx context.Context, listeners Listeners) error {
 	if err := m.checkListeners(listeners); err != nil {
 		return err
 	}
-	built, err := newShared(logger.WithSubsystem(ctx, "engine"), m.engineConfig(), m.config.Candidates, m.registry.Bindings(), m.migration)
+	built, err := newShared(logger.WithSubsystem(ctx, "engine"), m.engineConfig(), m.config.Candidates, m.config.Spool, m.registry.Bindings(), m.migration)
 	if err != nil {
 		return err
 	}
@@ -250,7 +249,7 @@ func (m *Mirror) runtime(built *shared, protocol model.Protocol) protocols.Runti
 		runtime.Ingress = Some(m.ingressSide(built, protocol))
 	}
 	if _, ok := kinds.Kind(model.Egress, protocol); ok {
-		runtime.Egress = Some(m.egressSide(built.Engine, built.EgressCandidates, protocol))
+		runtime.Egress = Some(m.egressSide(built, protocol))
 	}
 	return runtime
 }
@@ -267,12 +266,14 @@ func (m *Mirror) ingressSide(built *shared, protocol model.Protocol) protocols.S
 		Quarantines:    built.IngressCandidates,
 		Health:         health.New(http.NotFoundHandler()),
 		Nodes:          m.nodes(model.Ingress, protocol),
+		Spools:         built.Spools,
 		SourceResponse: func(model.Route) Option[schema.TypeRef] { return None[schema.TypeRef]() },
 	}
 }
 
 // egressSide is the egress machinery of protocol.
-func (m *Mirror) egressSide(comparison *engine.Engine, candidates *proxy.Candidates, protocol model.Protocol) protocols.Side {
+func (m *Mirror) egressSide(built *shared, protocol model.Protocol) protocols.Side {
+	comparison, candidates := built.Engine, built.EgressCandidates
 	return protocols.Side{
 		Quarantines: candidates,
 		Reference:   comparison.EgressReference(protocol),
@@ -282,6 +283,7 @@ func (m *Mirror) egressSide(comparison *engine.Engine, candidates *proxy.Candida
 		Quarantiner: candidates,
 		Health:      health.New(http.NotFoundHandler()),
 		Nodes:       m.nodes(model.Egress, protocol),
+		Spools:      built.Spools,
 		SourceResponse: func(route model.Route) Option[schema.TypeRef] {
 			return comparison.EgressSourceResponse(protocol, route)
 		},
