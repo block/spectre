@@ -1116,7 +1116,8 @@ members. Arbitrary JSON well-known types, including `google.protobuf.Any`, are u
 Payload validation rejects any property that a declaration does not list.
 
 For editor support, write the `spectre` module declaration, and the built-in modules above,
-with `spectre gen module --output=spectre.d.ts`.
+with `spectre gen module --output=spectre.d.ts`. The complete built-in scripting
+API is available in the checked-in [TypeScript declaration](docs/spectre.d.ts).
 
 ### Scripts
 

@@ -65,6 +65,29 @@ sample-schema = exec {
   depends_on = [sample-descriptors, typescript-compiler]
 }
 
+let script-api-inputs = go-inputs + ["internal/**/*.d.ts", "internal/typescript/go.mod", "internal/typescript/go.sum", "scripts/spectre"]
+
+explicit script-api = exec {
+  command = "spectre gen module --output=docs/spectre.d.ts"
+  inputs = script-api-inputs
+  outputs = ["docs/spectre.d.ts"]
+  depends_on = [spectre-bin]
+}
+
+lint-script-api = exec.test {
+  command = <<-EOF
+    generated=$(mktemp)
+    trap 'rm -f "$generated"' EXIT
+    spectre gen module --output="$generated"
+    if ! diff -u -L docs/spectre.d.ts -L generated docs/spectre.d.ts "$generated"; then
+      echo 'Run bit script-api to regenerate docs/spectre.d.ts.' >&2
+      exit 1
+    fi
+  EOF
+  inputs = script-api-inputs + ["docs/spectre.d.ts"]
+  depends_on = [spectre-bin]
+}
+
 test-go[go-module](package = "./...", run = ".") = go.test {
   package = package
   dir = go-module
@@ -234,7 +257,7 @@ group publish-container(registry : string, image-tag : string, version : string)
 group test = [test-go, test-web, test-launcher, test-release-version, test-container-images, test-tsk]
 
 # Lint everything
-group lint = [lint-go-modules, lint-tsk, lint-proto, lint-actions, lint-action-pins, lint-dockerfile, lint-release, lint-scripts, fmt-check-go, lint-web, lint-web-types]
+group lint = [lint-go-modules, lint-tsk, lint-proto, lint-actions, lint-action-pins, lint-dockerfile, lint-release, lint-scripts, lint-script-api, fmt-check-go, lint-web, lint-web-types]
 
 # Format everything
 group fmt = [fmt-go, fmt-action-pins, fmt-toml, fmt-tsk, fmt-web]
