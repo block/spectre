@@ -124,27 +124,58 @@ func isDigest(declared schema.Type) bool {
 // Decode returns a response's comparable content. A response with no message
 // compares by status alone.
 func (p ResponsePlan) Decode(ctx context.Context, response Response) engine.Content {
+	return p.Select(ctx, response.StatusCode, response.Header).Decode(response)
+}
+
+// Select chooses how a response with status and header is decoded. Rules select by
+// status and headers alone, so this needs no body.
+func (p ResponsePlan) Select(ctx context.Context, status int, header http.Header) ResponseDecoding {
 	if len(p.rules) == 0 {
-		return p.unruled.decode(response)
+		return newResponseDecoding(p.decoder, p.unruled, None[script.Rule]())
 	}
-	selected, err := p.decoder.selectRule(ctx, p.rules, p.request, script.Response{Status: response.StatusCode, Header: response.Header})
-	status := Some(strconv.Itoa(response.StatusCode))
+	selected, err := p.decoder.selectRule(ctx, p.rules, p.request, script.Response{Status: status, Header: header})
 	if err != nil {
-		return engine.Content{Status: status, Failure: Some(errors.Wrap(err, "select rule"))}
+		return newResponseDecoding(p.decoder, failedDecoding(errors.Wrap(err, "select rule")), None[script.Rule]())
 	}
 	rule, ok := selected.Get()
 	if !ok {
-		return p.unruled.decode(response)
+		return newResponseDecoding(p.decoder, p.unruled, None[script.Rule]())
 	}
 	switch action := rule.Action().(type) {
 	case script.ActionIgnore:
-		return engine.Content{Status: status, Ignored: Some("rule " + rule.String() + " ignores the response")}
+		return newResponseDecoding(p.decoder, ignoredDecoding("rule "+rule.String()+" ignores the response"), None[script.Rule]())
 	case script.ActionMatch:
-		content := p.decoder.matched(action, p.requested, p.request.Method).decode(response)
-		content.Normalise = Some(p.decoder.normaliser(rule, content.Status, content.Message))
-		return content
+		return newResponseDecoding(p.decoder, p.decoder.matched(action, p.requested, p.request.Method), Some(rule))
 	}
-	return engine.Content{Status: status, Failure: Some(errors.Errorf("rule %s has an unknown action", rule))}
+	return newResponseDecoding(p.decoder, failedDecoding(errors.Errorf("rule %s has an unknown action", rule)), None[script.Rule]())
+}
+
+// ResponseDecoding is how one response is decoded, chosen from its status and headers
+// before its body is read.
+type ResponseDecoding struct {
+	decoder  *Decoder
+	decoding decoding
+	// rule is the selected match rule, whose normaliser applies to the decoded content.
+	rule Option[script.Rule]
+}
+
+func newResponseDecoding(decoder *Decoder, decoding decoding, rule Option[script.Rule]) ResponseDecoding {
+	return ResponseDecoding{decoder: decoder, decoding: decoding, rule: rule}
+}
+
+// ReadsBody reports whether decoding reads the response body, rather than only its
+// status, headers, or digest, so the body need not be copied otherwise.
+func (d ResponseDecoding) ReadsBody() bool {
+	return d.decoding.readsBody()
+}
+
+// Decode returns the response's comparable content.
+func (d ResponseDecoding) Decode(response Response) engine.Content {
+	content := d.decoding.decode(response)
+	if rule, ok := d.rule.Get(); ok {
+		content.Normalise = Some(d.decoder.normaliser(rule, content.Status, content.Message))
+	}
+	return content
 }
 
 // decoding decodes responses one way. One that failed to resolve reports the
@@ -169,6 +200,12 @@ func failedDecoding(err error) decoding {
 
 func ignoredDecoding(reason string) decoding {
 	return decoding{ignored: Some(reason)}
+}
+
+// readsBody reports whether decode reads the body, which ignored, failed, and digest
+// decodings never do.
+func (p decoding) readsBody() bool {
+	return !p.ignored.Ok() && !p.failure.Ok() && !isDigest(p.declared)
 }
 
 // skipped returns why the decoding never compares responses, if it does not.

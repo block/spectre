@@ -37,7 +37,13 @@ func TestDigestsDecodedBodies(t *testing.T) {
 		"Unsupported":        {encoding: "br", body: []byte(content), message: `unsupported Content-Encoding: "br"`},
 		"BadChunkSize":       {encoding: "aws-chunked", body: []byte("zz\r\n"), message: "aws-chunked chunk size is not hex"},
 		"TruncatedChunk":     {encoding: "aws-chunked", body: []byte("12\r\nhello"), message: "unexpected EOF"},
-		"MissingChunkEnd":    {encoding: "aws-chunked", body: []byte("5\r\nhelloX\r\n"), message: "aws-chunked data does not end with CRLF"},
+		"OversizedChunkLine": {
+			encoding: "aws-chunked", body: append(bytes.Repeat([]byte("1"), 5000), "\r\n"...), message: "aws-chunked line exceeds 4096 bytes",
+		},
+		"UnterminatedChunkLine": {
+			encoding: "aws-chunked", body: bytes.Repeat([]byte("1"), 100000), message: "aws-chunked line exceeds 4096 bytes",
+		},
+		"MissingChunkEnd": {encoding: "aws-chunked", body: []byte("5\r\nhelloX\r\n"), message: "aws-chunked data does not end with CRLF"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			header := http.Header{}

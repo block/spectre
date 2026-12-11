@@ -144,8 +144,12 @@ type awsChunkedReader struct {
 	done      bool
 }
 
+// maxAWSChunkedLine bounds a chunk's size line or a trailer, which hold a size and a
+// signature or checksum, so malformed framing cannot buffer a whole body.
+const maxAWSChunkedLine = 4096
+
 func newAWSChunkedReader(source io.Reader) *awsChunkedReader {
-	return &awsChunkedReader{source: bufio.NewReader(source)}
+	return &awsChunkedReader{source: bufio.NewReaderSize(source, maxAWSChunkedLine)}
 }
 
 func (r *awsChunkedReader) Read(data []byte) (int, error) {
@@ -195,11 +199,14 @@ func (r *awsChunkedReader) next() error {
 	return nil
 }
 
-// line reads one line, without its CRLF.
+// line reads one line of at most maxAWSChunkedLine bytes, without its CRLF.
 func (r *awsChunkedReader) line() (string, error) {
-	line, err := r.source.ReadString('\n')
+	line, err := r.source.ReadSlice('\n')
+	if errors.Is(err, bufio.ErrBufferFull) {
+		return "", errors.Errorf("aws-chunked line exceeds %d bytes", maxAWSChunkedLine)
+	}
 	if err != nil {
 		return "", errors.Wrap(io.ErrUnexpectedEOF, "read aws-chunked line")
 	}
-	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"), nil
+	return strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r"), nil
 }

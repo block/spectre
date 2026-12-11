@@ -358,12 +358,21 @@ func (i *Ingress) classify(request *nethttp.Request) (ignored, unsupported Optio
 	}
 	plan := decoder.Responses(request.Method, request.URL.EscapedPath(), request.URL.RawQuery, request.Header)
 	return plan.Ignored(), plan.Unsupported(), newResponseDecoder(func(ctx context.Context, recorded *recording) engine.Content {
-		response, hold, err := recorded.response(ctx, i.config.ComparisonMaxBodyBytes, i.spools.Memory())
+		head, err := recorded.head(ctx)
+		if err != nil {
+			return engine.Content{Failure: Some(err)}
+		}
+		// Select before copying, so a body the selected rule never reads takes no memory.
+		decoding := plan.Select(ctx, head.StatusCode, head.Header)
+		if !decoding.ReadsBody() {
+			return decoding.Decode(head)
+		}
+		response, hold, err := recorded.withBody(head, i.config.ComparisonMaxBodyBytes, i.spools.Memory())
 		if err != nil {
 			return engine.Content{Failure: Some(err)}
 		}
 		defer hold.Release()
-		return plan.Decode(ctx, response)
+		return decoding.Decode(response)
 	}, plan.Digests())
 }
 

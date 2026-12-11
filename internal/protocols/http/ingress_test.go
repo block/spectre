@@ -462,6 +462,40 @@ func TestComparisonNeedsSpoolMemoryForResponseCopy(t *testing.T) {
 	assert.NoError(t, handler.Shutdown(t.Context()))
 }
 
+// A rule that never reads the body, such as a Bytes match or ignore(), needs no memory
+// to copy it.
+func TestRulesThatSkipTheBodyNeedNoSpoolMemory(t *testing.T) {
+	candidateAddress := acceptingAddress(t)
+	for name, test := range map[string]struct {
+		path     string
+		expected comparisonRecord
+	}{
+		"Bytes":  {path: "/download/object", expected: comparisonRecord{Route: "GET /download/object", Outcome: "equivalent"}},
+		"Ignore": {path: "/archive/object", expected: comparisonRecord{Route: "GET /archive/object", Outcome: "skipped", Reason: `rule http("GET /archive/{name}") ignores the response`}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("small")), Request: request}, nil
+			})
+			logs := &syncBuffer{}
+			ctx := withLogs(t, logs)
+			config := newTestConfig(t, "http://"+acceptingAddress(t), "http://"+candidateAddress)
+			spools := newSpoolConfig(t)
+			spools.MemoryBytes = 0
+			handler, err := newIngressOn(t, newShared(ctx, t, newEngineConfig(t), proxy.NewCandidatesConfig(), spools), config, transport,
+				Some[httpprotocol.DescriptorLoader](matchingDescriptorLoader()), None[state.State]())
+			assert.NoError(t, err)
+			serveIngress(ctx, t, handler)
+
+			handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodGet, "http://proxy.example"+test.path, nil))
+
+			test.expected.Event, test.expected.Protocol = "correlation", "http"
+			assert.Equal(t, []comparisonRecord{test.expected}, waitForRecords[comparisonRecord](t, logs, "Response comparison completed", 1))
+			assert.NoError(t, handler.Shutdown(t.Context()))
+		})
+	}
+}
+
 // A request no rule declares and whose content type is unrecognised is a gap in the
 // scripts, so it quarantines rather than skips.
 func TestUndeclaredContentTypeQuarantinesCandidate(t *testing.T) {

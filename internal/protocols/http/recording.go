@@ -163,24 +163,40 @@ func (r *recording) latency() time.Duration {
 // response copies the finished response, up to limit, for decoding, or returns the
 // transport failure. The copy holds memory from budget until the caller releases it.
 func (r *recording) response(ctx context.Context, limit int, budget *proxy.Budget) (message.Response, *reservation, error) {
+	head, err := r.head(ctx)
+	if err != nil {
+		return message.Response{}, nil, err
+	}
+	return r.withBody(head, limit, budget)
+}
+
+// head returns the finished response without its body, but with its digest, or the
+// transport failure. A rule can be selected from it before the body is copied.
+func (r *recording) head(ctx context.Context) (message.Response, error) {
 	r.mu.Lock()
 	response := message.Response{StatusCode: r.status, Header: r.header, Trailer: r.trailer, Overflow: r.overflow}
 	err := r.err
 	digester := r.digester
 	r.mu.Unlock()
 	if err != nil {
-		return message.Response{}, nil, errors.Wrap(err, "response failed")
+		return message.Response{}, errors.Wrap(err, "response failed")
 	}
 	if digester, ok := digester.Get(); ok {
 		// A digest failure only matters if a Bytes rule selects the response.
 		result, err := digester.Result(ctx)
 		if err != nil {
-			return message.Response{}, nil, errors.Wrap(err, "digest response")
+			return message.Response{}, errors.Wrap(err, "digest response")
 		}
 		response.Digest = Some(result)
 	}
-	if response.Overflow {
-		return response, newReservation(budget, 0), nil
+	return response, nil
+}
+
+// withBody adds a copy of the recorded body, up to limit, to head. The copy holds
+// memory from budget until the caller releases it.
+func (r *recording) withBody(head message.Response, limit int, budget *proxy.Budget) (message.Response, *reservation, error) {
+	if head.Overflow {
+		return head, newReservation(budget, 0), nil
 	}
 	size := r.body.Size()
 	if size > int64(limit) {
@@ -197,8 +213,8 @@ func (r *recording) response(ctx context.Context, limit int, budget *proxy.Budge
 		hold.Release()
 		return message.Response{}, nil, errors.Wrap(err, "read recorded response")
 	}
-	response.Body = body
-	return response, hold, nil
+	head.Body = body
+	return head, hold, nil
 }
 
 // RoundTrip replays the finished recording, including a reference transport
