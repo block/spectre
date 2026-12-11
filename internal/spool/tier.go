@@ -51,10 +51,16 @@ func (t *tier) Size() int {
 	return t.size
 }
 
-// Close frees the storage and returns its reservation.
+// Close frees the storage and returns its reservation. Nothing may read it afterwards.
 func (t *tier) Close() error {
 	t.budget.Release(t.size)
 	return errors.Wrapf(t.storage.Close(), "close spool %s", t.place)
+}
+
+// abandon returns the reservation but leaves the storage open for reads already
+// under way, which the garbage collector frees once they finish.
+func (t *tier) abandon() {
+	t.budget.Release(t.size)
 }
 
 // memoryBuffer is storage in a slice. Its writes never fail.
@@ -87,8 +93,10 @@ func (m *memoryBuffer) ReadAt(data []byte, offset int64) (int, error) {
 	return read, nil
 }
 
-// Close leaves the slice to the garbage collector, because a reader may still be
-// copying from it after the spool spills.
+// Close drops the slice, even while whatever holds the buffer stays reachable.
 func (m *memoryBuffer) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.data = nil
 	return nil
 }

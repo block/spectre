@@ -358,10 +358,11 @@ func (i *Ingress) classify(request *nethttp.Request) (ignored, unsupported Optio
 	}
 	plan := decoder.Responses(request.Method, request.URL.EscapedPath(), request.URL.RawQuery, request.Header)
 	return plan.Ignored(), plan.Unsupported(), func(ctx context.Context, recorded *recording) engine.Content {
-		response, err := recorded.response(i.config.ComparisonMaxBodyBytes)
+		response, hold, err := recorded.response(i.config.ComparisonMaxBodyBytes, i.spools.Memory())
 		if err != nil {
 			return engine.Content{Failure: Some(err)}
 		}
+		defer hold.Release()
 		return plan.Decode(ctx, response)
 	}
 }

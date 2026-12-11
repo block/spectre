@@ -435,6 +435,31 @@ func TestReferenceFailureQuarantinesCandidate(t *testing.T) {
 	assert.NoError(t, handler.Shutdown(t.Context()))
 }
 
+// A recorded response is copied into memory for decoding only once the spool memory
+// budget has room for the copy.
+func TestComparisonNeedsSpoolMemoryForResponseCopy(t *testing.T) {
+	candidateAddress := acceptingAddress(t)
+	transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		return jsonResponse(request, `{"value":"same"}`), nil
+	})
+	logs := &syncBuffer{}
+	ctx := withLogs(t, logs)
+	config := newTestConfig(t, "http://"+acceptingAddress(t), "http://"+candidateAddress)
+	spools := newSpoolConfig(t)
+	spools.MemoryBytes = 0
+	handler, err := newIngressOn(t, newShared(ctx, t, newEngineConfig(t), proxy.NewCandidatesConfig(), spools), config, transport,
+		Some[httpprotocol.DescriptorLoader](matchingDescriptorLoader()), None[state.State]())
+	assert.NoError(t, err)
+	serveIngress(ctx, t, handler)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://proxy.example/compared/copy", nil))
+
+	assert.Equal(t, http.StatusOK, response.Code)
+	reason := waitForRecords[quarantineRecord](t, logs, "Candidate quarantined", 1)[0].Reason
+	assert.Contains(t, reason, "response copy exceeds the 0 byte spool memory limit")
+	assert.NoError(t, handler.Shutdown(t.Context()))
+}
+
 // A request no rule declares and whose content type is unrecognised is a gap in the
 // scripts, so it quarantines rather than skips.
 func TestUndeclaredContentTypeQuarantinesCandidate(t *testing.T) {

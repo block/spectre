@@ -97,10 +97,10 @@ type reservation struct {
 	once   sync.Once
 }
 
-// reserve claims size bytes of budget for a copy decoded from a recording that outlives it.
+// reserve claims size bytes of budget for a copy of a recorded body.
 func reserve(budget *proxy.Budget, size int) (*reservation, error) {
 	if !budget.Reserve(size) {
-		return nil, errors.Errorf("decoded response exceeds the %d byte spool memory limit", budget.Limit())
+		return nil, errors.Errorf("response copy exceeds the %d byte spool memory limit", budget.Limit())
 	}
 	return &reservation{budget: budget, size: size}, nil
 }
@@ -136,27 +136,33 @@ func (r *recording) latency() time.Duration {
 	return r.firstByte.Sub(r.started)
 }
 
-// response reads the finished response into memory for decoding, or returns the
-// transport failure. A body larger than limit is not read.
-func (r *recording) response(limit int) (message.Response, error) {
+// response copies the finished response, up to limit, for decoding, or returns the
+// transport failure. The copy holds memory from budget until the caller releases it.
+func (r *recording) response(limit int, budget *proxy.Budget) (message.Response, *reservation, error) {
 	r.mu.Lock()
 	response := message.Response{StatusCode: r.status, Header: r.header, Trailer: r.trailer}
 	err := r.err
 	r.mu.Unlock()
 	if err != nil {
-		return message.Response{}, errors.Wrap(err, "response failed")
+		return message.Response{}, nil, errors.Wrap(err, "response failed")
 	}
-	if size := r.body.Size(); size > int64(limit) {
-		return message.Response{}, errors.Errorf("response of %d bytes exceeds the %d byte comparison limit", size, limit)
+	size := r.body.Size()
+	if size > int64(limit) {
+		return message.Response{}, nil, errors.Errorf("response of %d bytes exceeds the %d byte comparison limit", size, limit)
+	}
+	hold, err := reserve(budget, int(size))
+	if err != nil {
+		return message.Response{}, nil, err
 	}
 	reader := r.body.Reader()
 	defer reader.Close()
 	body, err := io.ReadAll(reader)
 	if err != nil {
-		return message.Response{}, errors.Wrap(err, "read recorded response")
+		hold.Release()
+		return message.Response{}, nil, errors.Wrap(err, "read recorded response")
 	}
 	response.Body = body
-	return response, nil
+	return response, hold, nil
 }
 
 // RoundTrip replays the finished recording, including a reference transport

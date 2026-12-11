@@ -242,12 +242,8 @@ func (e *Egress) sourceDecode(request *nethttp.Request, route model.Route) decod
 	}
 	method, header := request.Method, request.Header.Clone()
 	return func(_ context.Context, recorded *recording) engine.Content {
-		response, err := recorded.response(e.maxBodyBytes)
-		if err != nil {
-			return engine.Content{Failure: Some(err)}
-		}
-		// The decoded response outlives the recording, so it holds memory of its own.
-		hold, err := reserve(e.memory, len(response.Body))
+		// The decoded response outlives the recording, so it keeps the copy's memory.
+		response, hold, err := recorded.response(e.maxBodyBytes, e.memory)
 		if err != nil {
 			return engine.Content{Failure: Some(err)}
 		}

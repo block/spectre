@@ -92,7 +92,7 @@ func TestQuarantinesReplacingRequestWhenDecodedSourceExceedsBudget(t *testing.T)
 
 	assert.Equal(t, http.StatusOK, reference.Status)
 	assert.Equal(t, http.StatusBadGateway, candidate.Status)
-	assert.Contains(t, harness.QuarantineReason(t), "decoded response exceeds the")
+	assert.Contains(t, harness.QuarantineReason(t), "response copy exceeds the")
 }
 
 // newReplacingHarness answers GetUser from ListUsers references.

@@ -192,9 +192,10 @@ func (s *Spool) spill() error {
 	if _, err := io.Copy(disk, io.NewSectionReader(s.data, 0, int64(s.data.Size()))); err != nil {
 		return errors.Join(err, disk.Close())
 	}
-	memory := s.data
+	// A reader may still be copying from the memory tier, so it is abandoned, not closed.
+	s.data.abandon()
 	s.data, s.spilled = disk, true
-	return memory.Close()
+	return nil
 }
 
 // finish closes the data with failure, unless it is already closed. Callers hold s.mu.
