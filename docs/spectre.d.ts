@@ -48,6 +48,10 @@ declare module "spectre" {
   export interface Text {
     readonly __spectreText: never;
   }
+  /** A body compared by its decoded size and SHA-256 digest, at any size, without holding it in memory. */
+  export interface Bytes {
+    readonly __spectreBytes: never;
+  }
 
   /** The proxied service's inbound endpoints. Each protocol adds its own members. */
   export interface Ingress {}
@@ -80,7 +84,7 @@ declare module "spectre" {
   /** The comparable parts of a response. Members left out are not compared. */
   export interface Response<T> {
     status?: number;
-    body?: T extends Text ? string : T;
+    body?: T extends Text ? string : T extends Bytes ? import("spectre.http").Digest : T;
   }
 
   /** Selects responses; rules apply in declaration order, and the first that selects a response decides. */
@@ -92,7 +96,7 @@ declare module "spectre" {
     requestHeader(name: string, select: HeaderSelect): IngressHTTPRule;
     /** Narrows the rule to responses whose header matches, as requestHeader does. Each side selects by its own. */
     responseHeader(name: string, select: HeaderSelect): IngressHTTPRule;
-    /** Decodes the selected responses' bodies as T, Text, or unknown, then normalises each response. */
+    /** Decodes the selected responses' bodies as T, Text, Bytes, or unknown, then normalises each response. */
     match<T>(normalise?: (response: Response<T>) => Response<T>): void;
     /** Skips comparison of the selected responses; they are never quarantined. */
     ignore(): void;
@@ -106,7 +110,7 @@ declare module "spectre" {
   export interface EgressHTTPRule {
     /** Lets reference requests here that no candidate request claims in the match window expire unquarantined. */
     optional(): EgressHTTPRule;
-    /** Decodes the selected requests' bodies as T. */
+    /** Decodes the selected requests' bodies as T, or pairs them by exact path, query, and body as Text or Bytes. */
     match<T extends object>(): void;
     /** Replaces reference requests to source, declared with match<S>(), and decodes its responses as U. */
     replaces<S extends object, U extends object>(source: string): EgressReplacement<S, U>;
@@ -162,6 +166,32 @@ declare module "spectre.connect" {
     /** The message as base64-encoded protobuf. */
     value: string;
     debug?: unknown;
+  }
+}
+
+declare module "spectre.http" {
+  /** A body as a Bytes match compares it: its decoded size and lower-case hex SHA-256 digest. */
+  interface Digest {
+    size: number;
+    sha256: string;
+  }
+
+  /** A dependency request matched as Text, paired by its exact path, query, and text body. */
+  interface TextRequest {
+    /** The escaped path. */
+    path: string;
+    /** The encoded query string, without "?". */
+    query: string;
+    body: string;
+  }
+
+  /** A dependency request matched as Bytes, paired by its exact path, query, and body digest. */
+  interface BytesRequest {
+    /** The escaped path. */
+    path: string;
+    /** The encoded query string, without "?". */
+    query: string;
+    body: Digest;
   }
 }
 

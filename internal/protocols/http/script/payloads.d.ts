@@ -37,3 +37,29 @@ declare module "spectre.connect" {
     debug?: unknown;
   }
 }
+
+declare module "spectre.http" {
+  /** A body as a Bytes match compares it: its decoded size and lower-case hex SHA-256 digest. */
+  interface Digest {
+    size: number;
+    sha256: string;
+  }
+
+  /** A dependency request matched as Text, paired by its exact path, query, and text body. */
+  interface TextRequest {
+    /** The escaped path. */
+    path: string;
+    /** The encoded query string, without "?". */
+    query: string;
+    body: string;
+  }
+
+  /** A dependency request matched as Bytes, paired by its exact path, query, and body digest. */
+  interface BytesRequest {
+    /** The escaped path. */
+    path: string;
+    /** The encoded query string, without "?". */
+    query: string;
+    body: Digest;
+  }
+}

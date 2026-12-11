@@ -349,27 +349,27 @@ func (i *Ingress) mirror(ctx context.Context, request, referenceRequest *nethttp
 
 // classify decides at request time whether, and how, both responses are compared.
 // An unsupported request cannot be compared at all.
-func (i *Ingress) classify(request *nethttp.Request) (ignored, unsupported Option[string], decode decodeFunc) {
+func (i *Ingress) classify(request *nethttp.Request) (ignored, unsupported Option[string], decode responseDecoder) {
 	i.mu.RLock()
 	decoder, ready := i.decoder.Get()
 	i.mu.RUnlock()
 	if !ready {
-		return Some("comparison schema is not ready"), None[string](), noDecode
+		return Some("comparison schema is not ready"), None[string](), noDecode()
 	}
 	plan := decoder.Responses(request.Method, request.URL.EscapedPath(), request.URL.RawQuery, request.Header)
-	return plan.Ignored(), plan.Unsupported(), func(ctx context.Context, recorded *recording) engine.Content {
-		response, hold, err := recorded.response(i.config.ComparisonMaxBodyBytes, i.spools.Memory())
+	return plan.Ignored(), plan.Unsupported(), newResponseDecoder(func(ctx context.Context, recorded *recording) engine.Content {
+		response, hold, err := recorded.response(ctx, i.config.ComparisonMaxBodyBytes, i.spools.Memory())
 		if err != nil {
 			return engine.Content{Failure: Some(err)}
 		}
 		defer hold.Release()
 		return plan.Decode(ctx, response)
-	}
+	}, plan.Digests())
 }
 
 // serveCandidate proxies on a goroutine the HTTP server does not supervise, so it
 // recovers the panic ReverseProxy raises to abort a response it cannot finish copying.
-func (i *Ingress) serveCandidate(request *nethttp.Request, decision engine.Decision, decode decodeFunc) {
+func (i *Ingress) serveCandidate(request *nethttp.Request, decision engine.Decision, decode responseDecoder) {
 	defer func() {
 		recovered := recover()
 		if recovered == nil {

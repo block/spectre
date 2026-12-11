@@ -405,6 +405,51 @@ func TestRulesSelectEachResponse(t *testing.T) {
 	}
 }
 
+func TestDecodesDigestedResponses(t *testing.T) {
+	decoder := newDecoder(t, `
+		spectre.ingress.http("/download").match<spectre.Bytes>();
+		spectre.ingress.http("GET /text").match<spectre.Text>();
+	`)
+	digested := func(status int, digest message.Digest) message.Response {
+		response := httpResponse(status, "application/octet-stream", "")
+		response.Overflow, response.Digest = true, Some(digest)
+		return response
+	}
+	for name, test := range map[string]struct {
+		method   string
+		path     string
+		response message.Response
+		expected decoded
+	}{
+		"Bytes": {
+			method: http.MethodGet, path: "/download", response: digested(http.StatusOK, message.Digest{Size: 1 << 30, SHA256: "abc"}),
+			expected: decoded{status: Some("200"), message: Some(typedValue{
+				declared: script.Digest, value: map[string]any{"size": float64(1 << 30), "sha256": "abc"},
+			})},
+		},
+		"BytesHead": {
+			method: http.MethodHead, path: "/download", response: digested(http.StatusOK, message.Digest{SHA256: "empty"}),
+			expected: decoded{status: Some("200")},
+		},
+		"BytesWithoutDigest": {
+			method: http.MethodGet, path: "/download", response: httpResponse(http.StatusOK, "text/plain", "small"),
+			expected: decoded{status: Some("200"), failure: "response body was not digested"},
+		},
+		"TextOverflow": {
+			method: http.MethodGet, path: "/text", response: digested(http.StatusOK, message.Digest{}),
+			expected: decoded{status: Some("200"), failure: "response exceeds the comparison size limit"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			content := decoder.Responses(test.method, test.path, "", http.Header{}).Decode(t.Context(), test.response)
+
+			assert.Equal(t, test.expected, describe(t, content))
+		})
+	}
+	assert.True(t, decoder.Responses(http.MethodGet, "/download", "", http.Header{}).Digests())
+	assert.False(t, decoder.Responses(http.MethodGet, "/text", "", http.Header{}).Digests())
+}
+
 func TestRulesDecodeUnionResponses(t *testing.T) {
 	decoder := newDecoder(t, `
 		interface Circle { kind: "circle"; radius: number }

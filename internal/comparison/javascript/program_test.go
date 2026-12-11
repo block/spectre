@@ -134,11 +134,11 @@ func TestRejectsUncheckedRegistrations(t *testing.T) {
 		},
 		"TextMessage": {
 			files:   fstest.MapFS{"test.ts": script(`spectre.message<spectre.Text>((text) => text);`)},
-			message: "only ingress rules may compare bodies as Text",
+			message: "only HTTP match calls may compare bodies as Text",
 		},
 		"TextEgress": {
 			files:   fstest.MapFS{"test.ts": script(`spectre.egress.fake("GET weather.example/v1/forecast").match<spectre.Text>();`)},
-			message: "only ingress rules may compare bodies as Text",
+			message: "only HTTP match calls may compare bodies as Text",
 		},
 		"UnknownMessage": {
 			files:   fstest.MapFS{"test.ts": script(`spectre.message<unknown>((value) => value);`)},

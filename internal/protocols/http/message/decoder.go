@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
@@ -44,6 +45,9 @@ func New(scripts *comparison.Scripts, handle script.Handle, set *descriptorpb.Fi
 		return nil, errors.Wrap(err, "configure wire decoding")
 	}
 	for _, declared := range routes.Requests() {
+		if exactRequest(declared.Type) {
+			continue // Wildcards only select these endpoints, and bind nothing.
+		}
 		root, err := loaded.Type(declared.Type)
 		if err != nil {
 			return nil, errors.Wrapf(err, "resolve endpoint %q", declared.Pattern)
@@ -73,6 +77,8 @@ type Request struct {
 	Body []byte
 	// Overflow reports that Body is truncated and must not be decoded.
 	Overflow bool
+	// Digest is the whole body's, which requests that DigestsRequest reports pair by.
+	Digest Option[Digest]
 }
 
 // Request decodes a dependency request as its declared type, or as its RPC
@@ -82,6 +88,9 @@ func (d *Decoder) Request(request Request) (schema.Value, error) {
 		return nil, errors.New("request exceeds the comparison size limit")
 	}
 	endpoint, wildcards, declared := d.routes.Request(request.Method, request.Host, request.Path)
+	if declared && exactRequest(endpoint.Type) {
+		return d.decodeExactRequest(endpoint.Type, request)
+	}
 	selected, err := requestWire(request.Header.Get("Content-Type"))
 	if declared && selected != wireGRPC && selected != wireProtobuf {
 		selected, err = wireHTTPJSON, nil
@@ -106,6 +115,57 @@ func (d *Decoder) Request(request Request) (schema.Value, error) {
 		return nil, errors.Wrapf(err, "decode request as %s", root.Name)
 	}
 	return instance, nil
+}
+
+// DigestsRequest reports whether a request pairs by its body's digest, so the body
+// must be hashed whole rather than captured.
+func (d *Decoder) DigestsRequest(method, host, path string) bool {
+	endpoint, _, declared := d.routes.Request(method, host, path)
+	return declared && endpoint.Type == script.BytesRequest
+}
+
+// exactRequest reports whether an endpoint pairs requests by their exact path, query,
+// and body, as Text or Bytes.
+func exactRequest(name schema.TypeRef) bool {
+	return name == script.TextRequest || name == script.BytesRequest
+}
+
+// decodeExactRequest decodes a request to a Text or Bytes endpoint as its path, query, and body.
+func (d *Decoder) decodeExactRequest(name schema.TypeRef, request Request) (schema.Value, error) {
+	var body schema.Value
+	if name == script.BytesRequest {
+		digest, ok := request.Digest.Get()
+		if !ok {
+			return nil, errors.New("request body was not digested")
+		}
+		value, err := d.digestValue(digest)
+		if err != nil {
+			return nil, err
+		}
+		body = value
+	} else {
+		decompressed, err := decompressHTTPBody(request.Header, request.Body, d.maxBodyBytes)
+		if err != nil {
+			return nil, err
+		}
+		if !utf8.Valid(decompressed) {
+			return nil, errors.New("Text body is not UTF-8")
+		}
+		body = schema.NewString(string(decompressed))
+	}
+	declared, err := d.schema.Type(name)
+	if err != nil {
+		return nil, errors.Wrap(err, "endpoint type is unusable")
+	}
+	object, err := schema.NewObject(map[string]schema.Value{
+		"path":  schema.NewString(request.Path),
+		"query": schema.NewString(request.RawQuery),
+		"body":  body,
+	})
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return errors.WithStack2(schema.As(declared, object))
 }
 
 // SourceResponse decodes a successful response to a dependency request with method and header as name,
@@ -298,9 +358,26 @@ func (d *Decoder) conventionalMethod(path string) (rpc.Operation, error) {
 	return operation, nil
 }
 
+// digestValue returns digest as an instance of the built-in Digest type.
+func (d *Decoder) digestValue(digest Digest) (schema.Value, error) {
+	declared, err := d.schema.Type(script.Digest)
+	if err != nil {
+		return nil, errors.Wrap(err, "resolve digest type")
+	}
+	size, err := schema.NewNumber(float64(digest.Size))
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	object, err := schema.NewObject(map[string]schema.Value{"size": size, "sha256": schema.NewString(digest.SHA256)})
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return errors.WithStack2(schema.As(declared, object))
+}
+
 // decodeResponse decodes a response body as declared.
-func (d *Decoder) decodeResponse(declared schema.Type, selected wire, response Response) (schema.Value, error) {
-	payload, err := d.decodePayload(declared, selected, response.Header, response.Body)
+func (d *Decoder) decodeResponse(declared schema.Type, selected wire, header http.Header, body []byte) (schema.Value, error) {
+	payload, err := d.decodePayload(declared, selected, header, body)
 	if err != nil {
 		return nil, err
 	}

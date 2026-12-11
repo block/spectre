@@ -48,6 +48,10 @@ declare module "spectre" {
   export interface Text {
     readonly __spectreText: never;
   }
+  /** A body compared by its decoded size and SHA-256 digest, at any size, without holding it in memory. */
+  export interface Bytes {
+    readonly __spectreBytes: never;
+  }
 
   /** The proxied service's inbound endpoints. Each protocol adds its own members. */
   export interface Ingress {}

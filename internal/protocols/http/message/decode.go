@@ -59,6 +59,10 @@ type Response struct {
 	Trailer    http.Header
 	// Body contains at most the configured capture limit.
 	Body []byte
+	// Overflow reports that the body exceeded that limit, so only a Bytes match can compare it.
+	Overflow bool
+	// Digest is the whole body's, for responses that may be compared as Bytes.
+	Digest Option[Digest]
 }
 
 // ResponsePlan decodes the responses to one ingress request. Its rules select
@@ -98,6 +102,23 @@ func (p ResponsePlan) Ignored() Option[string] {
 		return None[string]()
 	}
 	return p.unruled.skipped()
+}
+
+// Digests reports whether a rule may compare a response by its body's digest, so the
+// body must be hashed as it arrives.
+func (p ResponsePlan) Digests() bool {
+	for _, rule := range p.rules {
+		if action, matches := rule.Action().(script.ActionMatch); matches && isDigest(action.Type) {
+			return true
+		}
+	}
+	return false
+}
+
+// isDigest reports whether a rule's body type is the Digest that Bytes matches decode.
+func isDigest(declared schema.Type) bool {
+	object, ok := declared.(*schema.ObjectType)
+	return ok && object.Name == script.Digest
 }
 
 // Decode returns a response's comparable content. A response with no message
@@ -164,6 +185,13 @@ func (p decoding) decode(response Response) engine.Content {
 	if failure, failed := p.failure.Get(); failed {
 		return engine.Content{Status: status, Failure: Some(failure)}
 	}
+	if isDigest(p.declared) {
+		message, err := p.decodeDigest(response.StatusCode, response.Digest)
+		return newContent(status, message, err)
+	}
+	if response.Overflow {
+		return engine.Content{Status: status, Failure: Some(errors.New("response exceeds the comparison size limit"))}
+	}
 	if _, text := p.declared.(schema.StringType); text {
 		message, err := p.decodeText(response)
 		return newContent(status, message, err)
@@ -188,12 +216,16 @@ func (p decoding) decode(response Response) engine.Content {
 	return newContent(status, message, err)
 }
 
+// bodyless reports whether a response with statusCode may have no body, as HEAD, 204,
+// and 304 responses may.
+func (p decoding) bodyless(statusCode int) bool {
+	return p.requestMethod == http.MethodHead || statusCode == http.StatusNoContent || statusCode == http.StatusNotModified
+}
+
 // decodeText compares the body as exact text, except for empty HEAD, 204, and
 // 304 responses, which have no message.
 func (p decoding) decodeText(response Response) (Option[schema.Value], error) {
-	bodyless := p.requestMethod == http.MethodHead || response.StatusCode == http.StatusNoContent ||
-		response.StatusCode == http.StatusNotModified
-	if bodyless && len(response.Body) == 0 {
+	if p.bodyless(response.StatusCode) && len(response.Body) == 0 {
 		return None[schema.Value](), nil
 	}
 	body, err := p.decoder.decompress(response.Header, response.Body)
@@ -208,6 +240,23 @@ func (p decoding) decodeText(response Response) (Option[schema.Value], error) {
 		return None[schema.Value](), errors.WithStack(err)
 	}
 	return Some(instance), nil
+}
+
+// decodeDigest compares the body by its digest, except for empty HEAD, 204, and 304
+// responses, which have no message.
+func (p decoding) decodeDigest(statusCode int, digested Option[Digest]) (Option[schema.Value], error) {
+	digest, ok := digested.Get()
+	if !ok {
+		return None[schema.Value](), errors.New("response body was not digested")
+	}
+	if p.bodyless(statusCode) && digest.Size == 0 {
+		return None[schema.Value](), nil
+	}
+	value, err := p.decoder.digestValue(digest)
+	if err != nil {
+		return None[schema.Value](), err
+	}
+	return Some(value), nil
 }
 
 func newContent(status Option[string], message Option[schema.Value], err error) engine.Content {
@@ -238,18 +287,16 @@ func (p decoding) decodeConnect(response Response) (Option[schema.Value], error)
 		}
 		return Some(instance), nil
 	}
-	return p.decodeTyped(response)
+	return p.decodeTyped(response.Header, response.Body)
 }
 
 // decodeHTTPJSON validates bodies as the declared type, except for empty HEAD,
 // 204, and 304 responses. Error bodies use the same type as successful ones.
 func (p decoding) decodeHTTPJSON(response Response) (Option[schema.Value], error) {
-	bodyless := p.requestMethod == http.MethodHead || response.StatusCode == http.StatusNoContent ||
-		response.StatusCode == http.StatusNotModified
-	if bodyless && len(response.Body) == 0 {
+	if p.bodyless(response.StatusCode) && len(response.Body) == 0 {
 		return None[schema.Value](), nil
 	}
-	return p.decodeTyped(response)
+	return p.decodeTyped(response.Header, response.Body)
 }
 
 // decodeGRPC compares the gRPC status, and the message only when it is OK. A
@@ -263,7 +310,7 @@ func (p decoding) decodeGRPC(response Response) engine.Content {
 	if !hasGRPCMediaType(response.Header) {
 		return newContent(unknown, None[schema.Value](), errors.Errorf("gRPC response has an invalid content type: %q", response.Header.Get("Content-Type")))
 	}
-	code, err := grpcStatus(response)
+	code, err := grpcStatus(response.Header, response.Trailer)
 	if err != nil {
 		return newContent(unknown, None[schema.Value](), errors.Wrap(err, "response has no valid gRPC status"))
 	}
@@ -271,7 +318,7 @@ func (p decoding) decodeGRPC(response Response) engine.Content {
 	if code != 0 {
 		return newContent(status, None[schema.Value](), nil)
 	}
-	message, err := p.decodeTyped(response)
+	message, err := p.decodeTyped(response.Header, response.Body)
 	return newContent(status, message, err)
 }
 
@@ -284,11 +331,11 @@ func (p decoding) decodeProtobuf(response Response) (Option[schema.Value], error
 	if !hasProtobufMediaType(response.Header) {
 		return None[schema.Value](), errors.Errorf("protobuf response has an invalid content type: %q", response.Header.Get("Content-Type"))
 	}
-	return p.decodeTyped(response)
+	return p.decodeTyped(response.Header, response.Body)
 }
 
-func (p decoding) decodeTyped(response Response) (Option[schema.Value], error) {
-	instance, err := p.decoder.decodeResponse(p.declared, p.selected, response)
+func (p decoding) decodeTyped(header http.Header, body []byte) (Option[schema.Value], error) {
+	instance, err := p.decoder.decodeResponse(p.declared, p.selected, header, body)
 	if err != nil {
 		return None[schema.Value](), errors.Wrapf(err, "decode response as %s", p.declared)
 	}
@@ -348,10 +395,10 @@ func hasProtobufMediaType(header http.Header) bool {
 
 // grpcStatus reads the status from the headers of a trailers-only response, or
 // from the trailers.
-func grpcStatus(response Response) (int, error) {
-	value := response.Header.Get("Grpc-Status")
+func grpcStatus(header, trailer http.Header) (int, error) {
+	value := header.Get("Grpc-Status")
 	if value == "" {
-		value = response.Trailer.Get("Grpc-Status")
+		value = trailer.Get("Grpc-Status")
 	}
 	status, err := strconv.Atoi(value)
 	if err != nil {

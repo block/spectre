@@ -3,12 +3,15 @@ package http
 import (
 	"context"
 	"io"
+	nethttp "net/http"
 	"sync"
 	"sync/atomic"
 
 	"github.com/alecthomas/errors"
+	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/future"
+	"github.com/block/spectre/internal/protocols/http/message"
 	"github.com/block/spectre/internal/spool"
 )
 
@@ -156,14 +159,49 @@ func (c *requestCapture) closeWriter(err error) {
 	c.captured.Set(capturedBody{body: c.body, overflow: c.overflow, err: err})
 }
 
-// wait returns the whole captured body, which may be truncated to the limit.
-func (c *requestCapture) wait(ctx context.Context) (body []byte, overflow bool, err error) {
+// fill sets the whole captured body on request, truncated to the limit.
+func (c *requestCapture) fill(ctx context.Context, request *message.Request) error {
 	captured, err := c.captured.Wait(ctx)
 	if err != nil {
-		return nil, false, errors.Wrap(err, "wait for request body")
+		return errors.Wrap(err, "wait for request body")
 	}
 	if captured.err != nil {
-		return nil, false, errors.Wrap(captured.err, "request body was not fully read")
+		return errors.Wrap(captured.err, "request body was not fully read")
 	}
-	return captured.body, captured.overflow, nil
+	request.Body, request.Overflow = captured.body, captured.overflow
+	return nil
+}
+
+// requestSink records a request body as the upstream reads it, for the engine to decode.
+type requestSink interface {
+	bodySink
+	// fill sets what was recorded on request, once the upstream has read the whole body.
+	fill(ctx context.Context, request *message.Request) error
+}
+
+// requestDigest hashes a request body of any size as the upstream reads it, for
+// requests paired by their body's digest.
+type requestDigest struct {
+	digester *message.Digester
+}
+
+func newRequestDigest(header nethttp.Header) *requestDigest {
+	return &requestDigest{digester: message.NewDigester(header)}
+}
+
+func (d *requestDigest) append(data []byte) {
+	d.digester.Append(data)
+}
+
+func (d *requestDigest) closeWriter(err error) {
+	d.digester.Close(err)
+}
+
+func (d *requestDigest) fill(ctx context.Context, request *message.Request) error {
+	digest, err := d.digester.Wait(ctx)
+	if err != nil {
+		return errors.Wrap(err, "request body was not fully read")
+	}
+	request.Digest = Some(digest)
+	return nil
 }

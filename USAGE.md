@@ -291,6 +291,26 @@ mirrored request:
 
 Calls to an endpoint that `replaces` another are never compared this way.
 
+An endpoint whose requests have no schema, such as object storage uploads, can
+match as `Text` or `Bytes`. Its calls then pair by their exact path, query
+string, and body. `Text` compares the body as text, up to
+`--comparison-max-body-bytes`. `Bytes` compares it by its size and SHA-256
+digest at any size, without holding it in memory. Bodies are compared after
+removing a `gzip` or `aws-chunked` `Content-Encoding`, so S3 uploads whose
+chunk signatures differ still pair. Other encodings fail to decode. A pattern's
+wildcards only select the endpoint:
+
+```ts
+import { egress, type Bytes, type Text } from "spectre";
+
+egress.http("PUT objects.example/{key...}").match<Bytes>();
+egress.http("POST search.example/query").match<Text>();
+```
+
+Normalisers receive these calls as `TextRequest` or `BytesRequest` from
+`spectre.http`, with `path`, `query`, and `body` members. A `Bytes` body is
+`{ size, sha256 }`.
+
 A candidate call that gives up before it is answered, for example because its
 own client timed out, also quarantines the candidate, whether or not it matched a
 reference call. Giving up before a match is `unmatched`, without comparing requests, and giving up later, such
@@ -1114,9 +1134,11 @@ declare module "payments" {
 
 Every schema also includes SPECTRE's built-in modules. `spectre.connect` declares
 `Error`, the body of a failed Connect response, and `spectre.mysql` declares
-`Pairing`, what egress pairs a MySQL statement by. A Connect error body that is not
-a valid `Error` fails to decode. Schemas cannot declare the `spectre`,
-`spectre.connect`, or `spectre.mysql` modules.
+`Pairing`, what egress pairs a MySQL statement by. `spectre.http` declares
+`Digest`, a body compared as `Bytes`, and `TextRequest` and `BytesRequest`, the
+egress calls that match as `Text` or `Bytes`. A Connect error body that is not a
+valid `Error` fails to decode. Schemas cannot declare the `spectre`,
+`spectre.connect`, `spectre.mysql`, or `spectre.http` modules.
 
 Protobuf traffic also needs binary `FileDescriptorSet` files, each including its
 imports, in `--descriptors-dir`. Every `.pb` file in it, including
@@ -1224,9 +1246,13 @@ arrives.
 
 `.match<T>(normalise?)` decodes the body as `T` and compares the responses after the
 normaliser, which returns a new `{ status, body }`; members it leaves out are not
-compared. `T` may be `Text` to compare the body as exact text, `unknown` to
-compare JSON of any shape, or a named union of object types. Protobuf responses
-cannot be decoded as `unknown` or a union.
+compared. `T` may be `Text` to compare the body as exact text, `Bytes` to
+compare it by its size and SHA-256 digest, `unknown` to compare JSON of any
+shape, or a named union of object types. Protobuf responses cannot be decoded as
+`unknown` or a union. A `Bytes` body is hashed as it streams after removing a
+`gzip` or `aws-chunked` `Content-Encoding`, so `--comparison-max-body-bytes`
+does not limit it. Its normaliser receives the body as
+`{ size, sha256 }`, and differences are reported as `$.size` and `$.sha256`.
 `.ignore()` skips comparison, so the responses never quarantine the candidate:
 
 ```ts

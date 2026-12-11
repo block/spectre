@@ -31,6 +31,7 @@ func New() (javascript.Binding, Handle) {
 		payloadsDeclaration,
 		map[string]javascript.TypeArguments{
 			"IngressHTTPRule." + matchMethod: javascript.TypeArgumentsBody,
+			"EgressHTTPRule." + matchMethod:  javascript.TypeArgumentsRequest,
 		},
 		define,
 	)

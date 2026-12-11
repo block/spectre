@@ -1,6 +1,8 @@
 package http_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -552,6 +554,50 @@ func TestRulesCompareOnlyTheStatusOfServerErrors(t *testing.T) {
 			handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodGet, "http://proxy.example/failing/item", nil))
 
 			test.expected.Event, test.expected.Protocol, test.expected.Route = "correlation", "http", "GET /failing/item"
+			assert.Equal(t, []comparisonRecord{test.expected}, waitForRecords[comparisonRecord](t, logs, "Response comparison completed", 1))
+			assert.NoError(t, handler.Shutdown(t.Context()))
+		})
+	}
+}
+
+// Bytes compares bodies past the comparison limit by their decoded digest.
+func TestComparesLargeResponsesAsBytes(t *testing.T) {
+	candidateAddress := acceptingAddress(t)
+	download := strings.Repeat("large object ", 100)
+	for name, test := range map[string]struct {
+		candidate string
+		gzip      bool
+		expected  comparisonRecord
+	}{
+		"Same":        {candidate: download, expected: comparisonRecord{Outcome: "equivalent"}},
+		"SameGzipped": {candidate: download, gzip: true, expected: comparisonRecord{Outcome: "equivalent"}},
+		"Different":   {candidate: download + "!", expected: comparisonRecord{Outcome: "divergent", Differences: []string{"~ $.sha256", "~ $.size"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+				header, body := http.Header{"Content-Type": {"application/octet-stream"}}, []byte(download)
+				if request.URL.Host == candidateAddress {
+					body = []byte(test.candidate)
+					if test.gzip {
+						header.Set("Content-Encoding", "gzip")
+						body = gzipped(t, body)
+					}
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(body)), Request: request}, nil
+			})
+			logs := &syncBuffer{}
+			ctx := withLogs(t, logs)
+			config := newTestConfig(t, "http://"+acceptingAddress(t), "http://"+candidateAddress)
+			config.ComparisonMaxBodyBytes = 16
+			handler, err := newIngress(t, config, newEngineConfig(t), transport, Some[httpprotocol.DescriptorLoader](matchingDescriptorLoader()))
+			assert.NoError(t, err)
+			serveIngress(ctx, t, handler)
+
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://proxy.example/download/object", nil))
+
+			assert.Equal(t, download, response.Body.String())
+			test.expected.Event, test.expected.Protocol, test.expected.Route = "correlation", "http", "GET /download/object"
 			assert.Equal(t, []comparisonRecord{test.expected}, waitForRecords[comparisonRecord](t, logs, "Response comparison completed", 1))
 			assert.NoError(t, handler.Shutdown(t.Context()))
 		})
@@ -1788,12 +1834,13 @@ func acceptingAddress(t *testing.T) string {
 // ingressScript compares or ignores the /compared and /ignored fixture routes, and
 // compares only the status of /failing server errors.
 const ingressScript = `
-import { ingress, type Text } from "spectre";
+import { ingress, type Bytes, type Text } from "spectre";
 import type { Payload } from "test";
 ingress.http("GET /failing/{name}").status((status) => status >= 500).match<Text>(({ status }) => ({ status }));
 ingress.http("GET /compared/{name}").match<Payload>();
 ingress.http("POST /compared/{name}").match<Payload>();
 ingress.http("GET /ignored/{name}").ignore();
+ingress.http("GET /download/{name}").match<Bytes>();
 `
 
 // comparisonRecord is a "Response comparison completed" log record without its timing.
@@ -1805,6 +1852,16 @@ type comparisonRecord struct {
 	// Differences are diff lines, as in spectre status.
 	Differences []string `json:"differences"`
 	Reason      string   `json:"reason"`
+}
+
+func gzipped(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buffer bytes.Buffer
+	writer := gzip.NewWriter(&buffer)
+	_, err := writer.Write(data)
+	assert.NoError(t, err)
+	assert.NoError(t, writer.Close())
+	return buffer.Bytes()
 }
 
 func newTestHandler(t *testing.T, reference, candidate string) *testIngress {

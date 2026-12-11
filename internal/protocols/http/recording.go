@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"io"
 	nethttp "net/http"
 	"strconv"
@@ -20,7 +21,9 @@ import (
 type recording struct {
 	body *spool.Spool
 	// limit bounds the body of a recording that is only decoded, never replayed.
-	limit   Option[int]
+	limit Option[int]
+	// digests hashes the whole body, even past limit, for responses compared as Bytes.
+	digests bool
 	started time.Time
 
 	mu            sync.Mutex
@@ -33,11 +36,15 @@ type recording struct {
 	err           error
 	// incomplete is why the body was not recorded whole.
 	incomplete error
+	// digester hashes the body once the response starts, if the recording digests it.
+	digester Option[*message.Digester]
+	// overflow reports that a digested body exceeded limit, so only its digest is kept.
+	overflow bool
 }
 
 // newRecording records into body, which it releases.
-func newRecording(body *spool.Spool, limit Option[int]) *recording {
-	return &recording{body: body, limit: limit, started: time.Now()}
+func newRecording(body *spool.Spool, limit Option[int], digests bool) *recording {
+	return &recording{body: body, limit: limit, digests: digests, started: time.Now()}
 }
 
 // start records the response head once the upstream has answered.
@@ -48,17 +55,27 @@ func (r *recording) start(response *nethttp.Response) {
 	r.status = response.StatusCode
 	r.header = response.Header.Clone()
 	r.contentLength = response.ContentLength
+	if r.digests {
+		r.digester = Some(message.NewDigester(response.Header))
+	}
 }
 
 // write appends body data, dropping the whole body once it cannot be recorded.
 func (r *recording) write(data []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.incomplete != nil || len(data) == 0 {
+	if digester, ok := r.digester.Get(); ok {
+		digester.Append(data)
+	}
+	if r.incomplete != nil || r.overflow || len(data) == 0 {
 		return
 	}
 	if limit, ok := r.limit.Get(); ok && r.body.Size()+int64(len(data)) > int64(limit) {
-		r.incomplete = errors.Errorf("response exceeds the %d byte comparison limit", limit)
+		if r.digests {
+			r.overflow = true
+		} else {
+			r.incomplete = errors.Errorf("response exceeds the %d byte comparison limit", limit)
+		}
 		r.body.Release()
 		return
 	}
@@ -78,6 +95,9 @@ func (r *recording) finish(trailer nethttp.Header, err error) {
 	r.finished = true
 	r.trailer = trailer.Clone()
 	r.err = err
+	if digester, ok := r.digester.Get(); ok {
+		digester.Close(err)
+	}
 	if err != nil {
 		r.body.CloseWithError(err)
 		return
@@ -97,12 +117,16 @@ type reservation struct {
 	once   sync.Once
 }
 
+func newReservation(budget *proxy.Budget, size int) *reservation {
+	return &reservation{budget: budget, size: size}
+}
+
 // reserve claims size bytes of budget for a copy of a recorded body.
 func reserve(budget *proxy.Budget, size int) (*reservation, error) {
 	if !budget.Reserve(size) {
 		return nil, errors.Errorf("response copy exceeds the %d byte spool memory limit", budget.Limit())
 	}
-	return &reservation{budget: budget, size: size}, nil
+	return newReservation(budget, size), nil
 }
 
 func (r *reservation) Release() {
@@ -138,13 +162,24 @@ func (r *recording) latency() time.Duration {
 
 // response copies the finished response, up to limit, for decoding, or returns the
 // transport failure. The copy holds memory from budget until the caller releases it.
-func (r *recording) response(limit int, budget *proxy.Budget) (message.Response, *reservation, error) {
+func (r *recording) response(ctx context.Context, limit int, budget *proxy.Budget) (message.Response, *reservation, error) {
 	r.mu.Lock()
-	response := message.Response{StatusCode: r.status, Header: r.header, Trailer: r.trailer}
+	response := message.Response{StatusCode: r.status, Header: r.header, Trailer: r.trailer, Overflow: r.overflow}
 	err := r.err
+	digester := r.digester
 	r.mu.Unlock()
 	if err != nil {
 		return message.Response{}, nil, errors.Wrap(err, "response failed")
+	}
+	if digester, ok := digester.Get(); ok {
+		digest, err := digester.Wait(ctx)
+		if err != nil {
+			return message.Response{}, nil, errors.Wrap(err, "digest response")
+		}
+		response.Digest = Some(digest)
+	}
+	if response.Overflow {
+		return response, newReservation(budget, 0), nil
 	}
 	size := r.body.Size()
 	if size > int64(limit) {

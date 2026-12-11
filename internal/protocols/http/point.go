@@ -23,9 +23,31 @@ var errAborted = errors.New("response was aborted")
 // decodeFunc returns the comparable content of a recorded response.
 type decodeFunc func(ctx context.Context, recorded *recording) engine.Content
 
+// responseDecoder decodes recorded responses, which it may compare by their body's digest.
+type responseDecoder struct {
+	content decodeFunc
+	// hashes reports whether recordings must hash their bodies for the content.
+	hashes bool
+}
+
+func newResponseDecoder(content decodeFunc, hashes bool) responseDecoder {
+	return responseDecoder{content: content, hashes: hashes}
+}
+
 // noDecode decodes responses that are only replayed or ignored, never compared.
-func noDecode(context.Context, *recording) engine.Content {
-	return engine.Content{Failure: Some(errors.New("response is not compared"))}
+func noDecode() responseDecoder {
+	return newResponseDecoder(func(context.Context, *recording) engine.Content {
+		return engine.Content{Failure: Some(errors.New("response is not compared"))}
+	}, false)
+}
+
+func (d responseDecoder) decode(ctx context.Context, recorded *recording) engine.Content {
+	return d.content(ctx, recorded)
+}
+
+// digests reports whether the decoder may need a recorded body's digest.
+func (d responseDecoder) digests() bool {
+	return d.hashes
 }
 
 // unreadRequest is the payload of requests whose content the engine never needs.
@@ -63,7 +85,7 @@ func (p *point) process(ctx context.Context, requestID Option[engine.RequestID],
 // respond carries out the engine's decision. A forwarded response is recorded and
 // reported; with no upstream, the request ends without being sent.
 func (p *point) respond(writer nethttp.ResponseWriter, request *nethttp.Request, decision engine.Decision,
-	upstream Option[*httputil.ReverseProxy], decode decodeFunc,
+	upstream Option[*httputil.ReverseProxy], decode responseDecoder,
 ) (cancelled bool) {
 	switch decision := decision.(type) {
 	case engine.DecisionForward:
@@ -81,7 +103,7 @@ func (p *point) respond(writer nethttp.ResponseWriter, request *nethttp.Request,
 // forward reports whether the request ended cancelled. An aborted response panics
 // instead of returning, after reporting it.
 func (p *point) forward(writer nethttp.ResponseWriter, request *nethttp.Request, decision engine.DecisionForward,
-	upstream Option[*httputil.ReverseProxy], decode decodeFunc,
+	upstream Option[*httputil.ReverseProxy], decode responseDecoder,
 ) (cancelled bool) {
 	ctx := request.Context()
 	exchange := decision.Exchange
@@ -92,7 +114,7 @@ func (p *point) forward(writer nethttp.ResponseWriter, request *nethttp.Request,
 		writer.WriteHeader(nethttp.StatusBadGateway)
 		return cancelled
 	}
-	recorded := newRecording(p.spools.Create(), p.limit)
+	recorded := newRecording(p.spools.Create(), p.limit, decode.digests())
 	reported := false
 	// ReverseProxy panics to abort a response, so report before the panic continues.
 	defer func() {
@@ -117,7 +139,7 @@ func (p *point) forward(writer nethttp.ResponseWriter, request *nethttp.Request,
 
 // report ends the exchange with the response, or as unable, and reports whether
 // it ended cancelled. The response is decoded only if the engine compares it.
-func (p *point) report(ctx context.Context, exchange engine.Exchange, recorded *recording, decode decodeFunc) (cancelled bool) {
+func (p *point) report(ctx context.Context, exchange engine.Exchange, recorded *recording, decode responseDecoder) (cancelled bool) {
 	err := recorded.complete()
 	if err == nil && !p.replaysFailures {
 		err = recorded.failure()
@@ -131,7 +153,7 @@ func (p *point) report(ctx context.Context, exchange engine.Exchange, recorded *
 	p.acceptor.ProcessResponse(ctx, exchange, engine.Response{
 		Raw:     recorded,
 		Latency: recorded.latency(),
-		Decode:  func(ctx context.Context) engine.Content { return decode(ctx, recorded) },
+		Decode:  func(ctx context.Context) engine.Content { return decode.decode(ctx, recorded) },
 	})
 	return false
 }

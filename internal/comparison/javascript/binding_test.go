@@ -190,7 +190,7 @@ func TestBindingTypeChecksScripts(t *testing.T) {
 		"TextOutsideBody": {
 			bindings: []javascript.Binding{broker.binding},
 			body:     `spectre.ingress.kafka("orders").handle<spectre.Text>((message) => message);`,
-			message:  "only ingress rules may compare bodies as Text",
+			message:  "only HTTP match calls may compare bodies as Text",
 		},
 		"UnknownOutsideBody": {
 			bindings: []javascript.Binding{broker.binding},
