@@ -124,7 +124,7 @@ test-launcher = exec.test {
 # Only the integration build tag includes these tests, and CI runs them in their own
 # job. They read the sample's scripts, schema and descriptors, which go cannot see, so
 # -count=1 stops it caching the result.
-test-integration(run = ".") = go.test {
+explicit test-integration(run = ".") = go.test {
   package = "./internal/integration"
   flags = ["-tags=integration", "-count=1", "-timeout=5m", "-run=#{run}"]
   inputs = go-inputs + ["internal/**/*.ts", "internal/sample/testdata/*.json"]
