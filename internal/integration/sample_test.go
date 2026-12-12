@@ -134,7 +134,7 @@ func TestMySQLDivergeQuarantinesCandidateEgress(t *testing.T) {
 	// The egress quarantine stops ingress too, so the candidate's resulting 502 is never compared.
 	m.ExpectQuarantine(model.QuarantineReason{
 		Kind:        model.QuarantineDivergent,
-		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "select count (?) from `users` where `id` = ?"}),
+		Traffic:     Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: "select count (*) from `users` where `id` = ?"}),
 		Differences: []model.Difference{{Path: "$.key.statement", Change: model.ChangeChanged, Count: 1}},
 	})
 }
