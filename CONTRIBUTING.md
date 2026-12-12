@@ -90,21 +90,29 @@ service looks up a random user ID, so their statements differ. The candidate's
 statement waits out `--match-window` before it quarantines and fails, so the
 candidate answers 502 and ingress quarantines too.
 
-To run a whole mirror on unix sockets under `dist/sockets/`, with reloads on
-change, run `proctor`. Like the containers of a mirror pod, the
-[`Procfile`](Procfile) runs each of these as a process of its own: the forecast
-provider, a SPECTRE server, a MySQL server, reference and candidate samples in
-dependency mode, with the candidate's MySQL statements revised, and `spectre
-proxy` in front of them. The samples read users
-from MySQL through the proxy's MySQL egress. [`sample-mysql`](scripts/sample-mysql)
-runs `mysql:8.4` in Docker on `127.0.0.1:53306`, so Docker must be running. It
-seeds the server afresh on each start, with a new password in `dist/mysql/`.
-The README's [Try it](README.md#try-it) walks through the commands that show
-the mirror at work, from equivalent traffic to each kind of divergence.
-
 Edit the [protobuf definitions](internal/sample/proto/service.proto) and run
 `bit sample` to regenerate the Go and Connect bindings, descriptors, and TypeScript
 declarations. Generated declarations are checked in alongside the Go bindings.
+
+## Example migration
+
+[`examples/weather`](examples/weather) is a service part way through a migration
+from Python to Go. To run it as a whole mirror on unix sockets under
+`dist/sockets/`, with reloads on change, run `proctor`. Like the containers of a
+mirror pod, the [`Procfile`](Procfile) runs each of these as a process of its
+own: the sample forecast provider, a SPECTRE server, a MySQL server, the Python
+reference, the Go candidate, and `spectre proxy` in front of them.
+
+- The reference runs with `uv`, which installs its dependencies from
+  `uv.lock` on first start.
+- [`example-mysql`](scripts/example-mysql) runs `mysql:8.4` in Docker on
+  `127.0.0.1:53306`, so Docker must be running. It seeds the server afresh from
+  the example's schema on each start, with a new password in `dist/mysql/`.
+- The Go candidate is a Go module of its own, which `bit` builds, tests and
+  lints with the others.
+
+The README's [Try it](README.md#try-it) walks through the commands that show
+the mirror at work.
 
 ## Integration tests
 

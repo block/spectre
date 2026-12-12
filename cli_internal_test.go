@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/alecthomas/assert/v2"
+	"github.com/alecthomas/kong"
 
 	"github.com/block/spectre/internal/cli"
 	"github.com/block/spectre/internal/contain"
@@ -24,6 +25,7 @@ import (
 	"github.com/block/spectre/internal/server/client"
 	"github.com/block/spectre/internal/server/reporter"
 	"github.com/block/spectre/internal/server/storage"
+	"github.com/block/spectre/internal/skills"
 )
 
 // reportingFlags are the SPECTRE server flags every proxy command requires.
@@ -179,6 +181,14 @@ func TestStatusCommands(t *testing.T) {
 	assert.Equal(t, "abc123", command.Status.List.Revision)
 	assert.Equal(t, client.ServersConfig{URLs: []string{"http://server.example"}}, command.Status.Servers)
 
+	// Without --server-url, status calls a local spectre serve.
+	command = newCommandLine(t)
+	parser, err = newParser(command)
+	assert.NoError(t, err)
+	_, err = parser.Parse([]string{"status"})
+	assert.NoError(t, err)
+	assert.Equal(t, client.ServersConfig{URLs: []string{"http://127.0.0.1:50070"}}, command.Status.Servers)
+
 	// The server URL belongs to the group, so it applies to clear wherever it
 	// appears, not to the default list command.
 	for _, args := range [][]string{
@@ -309,4 +319,23 @@ func writeSchemaDir(t *testing.T) string {
 	dir := t.TempDir()
 	assert.NoError(t, os.WriteFile(filepath.Join(dir, "payload.d.ts"), []byte(`declare module "payload" { interface Payload { value: string; } }`), 0o600))
 	return dir
+}
+
+func TestSkillsInstallCommandDefaultsToAgentsDirectory(t *testing.T) {
+	// Kong expands ~ from the account's home directory, which tests cannot redirect.
+	tests := []struct {
+		args     []string
+		expected skills.Config
+	}{
+		{args: []string{"skills", "install"}, expected: skills.Config{Dir: kong.ExpandPath("~/.agents/skills")}},
+		{args: []string{"skills", "install", "--dir=~/.claude/skills"}, expected: skills.Config{Dir: kong.ExpandPath("~/.claude/skills")}},
+	}
+	for _, test := range tests {
+		command := newCommandLine(t)
+		parser, err := newParser(command)
+		assert.NoError(t, err)
+		_, err = parser.Parse(test.args)
+		assert.NoError(t, err)
+		assert.Equal(t, test.expected, command.Skills.Install.Skills)
+	}
 }
