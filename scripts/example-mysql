@@ -1,0 +1,41 @@
+#!/bin/bash
+
+# Runs the example weather service's MySQL server in Docker for Proctor, seeded
+# with its schema and data, so the proxy's MySQL egress has a database to mirror.
+#   example-mysql serve  runs the server until stopped, with a new password.
+#   example-mysql ready  succeeds once it is seeded, copying its CA for the proxy.
+# Both use dist/mysql, which the proxy reads the password and CA from.
+
+set -euo pipefail
+
+name=spectre-example-mysql
+dir=dist/mysql
+port=53306
+
+serve() {
+  rm -f "$dir/ca.pem"
+  mkdir -p "$dir"
+  (umask 077 && od -An -tx1 -N16 /dev/urandom | tr -d ' \n' >"$dir/password")
+  docker rm --force "$name" >/dev/null 2>&1 || true
+  exec docker run --rm --name "$name" --publish "127.0.0.1:$port:3306" --tmpfs /var/lib/mysql \
+    --env MYSQL_RANDOM_ROOT_PASSWORD=yes --env MYSQL_DATABASE=weather --env MYSQL_USER=weather \
+    --env MYSQL_PASSWORD="$(cat "$dir/password")" \
+    --volume "$PWD/examples/weather/db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro" \
+    mysql:8.4 --require-secure-transport=ON
+}
+
+ready() {
+  # The entrypoint seeds a server without networking, so TCP answers only once seeding is done.
+  docker exec --env MYSQL_PWD="$(cat "$dir/password")" "$name" \
+    mysql --protocol=TCP --user=weather --execute='SELECT 1 FROM users LIMIT 1' weather >/dev/null 2>&1
+  docker exec "$name" cat /var/lib/mysql/ca.pem >"$dir/ca.pem"
+}
+
+case "${1:-}" in
+serve) serve ;;
+ready) ready ;;
+*)
+  echo 'usage: example-mysql serve|ready' >&2
+  exit 2
+  ;;
+esac

@@ -1,0 +1,32 @@
+[nodes]
+[nodes.forecast-api]
+status = 'migrated'
+
+[nodes.forecast-api.ingress]
+[nodes.forecast-api.ingress.http]
+[nodes.forecast-api.ingress.http.routes]
+[nodes.forecast-api.ingress.http.routes.'GET /v1/forecast']
+[nodes.forecast-api.egress]
+[nodes.forecast-api.egress.http]
+[nodes.list-locations-api]
+depends_on = ['saved-locations']
+status = 'migrated'
+
+[nodes.list-locations-api.ingress]
+[nodes.list-locations-api.ingress.http]
+[nodes.list-locations-api.ingress.http.routes]
+[nodes.list-locations-api.ingress.http.routes.'GET /v1/users/{user_id}/locations']
+[nodes.list-locations-api.egress]
+[nodes.list-locations-api.egress.mysql]
+[nodes.save-location-api]
+depends_on = ['saved-locations']
+status = 'pending'
+
+[nodes.save-location-api.ingress]
+[nodes.save-location-api.ingress.http]
+[nodes.save-location-api.ingress.http.routes]
+[nodes.save-location-api.ingress.http.routes.'POST /v1/users/{user_id}/locations']
+[nodes.save-location-api.egress]
+[nodes.save-location-api.egress.mysql]
+[nodes.saved-locations]
+status = 'migrated'

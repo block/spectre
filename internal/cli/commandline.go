@@ -34,6 +34,7 @@ type CommandLine struct {
 	State   stateCommand   `cmd:"" help:"Describe a service's migration state."`
 	Next    nextCommand    `cmd:"" help:"List the nodes to migrate next: one ingress node and the pending nodes it needs."`
 	Done    doneCommand    `cmd:"" help:"Mark migrated nodes in the migration state, which must stay valid."`
+	Skills  skillsCommand  `cmd:"" help:"Install the agent skills that guide an LLM through a SPECTRE migration."`
 
 	Init initCommand `cmd:"" help:"Set a service checkout up for a SPECTRE migration from a template."`
 }

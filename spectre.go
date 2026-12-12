@@ -4,6 +4,8 @@ package spectre
 
 import (
 	"context"
+	"embed"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -22,7 +24,14 @@ import (
 	httpprotocol "github.com/block/spectre/internal/protocols/http"
 	mysqlprotocol "github.com/block/spectre/internal/protocols/mysql"
 	statsdprotocol "github.com/block/spectre/internal/protocols/statsd"
+	"github.com/block/spectre/internal/skills"
 )
+
+// bundledSkills are the agent skills that spectre skills install writes, so a
+// user needs only the binary.
+//
+//go:embed skills
+var bundledSkills embed.FS
 
 // Command is a top-level command. Kong parses its tagged fields before Run.
 type Command interface {
@@ -31,6 +40,10 @@ type Command interface {
 
 // collectorServersVar names the Kong variable holding the default collector servers.
 const collectorServersVar = "collector_servers"
+
+// localServerURL reaches spectre serve at its default listen address, so
+// spectre status works against a local server without flags.
+const localServerURL = "http://127.0.0.1:50070"
 
 // Option registers an extension with Main.
 type Option func(registered *extensions)
@@ -92,11 +105,22 @@ func builtinRegistry() (*protocols.Registry, error) {
 	return registry, errors.Wrap(err, "register protocols")
 }
 
+// builtinSkills returns the agent skills built into the binary.
+func builtinSkills() (skills.Bundle, error) {
+	files, err := fs.Sub(bundledSkills, "skills")
+	return skills.NewBundle(files), errors.Wrap(err, "read bundled skills")
+}
+
 // Main runs the command line with the given extensions, then exits.
 func Main(options ...Option) {
 	registry, err := builtinRegistry()
 	if err != nil {
 		logger.New(logger.NewConfig(), os.Stderr).Error("Invalid protocols", "error", err)
+		os.Exit(1)
+	}
+	skillBundle, err := builtinSkills()
+	if err != nil {
+		logger.New(logger.NewConfig(), os.Stderr).Error("Invalid skills", "error", err)
 		os.Exit(1)
 	}
 	command := cli.NewCommandLine(registry.Plugins())
@@ -112,7 +136,7 @@ func Main(options ...Option) {
 	defer stop()
 	ctx = logger.WithLogger(ctx, log)
 	kctx.BindTo(ctx, (*context.Context)(nil))
-	kctx.Bind(log, cli.NewOutput(os.Stdout), registry, registry.Kinds(), registry.Kinds().NodeTypes(), registry.Bindings())
+	kctx.Bind(log, cli.NewOutput(os.Stdout), registry, registry.Kinds(), registry.Kinds().NodeTypes(), registry.Bindings(), skillBundle)
 	kctx.FatalIfErrorf(kctx.Run())
 }
 
@@ -123,7 +147,7 @@ func newParser(command *cli.CommandLine, options ...Option) (*kong.Kong, error) 
 		option(registered)
 	}
 	kongOptions := append([]kong.Option{
-		kong.Vars{"version": internal.Version, "template_repo": "", "server_url": "", collectorServersVar: ""},
+		kong.Vars{"version": internal.Version, "template_repo": "", "server_url": "", collectorServersVar: localServerURL},
 		kong.Configuration(kongtoml.Loader),
 		kong.DefaultEnvars("SPECTRE"),
 	}, registered.kongOptions...)

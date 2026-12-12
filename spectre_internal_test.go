@@ -12,6 +12,7 @@ import (
 	"github.com/alecthomas/kong"
 
 	"github.com/block/spectre/internal"
+	"github.com/block/spectre/internal/skills"
 )
 
 func TestWithCommandAddsCommand(t *testing.T) {
@@ -104,9 +105,9 @@ func TestServerURLRequiredWithoutDefault(t *testing.T) {
 	parser, err := newParser(newCommandLine(t))
 	assert.NoError(t, err)
 
-	_, err = parser.Parse([]string{"status"})
+	_, err = parser.Parse([]string{"proxy"})
 
-	assert.EqualError(t, err, "status: no SPECTRE server URL; pass --server-url, or build spectre with spectre.WithServerURL")
+	assert.EqualError(t, err, "proxy: no SPECTRE server URL; pass --server-url, or build spectre with spectre.WithServerURL")
 }
 
 // pushCommand's default needs both a variable from WithKongOptions and the
@@ -128,4 +129,21 @@ type imageCommand struct {
 func (c *imageCommand) Run(_ context.Context, log *slog.Logger) error {
 	c.log = log
 	return nil
+}
+
+func TestBuiltinSkillsInstallEverySkill(t *testing.T) {
+	bundle, err := builtinSkills()
+	assert.NoError(t, err)
+	dir := t.TempDir()
+	installed, err := bundle.Install(skills.Config{Dir: dir})
+	assert.NoError(t, err)
+	entries, err := os.ReadDir("skills")
+	assert.NoError(t, err)
+	expected := []string{}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			expected = append(expected, filepath.Join(dir, entry.Name()))
+		}
+	}
+	assert.Equal(t, expected, installed)
 }

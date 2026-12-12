@@ -33,6 +33,7 @@ restarts, and reports why to the server.
 | `spectre next` | List the nodes to migrate next. |
 | `spectre done` | Mark nodes migrated in the migration state. |
 | `spectre gen` | Generate TypeScript schema declarations and the script API declaration. |
+| `spectre skills install` | Install the agent skills that guide an LLM through a migration. |
 
 Run `spectre <command> --help` for every flag of a command, with its default.
 
@@ -1362,6 +1363,17 @@ It writes nothing when a node is unknown or the state would be invalid, for
 example because a node depends on one still pending, and nothing when every
 node is already migrated. It does not commit.
 
+### Agent skills
+
+The `spectre` binary carries agent skills that guide an LLM through a
+migration: `spectre-plan` writes the migration state, `spectre-migrate`
+migrates the next step, and `spectre-schema` writes the comparison scripts.
+`spectre skills install` writes each skill to a directory of its own in
+`~/.agents/skills`, or in the directory `--dir` names, such as
+`~/.claude/skills`. It replaces an installed skill of the same name, so running
+it again updates the skills to this binary's version, and leaves other skills
+alone.
+
 ## SPECTRE server
 
 `spectre serve` collects the states that mirrors stream to it: each mirror's
@@ -1512,7 +1524,8 @@ example reads only the last element.
 ### Status
 
 List the reporting mirrors and recorded divergences with
-`spectre status --server-url=URL`. Repeat `--server-url` to list the mirrors of
+`spectre status --server-url=URL`. The URL defaults to `http://127.0.0.1:50070`,
+where `spectre serve` listens by default. Repeat `--server-url` to list the mirrors of
 several servers together, such as one per deployment; `status` fails if any of
 them does, so no server's mirrors go missing. Filter with `--service`,
 `--environment`, `--revision`, or `--node`, and print JSON with `--json`. Each
