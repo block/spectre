@@ -365,8 +365,8 @@ func TestStatementsOfAPatternPairOnEitherSide(t *testing.T) {
 // Units of statements that match patterns are routed by their statement's digest, as other statements are.
 func TestStatementsOfAPatternAreRoutedByTheirDigest(t *testing.T) {
 	const (
-		ordersRoute = "select `id` , `label` from `orders` where `merchant_id` = ? order by `id`"
-		itemsRoute  = "select `id` , `sku` from `items` where `order_id` = ? order by `id`"
+		ordersRoute = "select `id`, `label` from `orders` where `merchant_id` = ? order by `id`"
+		itemsRoute  = "select `id`, `sku` from `items` where `order_id` = ? order by `id`"
 	)
 	for name, test := range map[string]struct {
 		script   string

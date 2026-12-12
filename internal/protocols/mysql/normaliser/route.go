@@ -1,6 +1,8 @@
 package normaliser
 
 import (
+	"strings"
+
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 
@@ -19,7 +21,37 @@ const (
 
 // Digest returns a statement's text without its values, comments, optimiser hints or spacing, in lower case.
 func Digest(sql string) string {
-	return parser.Normalize(sql, "ON")
+	return compactPunctuation(parser.Normalize(sql, "ON"))
+}
+
+// compactPunctuation removes the spaces Normalize puts around dots, before commas and inside parentheses.
+// Normalize has replaced every value by then, so a space or punctuation inside a quoted name is the name's own.
+func compactPunctuation(normalised string) string {
+	var digest strings.Builder
+	quoted := false
+	for index := range len(normalised) {
+		character := normalised[index]
+		if character == '`' {
+			// Normalize writes a backtick inside a name unescaped, so such a name may lose spaces, but always the same.
+			quoted = !quoted
+		}
+		if !quoted && isSpaceAdjoiningPunctuation(normalised, index) {
+			continue
+		}
+		digest.WriteByte(character)
+	}
+	return digest.String()
+}
+
+// isSpaceAdjoiningPunctuation reports whether the character at index is a space that follows a dot or an
+// opening parenthesis, or precedes a dot, a comma or a closing parenthesis.
+func isSpaceAdjoiningPunctuation(normalised string, index int) bool {
+	if normalised[index] != ' ' {
+		return false
+	}
+	follows := index > 0 && strings.IndexByte(".(", normalised[index-1]) >= 0
+	precedes := index+1 < len(normalised) && strings.IndexByte(".,)", normalised[index+1]) >= 0
+	return follows || precedes
 }
 
 // CommandRoute returns the digest of a command's statement, or USE for a command that selects a database.

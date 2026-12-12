@@ -66,7 +66,7 @@ func TestCandidateReplaysTheClaimedReply(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, normaliser.Reply(normaliser.OK{AffectedRows: 1}), reply)
 	assert.Equal(t, []claim{
-		{route: "( select ? )", key: normaliser.Key{Database: "shop", Statement: "(SELECT 1)"}},
+		{route: "(select ?)", key: normaliser.Key{Database: "shop", Statement: "(SELECT 1)"}},
 		{route: "select ?", key: normaliser.Key{Database: "shop", Statement: "SELECT 1"}},
 	}, claims)
 }
