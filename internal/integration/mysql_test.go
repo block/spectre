@@ -65,8 +65,8 @@ const (
 	selectOrdersDigest      = "SELECT `id` , `label` FROM `orders` WHERE `merchant_id` = ? ORDER BY `id`"
 	selectItemsDigest       = "SELECT `id` , `sku` , `quantity` FROM `items` WHERE `order_id` = ? ORDER BY `id`"
 	// ordersRoute and itemsRoute are the routes egress reports the orders and items statements under.
-	ordersRoute      = "select `id` , `label` from `orders` where `merchant_id` = ? order by `id`"
-	itemsRoute       = "select `id` , `sku` , `quantity` from `items` where `order_id` = ? order by `id`"
+	ordersRoute      = "select `id`, `label` from `orders` where `merchant_id` = ? order by `id`"
+	itemsRoute       = "select `id`, `sku`, `quantity` from `items` where `order_id` = ? order by `id`"
 	selectJoinDigest = "SELECT `o` . `id` , `o` . `label` , `i` . `id` AS `item` , `i` . `sku` , `i` . `quantity` " +
 		"FROM `orders` `o` LEFT JOIN `items` `i` ON `i` . `order_id` = `o` . `id` WHERE `o` . `merchant_id` = ? ORDER BY `o` . `id` , `i` . `id`"
 
@@ -1741,7 +1741,7 @@ func TestMySQLStatementsPairByWhatTheyMean(t *testing.T) {
 			reference: selectMerchantOneOrders, candidate: "SELECT /*!80000 SQL_NO_CACHE */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id",
 			quarantines: []model.QuarantineReason{
 				it.MySQLQuarantine(model.QuarantineUnmatched, ordersRoute, "no matching candidate request within 500ms"),
-				it.MySQLQuarantine(model.QuarantineUnmatched, "select sql_no_cache `id` , `label` from `orders` where `merchant_id` = ? order by `id`",
+				it.MySQLQuarantine(model.QuarantineUnmatched, "select sql_no_cache `id`, `label` from `orders` where `merchant_id` = ? order by `id`",
 					"no matching reference request within 500ms"),
 			},
 		},

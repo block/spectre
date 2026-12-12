@@ -803,7 +803,7 @@ MySQL calls and quarantines are egress traffic with the protocol `mysql`. Their
 route is the statement without its values, comments, optimiser hints or
 spacing, in lower case with every name quoted, such as
 ``select `id` from `orders` where `merchant_id` = ?``. A list of two or more
-values is written `( ... )`, so the length of a list does not change the
+values is written `(...)`, so the length of a list does not change the
 route. A statement that ends a transaction or names a savepoint is routed by
 what it does: `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT` or
 `ROLLBACK TO SAVEPOINT`. The command that selects a database without a
@@ -1535,7 +1535,7 @@ feeplans-fe cc009bd staging-green-us-west-2 spectre v0.52.0, up 4h25m33s
 ```
 
 Redis stores each service environment as one atomic JSON record in
-`spectre:v2:environments`. A storage format upgrade starts with empty state in a
+`spectre:v3:environments`. A storage format upgrade starts with empty state in a
 new namespace on the same Redis database. Earlier records stay in their original
 keys. Live state repopulates as mirrors report, and divergence history and call
 totals start fresh.
@@ -1590,7 +1590,7 @@ most 100 routes for each protocol in each direction and adds the rest to
 
 With Redis storage, every server sharing the database and namespace shows every
 mirror. Each server announces its writes on the Redis channel
-`spectre:v2:changes`, and the page shows a change within about a second. A mirror
+`spectre:v3:changes`, and the page shows a change within about a second. A mirror
 that stops reporting drops off within 5s of its `--state-ttl` running out.
 
 The page reads the `WatchDivergences` call of the SPECTRE service protocol. It

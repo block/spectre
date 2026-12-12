@@ -323,7 +323,7 @@ func TestCommandsAreRoutedByTheirDigest(t *testing.T) {
 		"Select":       {command: normaliser.NewParser().Parse("/* tag */ select id FROM orders WHERE id = 7")[0], expected: "select `id` from `orders` where `id` = ?"},
 		"QuotedNames":  {command: normaliser.NewParser().Parse("SELECT `data` FROM `users`")[0], expected: "select `data` from `users`"},
 		"KeywordNames": {command: normaliser.NewParser().Parse("SELECT data FROM users")[0], expected: "select `data` from `users`"},
-		"Parenthesis":  {command: normaliser.NewParser().Parse("(SELECT 1)")[0], expected: "( select ? )"},
+		"Parenthesis":  {command: normaliser.NewParser().Parse("(SELECT 1)")[0], expected: "(select ?)"},
 		"Use":          {command: normaliser.NewParser().Parse("use shop /* tag */")[0], expected: "use `shop`"},
 		"SelectedByID": {command: normaliser.UseDatabase{Name: "shop"}, expected: "USE"},
 		"Unparsed":     {command: normaliser.NewParser().Parse("SELEKT 1 /* tag */")[0], expected: "`selekt` ?"},
@@ -335,6 +335,31 @@ func TestCommandsAreRoutedByTheirDigest(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, test.expected, normaliser.CommandRoute(test.command))
+		})
+	}
+}
+
+// A digest keeps one space between words, but none around dots, before commas or inside parentheses.
+// Spaces and punctuation inside a quoted name are part of the name.
+func TestDigestCompactsPunctuation(t *testing.T) {
+	for name, test := range map[string]struct {
+		sql      string
+		expected string
+	}{
+		"QualifiedNames": {
+			sql:      "SELECT u.id, u.name FROM users AS u WHERE u.id = 7",
+			expected: "select `u`.`id`, `u`.`name` from `users` as `u` where `u`.`id` = ?",
+		},
+		"Functions": {sql: "SELECT COUNT(*), MAX( t.id ) FROM t", expected: "select count (?), max (`t`.`id`) from `t`"},
+		"Lists":     {sql: "SELECT id FROM t WHERE id IN (1, 2, 3)", expected: "select `id` from `t` where `id` in (...)"},
+		"Nested":    {sql: "INSERT INTO t (a, b) VALUES ((1), 2)", expected: "insert into `t` (`a`, `b`) values ((?), ?)"},
+		"QuotedNamesKeepTheirSpacing": {
+			sql:      "SELECT `a . b`, `c , d`, `( e )` FROM `t`",
+			expected: "select `a . b`, `c , d`, `( e )` from `t`",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, test.expected, normaliser.Digest(test.sql))
 		})
 	}
 }
