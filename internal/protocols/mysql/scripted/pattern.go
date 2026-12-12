@@ -23,9 +23,10 @@ type pattern struct {
 	// statementRoute is the route of the pattern's statements, which normalise alike.
 	statementRoute model.Route
 	fields         []field
+	tables         map[string]table
 }
 
-// newPattern reads a script's pattern, whose columns must all be named, each differently.
+// newPattern reads a script's pattern, whose columns must each be named differently.
 func newPattern(statements *normaliser.Parser, text string) (pattern, error) {
 	commands := statements.Parse(text)
 	query, ok := commands[0].(normaliser.Query)
@@ -38,22 +39,70 @@ func newPattern(statements *normaliser.Parser, text string) (pattern, error) {
 	}
 	tables := tablesOf(selection)
 	fields := make([]field, 0, len(selection.Fields.Fields))
-	labels := map[string]bool{}
 	for _, selected := range selection.Fields.Fields {
-		if selected.WildCard != nil {
-			return pattern{}, errors.Errorf("pattern %q selects *, so its columns are unknown", text)
-		}
 		resolved, err := newField(selected, tables)
 		if err != nil {
 			return pattern{}, errors.Wrapf(err, "pattern %q", text)
 		}
-		if labels[resolved.label()] {
-			return pattern{}, errors.Errorf("pattern %q selects two columns named %q, so script rows cannot hold both; name one with AS", text, resolved.label())
-		}
-		labels[resolved.label()] = true
 		fields = append(fields, resolved)
 	}
-	return pattern{text: text, digest: normaliser.Digest(text), statementRoute: normaliser.CommandRoute(query), fields: fields}, nil
+	read := pattern{text: text, digest: normaliser.Digest(text), statementRoute: normaliser.CommandRoute(query), fields: fields, tables: tables}
+	return read, read.checkLabels()
+}
+
+// checkLabels fails when two of the pattern's columns have the same name, which script rows cannot both hold.
+func (p pattern) checkLabels() error {
+	labels := map[string]bool{}
+	for _, selected := range p.fields {
+		if selected.everyColumn() {
+			continue
+		}
+		if labels[selected.label()] {
+			return errors.Errorf("pattern %q selects two columns named %q, so script rows cannot hold both; name one with AS", p.text, selected.label())
+		}
+		labels[selected.label()] = true
+	}
+	return nil
+}
+
+// wildcards counts the pattern's selected *.
+func (p pattern) wildcards() (count int) {
+	for _, selected := range p.fields {
+		if selected.everyColumn() {
+			count++
+		}
+	}
+	return count
+}
+
+// checkBuilt fails when the pattern selects *, as the replies built for its statements need named columns.
+func (p pattern) checkBuilt() error {
+	if p.wildcards() > 0 {
+		return errors.Errorf("pattern %q selects *, but its replies are built, so it must name its columns", p.text)
+	}
+	return nil
+}
+
+// expand is the pattern with each * replaced by the reply's columns it selects: those of
+// its table, or any for a bare *, leaving one for each named column after it.
+func (p pattern) expand(columns []normaliser.Column) (pattern, error) {
+	if p.wildcards() == 0 {
+		return p, nil
+	}
+	named := len(p.fields) - p.wildcards()
+	fields, next := make([]field, 0, len(columns)), 0
+	for _, selected := range p.fields {
+		if !selected.everyColumn() {
+			fields, next, named = append(fields, selected), next+1, named-1
+			continue
+		}
+		for ; next < len(columns)-named && selected.selectsTable(columns[next].Table); next++ {
+			fields = append(fields, newColumnField(columns[next], p.tables))
+		}
+	}
+	expanded := p
+	expanded.fields = fields
+	return expanded, expanded.checkLabels()
 }
 
 // matches reports whether a statement with the digest matches the pattern.
@@ -71,16 +120,20 @@ func (p pattern) key(database string, values []normaliser.Value) normaliser.Key 
 	return normaliser.Key{Database: database, Pattern: p.digest, Values: values}
 }
 
-// rows labels a reply's rows with the pattern's columns.
+// rows labels a reply's rows with the pattern's columns, each * expanded from the reply's.
 func (p pattern) rows(reply normaliser.Rows) ([]Row, error) {
-	if len(reply.Columns) != len(p.fields) {
-		return nil, errors.Errorf("reply has %d columns, but %q selects %d", len(reply.Columns), p.text, len(p.fields))
+	expanded, err := p.expand(reply.Columns)
+	if err != nil {
+		return nil, err
+	}
+	if len(reply.Columns) != len(expanded.fields) {
+		return nil, errors.Errorf("reply has %d columns, but %q selects %d", len(reply.Columns), p.text, len(expanded.fields))
 	}
 	rows := make([]Row, 0, len(reply.Rows))
 	for _, values := range reply.Rows {
 		row := make(Row, len(values))
 		for index, value := range values {
-			row[p.fields[index].label()] = value
+			row[expanded.fields[index].label()] = value
 		}
 		rows = append(rows, row)
 	}
@@ -136,9 +189,14 @@ type field struct {
 	aggregate Option[aggregate]
 	// nullable is true for a column of an outer-joined table, which may be NULL.
 	nullable bool
+	// wildcard is true for *, which selects every column of its table, or of every table if it has none.
+	wildcard bool
 }
 
 func newField(selected *ast.SelectField, tables map[string]table) (field, error) {
+	if selected.WildCard != nil {
+		return field{table: selected.WildCard.Table.O, wildcard: true}, nil
+	}
 	column, isColumn := selected.Expr.(*ast.ColumnNameExpr)
 	if !isColumn {
 		var text strings.Builder
@@ -161,6 +219,24 @@ func newField(selected *ast.SelectField, tables map[string]table) (field, error)
 		resolved.name = selected.AsName.O
 	}
 	return resolved, nil
+}
+
+// newColumnField is the field of a reply's column that a * selected.
+func newColumnField(column normaliser.Column, tables map[string]table) field {
+	return field{
+		name: column.Name, table: column.Table, origin: Some(newOrigin(column.OrgTable, column.OrgName)),
+		nullable: tables[strings.ToLower(column.Table)].outer,
+	}
+}
+
+// everyColumn reports whether the field is *, which selects every column of its table.
+func (f field) everyColumn() bool {
+	return f.wildcard
+}
+
+// selectsTable reports whether a * selects the columns of the table a reply names.
+func (f field) selectsTable(name string) bool {
+	return f.table == "" || strings.EqualFold(f.table, name)
 }
 
 // outerJoined reports whether the column is from an outer-joined table, so may be NULL.
@@ -208,6 +284,10 @@ func originOf(column *ast.ColumnNameExpr, tables map[string]table) (source origi
 		source.table, from = found.name, found
 	}
 	return source, from
+}
+
+func newOrigin(table, column string) origin {
+	return origin{table: table, column: column}
 }
 
 // find returns the source column with the origin's table and column names.
