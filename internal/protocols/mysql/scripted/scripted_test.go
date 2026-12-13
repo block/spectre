@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -200,13 +201,82 @@ func TestScriptFailuresCannotBeAnswered(t *testing.T) {
 	assert.True(t, unsupported)
 }
 
+// The reference reads whole rows, as Rails does; the candidate names the columns it needs.
+func TestReferenceWildcardsSelectTheirTablesColumns(t *testing.T) {
+	statements := newNormaliser(t, rowTypes+`
+		egress.mysql.statement<Order>("`+ordersStatement+`").replaces<[Order]>("SELECT orders.* FROM orders WHERE merchant_id = ? ORDER BY id").using(
+			([merchant], [all]) => all(merchant).map(({ id, label }) => ({ id, label })),
+		);
+	`)
+	engine := newEngine()
+	everything := normaliser.Rows{
+		Columns: append(slices.Clone(orderColumns), normaliser.Column{Schema: "shop", Table: "orders", OrgTable: "orders", Name: "placed_at", OrgName: "placed_at", Type: mysql.MYSQL_TYPE_DATETIME}),
+		Rows:    [][]normaliser.Value{{Some("7"), Some("first"), Some("2026-01-02 03:04:05")}, {Some("8"), None[string](), None[string]()}},
+	}
+	engine.offer(t, statements.NewSession(), "SELECT orders.* FROM orders WHERE merchant_id = 1 ORDER BY id", everything)
+
+	reply, err := statements.NewSession().Candidate(t.Context(), parse("SELECT id, label FROM orders WHERE merchant_id = 1 ORDER BY id"), engine.claim)
+	assert.NoError(t, err)
+
+	assert.Equal(t, normaliser.Reply(orders), reply)
+}
+
+// The reference joins each order's items whole; their key is still NOT NULL in the split replies.
+func TestReferenceWildcardsOfOuterJoinedTablesMayBeNull(t *testing.T) {
+	const joined = "SELECT o.id AS order_id, i.* FROM orders o LEFT JOIN items i ON i.order_id = o.id WHERE o.merchant_id = ? ORDER BY o.id, i.id"
+	statements := newNormaliser(t, `
+		egress.mysql.statements("`+itemsStatement+`").replaces("`+joined+`").using(([merchant], rows, [items]) => {
+			const found = new Map<string, Row[]>();
+			for (const row of rows) {
+				const list = found.get(row.order_id!) ?? [];
+				if (row.id !== null) list.push({ id: row.id, sku: row.sku });
+				found.set(row.order_id!, list);
+			}
+			for (const [order, list] of found) items(order, list);
+		});
+	`)
+	engine := newEngine()
+	engine.offer(t, statements.NewSession(), strings.ReplaceAll(joined, "?", "1"), normaliser.Rows{
+		Columns: []normaliser.Column{renamed(orderColumns[0], "o", "order_id"), nullable(renamed(itemColumns[0], "i", "id")), renamed(itemColumns[1], "i", "sku")},
+		Rows:    [][]normaliser.Value{{Some("7"), Some("1"), Some("apple")}, {Some("8"), None[string](), None[string]()}},
+	})
+	candidate := statements.NewSession()
+
+	replies := []normaliser.Reply{}
+	for _, order := range []string{"7", "8"} {
+		reply, err := candidate.Candidate(t.Context(), parse(strings.ReplaceAll(itemsStatement, "?", order)), engine.claim)
+		assert.NoError(t, err)
+		replies = append(replies, reply)
+	}
+
+	assert.Equal(t, []normaliser.Reply{
+		normaliser.Rows{Columns: itemColumns, Rows: [][]normaliser.Value{{Some("1"), Some("apple")}}},
+		normaliser.Rows{Columns: itemColumns, Rows: [][]normaliser.Value{}},
+	}, replies)
+}
+
+// A self join selects both employees whole, so their columns have the same names.
+func TestReferenceWildcardsMustSelectColumnsNamedDifferently(t *testing.T) {
+	const joined = "SELECT e.*, m.* FROM employees e JOIN employees m ON m.id = e.manager_id WHERE e.id = ?"
+	statements := newNormaliser(t, `egress.mysql.statements("`+employeeStatement+`").replaces("`+joined+`").using(() => {});`)
+
+	_, err := statements.NewSession().Reference(t.Context(), parse(strings.ReplaceAll(joined, "?", "2")), normaliser.Rows{
+		Columns: []normaliser.Column{
+			renamed(employeeColumns[0], "e", "id"), renamed(employeeColumns[1], "e", "name"), renamed(employeeColumns[2], "e", "manager_id"),
+			renamed(employeeColumns[0], "m", "id"), renamed(employeeColumns[1], "m", "name"), renamed(employeeColumns[2], "m", "manager_id"),
+		},
+	})
+
+	assert.EqualError(t, err, `pattern "`+joined+`" selects two columns named "id", so script rows cannot hold both; name one with AS`)
+}
+
 // A script names a statement whose reply columns SPECTRE cannot know, or cannot tell apart.
 func TestPatternsMustNameTheirColumns(t *testing.T) {
 	for name, test := range map[string]struct {
 		statement string
 		message   string
 	}{
-		"Wildcard":  {statement: "SELECT * FROM orders WHERE id = ?", message: "selects *, so its columns are unknown"},
+		"Wildcard":  {statement: "SELECT orders.* FROM orders WHERE id = ?", message: "selects *, but its replies are built"},
 		"NotSelect": {statement: "DELETE FROM orders WHERE id = ?", message: "is not a SELECT statement"},
 		"Several":   {statement: "SELECT 1; SELECT 2", message: "is not one statement"},
 		"SameName": {
@@ -472,6 +542,8 @@ func TestSplitRepliesDefineColumnsAsTheirTables(t *testing.T) {
 		normaliser.Rows{Columns: columns, Rows: [][]normaliser.Value{{Some("1"), Some("Ada")}}},
 	}, replies)
 }
+
+const employeeStatement = "SELECT id, name FROM employees WHERE id = ?"
 
 var (
 	employeeColumns = []normaliser.Column{

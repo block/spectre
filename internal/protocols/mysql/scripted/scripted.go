@@ -36,30 +36,15 @@ type rule struct {
 // New reads the patterns of the statement replacements that scripts declared through the handle's binding.
 func New(scripts *comparison.Scripts, handle Handle, fallback normaliser.Normaliser) (*Normaliser, error) {
 	parser := normaliser.NewParser()
-	read := func(texts []string) ([]pattern, error) {
-		patterns := make([]pattern, 0, len(texts))
-		for _, text := range texts {
-			read, err := newPattern(parser, text)
-			if err != nil {
-				return nil, err
-			}
-			patterns = append(patterns, read)
-		}
-		return patterns, nil
-	}
 	run := newRunner(scripts, handle)
 	declared := run.declared()
 	rules := []rule{}
 	for _, replacement := range declared.Replacements {
-		statements, err := read(replacement.Statements())
+		read, err := newRule(parser, replacement)
 		if err != nil {
 			return nil, errors.Wrapf(err, "read %s", replacement)
 		}
-		sources, err := read(replacement.Sources())
-		if err != nil {
-			return nil, errors.Wrapf(err, "read %s", replacement)
-		}
-		rules = append(rules, rule{replacement: replacement, statements: statements, sources: sources})
+		rules = append(rules, read)
 	}
 	ignored, err := newIgnored(declared.Ignored...)
 	if err != nil {
@@ -70,6 +55,36 @@ func New(scripts *comparison.Scripts, handle Handle, fallback normaliser.Normali
 		return nil, err
 	}
 	return &Normaliser{runner: run, rules: rules, ignored: ignored, optional: optional, fallback: fallback}, nil
+}
+
+// newRule reads a replacement's patterns. The candidate's replies are built, so its patterns must name their columns.
+func newRule(parser *normaliser.Parser, replacement Replacement) (rule, error) {
+	statements, err := readPatterns(parser, replacement.Statements())
+	if err != nil {
+		return rule{}, err
+	}
+	for _, built := range statements {
+		if err := built.checkBuilt(); err != nil {
+			return rule{}, err
+		}
+	}
+	sources, err := readPatterns(parser, replacement.Sources())
+	if err != nil {
+		return rule{}, err
+	}
+	return rule{replacement: replacement, statements: statements, sources: sources}, nil
+}
+
+func readPatterns(parser *normaliser.Parser, texts []string) ([]pattern, error) {
+	patterns := make([]pattern, 0, len(texts))
+	for _, text := range texts {
+		read, err := newPattern(parser, text)
+		if err != nil {
+			return nil, err
+		}
+		patterns = append(patterns, read)
+	}
+	return patterns, nil
 }
 
 // Ignored returns the statements that the reference may run outside any request.
@@ -126,7 +141,10 @@ func (s *session) split(ctx context.Context, rule rule, values []normaliser.Valu
 	if !ok {
 		return nil, errors.Errorf("%s needs rows, not %T", rule.replacement, reply)
 	}
-	source := rule.sources[0]
+	source, err := rule.sources[0].expand(rows.Columns)
+	if err != nil {
+		return nil, err
+	}
 	labelled, err := source.rows(rows)
 	if err != nil {
 		return nil, err
