@@ -23,12 +23,30 @@ const (
 // Digest returns a statement's text without its values, comments, optimiser hints or spacing, in lower case.
 // Values in parentheses fold into one ..., so the length of an IN list or of VALUES rows does not matter.
 func Digest(sql string) string {
-	if strings.Contains(sql, "``") {
+	if hasBacktickInName(sql) {
 		return digestWithTiDBValues(sql)
 	}
 	tokens := normalisedTokens(sql)
 	restoreJSONOperators(tokens, sql)
 	return joinTokens(newValueReducer().reduce(tokens))
+}
+
+// hasBacktickInName reports whether a quoted name in the statement's code holds a backtick, written doubled.
+func hasBacktickInName(sql string) bool {
+	for _, fragment := range Fragments(sql, 0) {
+		switch fragment.Kind {
+		case Quoted:
+			if strings.HasPrefix(fragment.Text, "`") && strings.Contains(fragment.Text, "``") {
+				return true
+			}
+		case ExecutableComment:
+			if hasBacktickInName(strings.TrimSuffix(strings.TrimPrefix(fragment.Text, "/*!"), "*/")) {
+				return true
+			}
+		case Code, PlainComment, HintComment:
+		}
+	}
+	return false
 }
 
 // digestWithTiDBValues leaves values to Normalize, for statements that may hold a backtick in a name. Normalize

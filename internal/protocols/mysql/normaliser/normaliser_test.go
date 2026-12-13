@@ -391,6 +391,8 @@ func TestDigestReplacesValues(t *testing.T) {
 			sql:      "SELECT `x`` , y`, doc->'$.a', 1, 2 FROM t WHERE c IN (1, 2)",
 			expected: "select `x`, y`, `doc` -> ... from `t` where `c` in (...)",
 		},
+		"BacktickInANameInCode": {sql: "SELECT /*! `a``b`, */ 1, 2", expected: "select `a`b`, ..."},
+		"BackticksInAString":    {sql: "SELECT 1, '``' /* `` */", expected: "select ?, ?"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, test.expected, normaliser.Digest(test.sql))
