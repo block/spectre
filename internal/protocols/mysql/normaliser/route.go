@@ -24,9 +24,9 @@ func CommandRoute(command Command) model.Route {
 		if route, ok := savepointRouteOf(command.Statement); ok {
 			return route
 		}
-		return routeOf(Digest(command.restoredWithoutCharsets()))
+		return routeOf(command.Digest())
 	case UnparsedQuery:
-		return routeOf(Digest(command.SQL))
+		return routeOf(unparsedDigest(command.SQL))
 	case UseDatabase:
 		return "USE"
 	}

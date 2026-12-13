@@ -85,6 +85,12 @@ type Query struct {
 	// Ambiguous is set for a statement that reads differently under the SQL modes that an UnknownMode
 	// connection may be in, so what it means is not known.
 	Ambiguous bool
+	digest    string
+}
+
+// newQuery returns a statement and its tree, digested from a tree of its own.
+func newQuery(sql string, statement, digested ast.StmtNode) Query {
+	return Query{SQL: sql, Statement: statement, digest: digestOf(digested, sql)}
 }
 
 func (Query) command() {}
@@ -99,15 +105,10 @@ func (q Query) Text() string {
 	return q.PairedBy(restored.String())
 }
 
-// restoredWithoutCharsets returns the text of the statement's tree with every name quoted alike, and
-// without the character set introducers that the parser gives strings, which a digest would keep.
-func (q Query) restoredWithoutCharsets() string {
-	var restored strings.Builder
-	flags := format.DefaultRestoreFlags | format.RestoreStringWithoutCharset
-	if err := q.Statement.Restore(format.NewRestoreCtx(flags, &restored)); err != nil {
-		return q.SQL
-	}
-	return restored.String()
+// Digest returns the statement as its tree restores in lower case, with each value as ? and without
+// comments or hints. Repeated items of IN lists and VALUES rows fold into one.
+func (q Query) Digest() string {
+	return q.digest
 }
 
 // PairedBy returns the text a statement pairs by, given what its tree restores to. The hints that the tree
@@ -263,11 +264,16 @@ func (p *Parser) read(sql string, mode mysql.SQLMode) ([]Command, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Digests change the trees they restore, so they read their own.
+	digested, _, err := p.statements(sql, mode)
+	if err != nil {
+		return nil, err
+	}
 	commands := make([]Command, 0, len(statements))
-	for _, statement := range statements {
+	for index, statement := range statements {
 		// A statement's text runs from the end of the one before, so it holds the spacing and separator between them.
 		text := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(statement.Text()), ";"))
-		query := Query{SQL: text, Statement: statement}
+		query := newQuery(text, statement, digested[index])
 		if droppedHint {
 			// The warning does not say which statement lost a hint, so each one's hints count.
 			query.Hints = hintsOf(text, mode)
@@ -361,7 +367,8 @@ func (p *Parser) statements(sql string, mode mysql.SQLMode) (statements []ast.St
 	if err != nil {
 		return nil, false, errors.WithStack(err)
 	}
-	return statements, slices.ContainsFunc(warnings, dropsHint), nil
+	// The parser reuses its result slice for the next text it parses.
+	return slices.Clone(statements), slices.ContainsFunc(warnings, dropsHint), nil
 }
 
 // dropsHint reports whether a parser warning means it left a hint out of a statement's tree, which MySQL

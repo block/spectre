@@ -332,8 +332,6 @@ func TestCommandsAreRoutedByTheirDigest(t *testing.T) {
 		"Release":      {command: normaliser.NewParser().Parse("RELEASE SAVEPOINT sa_1")[0], expected: "RELEASE SAVEPOINT"},
 		"RollbackTo":   {command: normaliser.NewParser().Parse("ROLLBACK TO sa_1")[0], expected: "ROLLBACK TO SAVEPOINT"},
 		"Rollback":     {command: normaliser.NewParser().Parse("ROLLBACK")[0], expected: "rollback"},
-		"CountStar":    {command: normaliser.NewParser().Parse("SELECT COUNT(*) FROM t")[0], expected: "select count (*) from `t`"},
-		"SelectList":   {command: normaliser.NewParser().Parse("SELECT 1, 2")[0], expected: "select ?, ?"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, test.expected, normaliser.CommandRoute(test.command))
@@ -341,54 +339,42 @@ func TestCommandsAreRoutedByTheirDigest(t *testing.T) {
 	}
 }
 
-// A digest keeps one space between words, but none around dots, before commas or inside parentheses.
-// Spaces and punctuation inside a quoted name are part of the name.
-func TestDigestCompactsPunctuation(t *testing.T) {
+// A digest is the statement's tree in lower case, with every name quoted and each value as ?. Repeated
+// items of IN lists and VALUES rows fold into one, so their length does not matter.
+func TestDigestRestoresTheTreeWithoutValues(t *testing.T) {
 	for name, test := range map[string]struct {
 		sql      string
 		expected string
 	}{
 		"QualifiedNames": {
 			sql:      "SELECT u.id, u.name FROM users AS u WHERE u.id = 7",
-			expected: "select `u`.`id`, `u`.`name` from `users` as `u` where `u`.`id` = ?",
+			expected: "select `u`.`id`,`u`.`name` from `users` as `u` where `u`.`id` = ?",
 		},
-		"Functions": {sql: "SELECT MAX( t.id ), t.* FROM t", expected: "select max (`t`.`id`), `t`.* from `t`"},
-		"Lists":     {sql: "SELECT id FROM t WHERE id IN (1, 2, 3)", expected: "select `id` from `t` where `id` in (...)"},
-		"Nested":    {sql: "INSERT INTO t (a, b) VALUES ((1), 2)", expected: "insert into `t` (`a`, `b`) values ((?), ?)"},
-		"QuotedNamesKeepTheirSpacing": {
-			sql:      "SELECT `a . b`, `c , d`, `( e )` FROM `t`",
-			expected: "select `a . b`, `c , d`, `( e )` from `t`",
-		},
+		"QuotedNames":    {sql: "SELECT `a . b`, `c``d` FROM t WHERE e = 'alice@example.com'", expected: "select `a . b`,`c``d` from `t` where `e` = ?"},
+		"Functions":      {sql: "SELECT MAX( t.id ), t.*, f(1, 'a b', ?) FROM t", expected: "select max(`t`.`id`),`t`.*,f(?, ?, ?) from `t`"},
+		"CountStar":      {sql: "SELECT COUNT(*), COUNT(1), COUNT(2) FROM t", expected: "select count(1),count(1),count(?) from `t`"},
+		"JSONOperators":  {sql: "SELECT doc->'$.a', doc->>'$.b' FROM t", expected: "select json_extract(`doc`, ?),json_unquote(json_extract(`doc`, ?)) from `t`"},
+		"SelectList":     {sql: "SELECT 1, 'a', NULL", expected: "select ?,?,?"},
+		"Limit":          {sql: "SELECT id FROM t LIMIT 10, 20", expected: "select `id` from `t` limit ?,?"},
+		"Signs":          {sql: "SELECT a - 1, -2 FROM t WHERE b = -3", expected: "select `a` - ?,? from `t` where `b` = ?"},
+		"Operators":      {sql: "SELECT a FROM t WHERE b <> 1 AND c != 2", expected: "select `a` from `t` where `b` != ? and `c` != ?"},
+		"Positions":      {sql: "SELECT a FROM t GROUP BY 1 ORDER BY f(a), 2", expected: "select `a` from `t` group by 1 order by f(`a`),2"},
+		"Lists":          {sql: "SELECT id FROM t WHERE id IN (1, 2, 3) AND c IN (_utf8mb4'a', 'b', d, 'e')", expected: "select `id` from `t` where `id` in (?) and `c` in (?,`d`,?)"},
+		"OneValue":       {sql: "SELECT id FROM t WHERE id IN (1)", expected: "select `id` from `t` where `id` in (?)"},
+		"RowLists":       {sql: "SELECT a FROM t WHERE (x, y) IN ((1, 2), (3, 4))", expected: "select `a` from `t` where row(`x`,`y`) in (row(?,?))"},
+		"Rows":           {sql: "INSERT INTO t (a, b) VALUES (1, NOW()), (2, NOW())", expected: "insert into `t` (`a`,`b`) values (?,now())"},
+		"Nested":         {sql: "INSERT INTO t (a, b) VALUES ((1), 2)", expected: "insert into `t` (`a`,`b`) values ((?),?)"},
+		"Hints":          {sql: "SELECT /*+ MAX_EXECUTION_TIME(10) */ a FROM t /* tag */", expected: "select `a` from `t`"},
+		"Settings":       {sql: "SET @mark = 1, SESSION time_zone = '+00:00'", expected: "set @`mark`=?, @@session.`time_zone`=?"},
+		"ValuesAsText":   {sql: "SET PASSWORD = 'hunter2'", expected: "set password = ?"},
+		"SelectIntoFile": {sql: "SELECT a FROM t INTO OUTFILE '/tmp/a'", expected: "select `a` from `t` into outfile ?"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, test.expected, normaliser.Digest(test.sql))
-		})
-	}
-}
-
-// Every value is ?, but count(*) and the JSON operators keep their text. Only values in parentheses
-// fold into one ..., so a select list or LIMIT keeps one ? for each value.
-func TestDigestReplacesValues(t *testing.T) {
-	for name, test := range map[string]struct {
-		sql      string
-		expected string
-	}{
-		"CountStar":       {sql: "SELECT COUNT(*) FROM t", expected: "select count (*) from `t`"},
-		"CountOne":        {sql: "SELECT COUNT(1), COUNT(2) FROM t", expected: "select count (*), count (?) from `t`"},
-		"JSONOperators":   {sql: "SELECT doc->'$.a', doc->>'$.b' FROM t", expected: "select `doc` -> ?, `doc` ->> ? from `t`"},
-		"JSONInAString":   {sql: "SELECT '->', doc->>'$.b' FROM t", expected: "select ?, `doc` ->> ? from `t`"},
-		"SelectList":      {sql: "SELECT 1, 'a', NULL", expected: "select ?, ?, ?"},
-		"Limit":           {sql: "SELECT id FROM t LIMIT 10, 20", expected: "select `id` from `t` limit ?, ?"},
-		"Arguments":       {sql: "SELECT f(1, 'a b', ?)", expected: "select `f` (...)"},
-		"Rows":            {sql: "INSERT INTO t (a, b) VALUES (1, 2), (3, 4)", expected: "insert into `t` (`a`, `b`) values (...)"},
-		"Charsets":        {sql: "SELECT id FROM t WHERE c IN (_utf8mb4'a', _utf8mb4'b')", expected: "select `id` from `t` where `c` in (...)"},
-		"OneValue":        {sql: "SELECT id FROM t WHERE id IN (1)", expected: "select `id` from `t` where `id` in (?)"},
-		"Signs":           {sql: "SELECT a - 1, -2 FROM t WHERE b = -3", expected: "select `a` - ?, ? from `t` where `b` = ?"},
-		"Positions":       {sql: "SELECT a FROM t GROUP BY (1, 2) ORDER BY 1 LIMIT 3", expected: "select `a` from `t` group by (1, 2) order by 1 limit ?"},
-		"MarkersInValues": {sql: "SELECT 'a‹b› c', `n‹m`", expected: "select ?, `n‹m`"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, test.expected, normaliser.Digest(test.sql))
+			commands := normaliser.NewParser().Parse(test.sql)
+			assert.Equal(t, 1, len(commands))
+			query, ok := commands[0].(normaliser.Query)
+			assert.True(t, ok)
+			assert.Equal(t, test.expected, query.Digest())
 		})
 	}
 }

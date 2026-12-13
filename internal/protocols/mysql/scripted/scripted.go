@@ -258,7 +258,7 @@ func (s *session) match(command normaliser.Command) (matched, bool) {
 	if _, selects := query.Statement.(*ast.SelectStmt); !selects {
 		return matched{}, false
 	}
-	text := normaliser.Digest(query.SQL)
+	text := query.Digest()
 	return matched{digest: text, pairedBy: query.PairedBy(text), values: valuesOf(query.Statement), route: normaliser.CommandRoute(query)}, true
 }
 

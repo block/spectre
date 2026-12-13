@@ -807,13 +807,16 @@ Saved replies wait for the candidate in memory. When they exceed
 candidate is quarantined as `capacity`.
 
 MySQL calls and quarantines are egress traffic with the protocol `mysql`. Their
-route is the statement without its values, comments, optimiser hints or
-spacing, in lower case with every name quoted, such as
-``select `id` from `orders` where `merchant_id` = ?``. A list of two or more
-values in parentheses is written `(...)`, so the length of an `IN` list or of
-the rows an `INSERT` adds does not change the route. Other lists of values keep
-a `?` for each value, as in `select ?, ?`. `count(1)` is routed as `count(*)`,
-since MySQL counts both alike. A statement that ends a transaction or names a savepoint is routed by
+route is the statement as the parser read it, without its values, comments or
+optimiser hints, in lower case with every name quoted, such as
+``select `id`,`label` from `orders` where `merchant_id` = ?``. Repeated items of
+an `IN` list, or rows of an `INSERT`, are written once, so the length of the
+list does not change the route: ``where `id` in (?)``. Other lists of values
+keep a `?` for each value, as in `select ?,?`. The parser reads `count(*)` as
+`count(1)`, and `->` and `->>` as `json_extract` and `json_unquote`, so they are
+routed that way. Statements other than reads, writes, `SET`, `USE` and
+transaction statements are routed by their words, with each value as `?`.
+A statement that ends a transaction or names a savepoint is routed by
 what it does: `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT` or
 `ROLLBACK TO SAVEPOINT`. The command that selects a database without a
 statement is `USE`, any other command that is not a statement is `command`, and
@@ -1556,7 +1559,7 @@ feeplans-fe cc009bd staging-green-us-west-2 spectre v0.52.0, up 4h25m33s
 ```
 
 Redis stores each service environment as one atomic JSON record in
-`spectre:v4:environments`. A storage format upgrade starts with empty state in a
+`spectre:v5:environments`. A storage format upgrade starts with empty state in a
 new namespace on the same Redis database. Earlier records stay in their original
 keys. Live state repopulates as mirrors report, and divergence history and call
 totals start fresh.
@@ -1611,7 +1614,7 @@ most 100 routes for each protocol in each direction and adds the rest to
 
 With Redis storage, every server sharing the database and namespace shows every
 mirror. Each server announces its writes on the Redis channel
-`spectre:v4:changes`, and the page shows a change within about a second. A mirror
+`spectre:v5:changes`, and the page shows a change within about a second. A mirror
 that stops reporting drops off within 5s of its `--state-ttl` running out.
 
 The page reads the `WatchDivergences` call of the SPECTRE service protocol. It

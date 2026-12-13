@@ -48,10 +48,11 @@ func newStatementSet(method string, texts []string) (statementSet, error) {
 	digests := make([]string, 0, len(texts))
 	for _, text := range texts {
 		commands := parser.Parse(text)
-		if _, ok := commands[0].(normaliser.Query); !ok || len(commands) != 1 {
+		query, ok := commands[0].(normaliser.Query)
+		if !ok || len(commands) != 1 {
 			return statementSet{}, errors.Errorf("read egress.mysql.%s(%q).%s(): pattern is not one statement", statementMethod, text, method)
 		}
-		digests = append(digests, normaliser.Digest(text))
+		digests = append(digests, query.Digest())
 	}
 	return statementSet{digests: digests}, nil
 }
@@ -59,5 +60,5 @@ func newStatementSet(method string, texts []string) (statementSet, error) {
 // Matches reports whether a command is a statement that matches a declared pattern.
 func (s statementSet) Matches(command normaliser.Command) bool {
 	query, ok := command.(normaliser.Query)
-	return ok && len(s.digests) > 0 && slices.Contains(s.digests, normaliser.Digest(query.SQL))
+	return ok && len(s.digests) > 0 && slices.Contains(s.digests, query.Digest())
 }
