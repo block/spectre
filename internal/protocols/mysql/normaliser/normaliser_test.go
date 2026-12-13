@@ -386,6 +386,11 @@ func TestDigestReplacesValues(t *testing.T) {
 		"Signs":           {sql: "SELECT a - 1, -2 FROM t WHERE b = -3", expected: "select `a` - ?, ? from `t` where `b` = ?"},
 		"Positions":       {sql: "SELECT a FROM t GROUP BY (1, 2) ORDER BY 1 LIMIT 3", expected: "select `a` from `t` group by (1, 2) order by 1 limit ?"},
 		"MarkersInValues": {sql: "SELECT 'a‹b› c', `n‹m`", expected: "select ?, `n‹m`"},
+		"BacktickInAName": {
+			// Normalize reduces the values, so the select list folds too. The name loses a space, as it always will.
+			sql:      "SELECT `x`` , y`, doc->'$.a', 1, 2 FROM t WHERE c IN (1, 2)",
+			expected: "select `x`, y`, `doc` -> ... from `t` where `c` in (...)",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, test.expected, normaliser.Digest(test.sql))

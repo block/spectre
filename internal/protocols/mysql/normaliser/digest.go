@@ -23,9 +23,20 @@ const (
 // Digest returns a statement's text without its values, comments, optimiser hints or spacing, in lower case.
 // Values in parentheses fold into one ..., so the length of an IN list or of VALUES rows does not matter.
 func Digest(sql string) string {
+	if strings.Contains(sql, "``") {
+		return digestWithTiDBValues(sql)
+	}
 	tokens := normalisedTokens(sql)
 	restoreJSONOperators(tokens, sql)
 	return joinTokens(newValueReducer().reduce(tokens))
+}
+
+// digestWithTiDBValues leaves values to Normalize, for statements that may hold a backtick in a name. Normalize
+// writes it undoubled, so where the name ends is unknown, and marked values after it could stay in the digest.
+func digestWithTiDBValues(sql string) string {
+	tokens := strings.Split(parser.Normalize(sql, "ON"), " ")
+	restoreJSONOperators(tokens, sql)
+	return joinTokens(tokens)
 }
 
 // normalisedTokens splits Normalize's output, which has one space between tokens, into its tokens.
