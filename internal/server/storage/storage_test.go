@@ -105,7 +105,7 @@ func TestRedisRejectsUnknownFields(t *testing.T) {
 	}{
 		{
 			name:  "State",
-			key:   "spectre:v3:environments",
+			key:   "spectre:v4:environments",
 			field: `"users" "production"`,
 			value: `{"state":{"service":"users","quarantine":{"direction":"ingress","reason":{"kind":"divergent","traffic":{"direction":"ingress","method":"GET"}}}}}`,
 			list: func(ctx context.Context, store *storage.Repository) error {
@@ -115,7 +115,7 @@ func TestRedisRejectsUnknownFields(t *testing.T) {
 		},
 		{
 			name:  "Divergence",
-			key:   "spectre:v3:environments",
+			key:   "spectre:v4:environments",
 			field: `"users" "production"`,
 			value: `{"service":"users","environment":"production","divergences":[{"service":"users","quarantine":{"reason":{"kind":"divergent","traffic":{"direction":"ingress","method":"GET"}}}}]}`,
 			list: func(ctx context.Context, store *storage.Repository) error {
@@ -143,7 +143,7 @@ func TestRedisReadsAggregateHistory(t *testing.T) {
 	store, err := storage.NewRedis(t.Context(), parseURL(t, "redis://"+server.Addr()))
 	assert.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, store.Close()) })
-	server.HSet("spectre:v3:environments", `"users" "production"`,
+	server.HSet("spectre:v4:environments", `"users" "production"`,
 		`{"service":"users","environment":"production","divergences":[{"service":"users","environment":"production","revision":"abc123",`+
 			`"quarantine":{"direction":"egress","reason":{"kind":"unmatched","detail":"no matching reference call"},"since":"2026-10-01T12:00:00Z"}}]}`)
 	divergences, err := divergences(t.Context(), storage.NewRepository(store))
@@ -186,7 +186,7 @@ func TestRedisAnnouncesChangesToOtherServers(t *testing.T) {
 	watching, writing := open(), open()
 	changes, err := watching.Changes(t.Context())
 	assert.NoError(t, err)
-	assert.Equal(t, []string{"spectre:v3:changes"}, server.PubSubChannels("spectre:*"))
+	assert.Equal(t, []string{"spectre:v4:changes"}, server.PubSubChannels("spectre:*"))
 	assert.NoError(t, writing.Clear(t.Context(), "users", "production", time.Now(), time.Time{}))
 	awaitChange(t, changes)
 }

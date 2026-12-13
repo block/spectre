@@ -33,7 +33,7 @@ func init() {
 const clusterSuffix = "-cluster"
 
 // redisNamespace isolates storage and notifications across incompatible formats.
-const redisNamespace = "spectre:v3"
+const redisNamespace = "spectre:v4"
 
 // environmentsKey stores one JSON aggregate per service environment.
 const environmentsKey = redisNamespace + ":environments"
