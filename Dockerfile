@@ -3,7 +3,7 @@
 # The image copies in a spectre binary compiled on the host, where it reuses
 # the host's Go build cache. BUILD.bit passes the binaries as a build context
 # with one directory per platform, so each platform gets its own build.
-FROM alpine:3.24.3
+FROM alpine:3.25.0
 
 LABEL org.opencontainers.image.source="https://github.com/block/spectre"
 

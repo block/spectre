@@ -7,6 +7,7 @@ package spectrepbconnect
 import (
 	connect "connectrpc.com/connect/v2"
 	context "context"
+	errors "errors"
 	spectrepb "github.com/block/spectre/spectrepb"
 	sync "sync"
 )
@@ -107,16 +108,21 @@ func (s SpectreServiceUpdateClientStream) Send(req *spectrepb.UpdateRequest) err
 }
 
 // CloseAndReceive closes the request side of the stream and returns the single response message. It
-// reads the stream to completion to release its resources.
-func (s SpectreServiceUpdateClientStream) CloseAndReceive() (*spectrepb.UpdateResponse, error) {
+// closes the stream before returning.
+func (s SpectreServiceUpdateClientStream) CloseAndReceive() (res *spectrepb.UpdateResponse, err error) {
+	defer func() {
+		if closeErr := s.stream.Close(); closeErr != nil && !errors.Is(err, closeErr) {
+			res, err = nil, errors.Join(err, closeErr)
+		}
+	}()
 	if err := s.stream.CloseSend(); err != nil {
 		return nil, err
 	}
-	var res spectrepb.UpdateResponse
-	if err := s.stream.Receive(&res); err != nil {
+	var msg spectrepb.UpdateResponse
+	if err := s.stream.Receive(&msg); err != nil {
 		return nil, err
 	}
-	return &res, nil
+	return &msg, nil
 }
 
 // SpectreServiceWatchDivergencesClientStream is the client stream for the SpectreService's
