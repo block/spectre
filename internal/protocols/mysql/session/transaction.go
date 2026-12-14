@@ -6,7 +6,7 @@ import (
 
 	. "github.com/alecthomas/types/optional"
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 )
 
 // Transaction counts a connection's transactions, so a statement's is told apart from the others'.
@@ -116,181 +116,49 @@ func (begin) control()            {}
 func (end) control()              {}
 func (savepointControl) control() {}
 
-// readControl reads a transaction statement from its words. The parser drops a transaction's characteristics
-// and rejects forms such as BEGIN WORK, so the words are the only record of them.
-func readControl(sql string) (control, bool) {
-	words := statementWords(sql)
-	if len(words) == 0 {
-		return nil, false
-	}
-	rest := words[1:]
-	switch words[0] {
-	case "begin":
-		if len(rest) == 0 || slices.Equal(rest, []string{"work"}) {
-			return begin{}, true
+// controlOf reads a transaction statement. It is false for TiDB's own forms, such as BEGIN PESSIMISTIC.
+func controlOf(node ast.StmtNode) (control, bool) {
+	switch statement := node.(type) {
+	case *ast.BeginStmt:
+		return beginOf(statement)
+	case *ast.CommitStmt:
+		return end{Outcome: Commit, Chained: chains(statement.CompletionType)}, true
+	case *ast.RollbackStmt:
+		if statement.SavepointName != "" {
+			return savepointControl{Action: RollbackToSavepoint, Name: savepointName(statement.SavepointName)}, true
 		}
-	case "start":
-		if len(rest) > 0 && rest[0] == transactionWord {
-			return readBegin(rest[1:])
-		}
-	case "commit":
-		return readEnd(Commit, rest)
-	case "rollback":
-		rest = trimWord(rest, "work")
-		if len(rest) > 0 && rest[0] == "to" {
-			name, ok := savepointName(trimWord(rest[1:], "savepoint"))
-			return savepointControl{Action: RollbackToSavepoint, Name: name}, ok
-		}
-		return readEnd(Rollback, rest)
-	case "savepoint":
-		name, ok := savepointName(rest)
-		return savepointControl{Action: SetSavepoint, Name: name}, ok
-	case "release":
-		if len(rest) > 0 && rest[0] == "savepoint" {
-			name, ok := savepointName(rest[1:])
-			return savepointControl{Action: ReleaseSavepoint, Name: name}, ok
-		}
+		return end{Outcome: Rollback, Chained: chains(statement.CompletionType)}, true
+	case *ast.SavepointStmt:
+		return savepointControl{Action: SetSavepoint, Name: savepointName(statement.Name)}, true
+	case *ast.ReleaseSavepointStmt:
+		return savepointControl{Action: ReleaseSavepoint, Name: savepointName(statement.Name)}, true
 	}
 	return nil, false
 }
 
-// readBegin reads START TRANSACTION's characteristics, which commas separate.
-func readBegin(words []string) (control, bool) {
-	started := begin{}
-	for index := 0; index < len(words); {
-		switch {
-		case index > 0 && words[index] == ",":
-			index++
-			continue
-		case hasWords(words[index:], "read", "only"):
-			started.ReadOnly = Some(true)
-		case hasWords(words[index:], "read", "write"):
-			started.ReadOnly = Some(false)
-		case hasWords(words[index:], "with", "consistent", "snapshot"):
-			started.ConsistentSnapshot = true
-			index++
-		default:
-			return nil, false
-		}
-		index += 2
+func beginOf(statement *ast.BeginStmt) (control, bool) {
+	tidbOnly := statement.Mode != "" || statement.CausalConsistencyOnly || statement.AsOf != nil
+	if tidbOnly {
+		return nil, false
+	}
+	started := begin{ConsistentSnapshot: statement.ConsistentSnapshot}
+	switch {
+	case statement.ReadOnly:
+		started.ReadOnly = Some(true)
+	case statement.ReadWrite:
+		started.ReadOnly = Some(false)
 	}
 	return started, true
 }
 
-// readEnd reads COMMIT or ROLLBACK, with its optional WORK, AND [NO] CHAIN and [NO] RELEASE.
-func readEnd(outcome Outcome, words []string) (control, bool) {
-	ended := end{Outcome: outcome}
-	words = trimWord(words, "work")
-	switch {
-	case hasWords(words, "and", "no", "chain"):
-		words = words[3:]
-	case hasWords(words, "and", "chain"):
-		ended.Chained, words = true, words[2:]
-	}
-	switch {
-	case hasWords(words, "no", "release"):
-		words = words[2:]
-	case hasWords(words, "release"):
-		ended.Chained, words = true, words[1:]
-	}
-	return ended, len(words) == 0
+// chains reports whether an end starts another transaction or closes the connection, as AND CHAIN and RELEASE do.
+func chains(completion ast.CompletionType) bool {
+	return completion != ast.CompletionTypeDefault
 }
 
-// savepointName reads the one name that words hold. MySQL compares savepoint names without case.
-func savepointName(words []string) (string, bool) {
-	if len(words) != 1 || words[0] == "?" {
-		return "", false
-	}
-	return words[0], true
-}
-
-func trimWord(words []string, word string) []string {
-	if len(words) > 0 && words[0] == word {
-		return words[1:]
-	}
-	return words
-}
-
-func hasWords(words []string, prefix ...string) bool {
-	return len(words) >= len(prefix) && slices.Equal(words[:len(prefix)], prefix)
-}
-
-// Words of statements that statementWords reads.
-const (
-	setWord         = "set"
-	transactionWord = "transaction"
-)
-
-// statementWords returns a statement's words in lower case, without comments, with each literal as "?" and
-// each quoted name unquoted.
-func statementWords(sql string) []string {
-	normalised := parser.Normalize(sql, "ON")
-	words := []string{}
-	var word strings.Builder
-	quoted := false
-	for index := 0; index < len(normalised); index++ {
-		character := normalised[index]
-		switch {
-		case character == '`' && quoted && index+1 < len(normalised) && normalised[index+1] == '`':
-			word.WriteByte('`')
-			index++
-		case character == '`':
-			quoted = !quoted
-		case character == ' ' && !quoted:
-			if word.Len() > 0 {
-				words = append(words, word.String())
-				word.Reset()
-			}
-		default:
-			word.WriteByte(character)
-		}
-	}
-	if word.Len() > 0 {
-		words = append(words, word.String())
-	}
-	return words
-}
-
-// setsTransaction reports whether a SET statement's words are SET TRANSACTION's, with or without a scope,
-// whose assignments the parser names rather than the client.
-func setsTransaction(words []string) bool {
-	return len(words) > 2 && words[0] == setWord && (words[1] == transactionWord || words[2] == transactionWord)
-}
-
-// oneShots reports which of a SET's assignments hold for the next transaction only: all of SET TRANSACTION's, and
-// unscoped @@transaction_isolation or @@transaction_read_only. It is false when they cannot be told apart.
-func oneShots(words []string, assignments int) (oneShot []bool, ok bool) {
-	oneShot = make([]bool, assignments)
-	if len(words) < 2 || words[0] != setWord {
-		return nil, false
-	}
-	if words[1] == transactionWord {
-		for index := range oneShot {
-			oneShot[index] = true
-		}
-		return oneShot, true
-	}
-	parts := [][]string{{}}
-	depth := 0
-	for _, word := range words[1:] {
-		switch {
-		case word == "(":
-			depth++
-		case word == ")":
-			depth--
-		case word == "," && depth == 0:
-			parts = append(parts, []string{})
-			continue
-		}
-		parts[len(parts)-1] = append(parts[len(parts)-1], word)
-	}
-	if len(parts) != assignments {
-		return nil, false
-	}
-	for index, part := range parts {
-		oneShot[index] = len(part) > 0 && (part[0] == "@@"+transactionIsolation || part[0] == "@@"+transactionReadOnly)
-	}
-	return oneShot, true
+// savepointName returns the name that MySQL compares savepoints by, which ignores case.
+func savepointName(name string) string {
+	return strings.ToLower(name)
 }
 
 // statusFlags are the transaction state that the server's OK and EOF packets report.

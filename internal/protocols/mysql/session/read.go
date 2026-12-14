@@ -7,7 +7,9 @@ import (
 
 	. "github.com/alecthomas/types/optional"
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	parsermysql "github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
 
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
@@ -65,14 +67,13 @@ func (t textColumns) setting(characters uint32) (collation uint16, length uint32
 
 // answersConstant reports whether a settings read can answer a constant as the server describes it: an
 // integer, a plain ASCII string or NULL. ASCII reads the same in every character set the results may be in.
-func answersConstant(constant *test_driver.ValueExpr, text string) bool {
+func answersConstant(constant *test_driver.ValueExpr) bool {
 	switch constant.Kind() {
 	case test_driver.KindNull, test_driver.KindInt64:
 		return true
 	case test_driver.KindString:
 		// A character set introducer, such as _latin1, changes the constant's collation.
-		quoted := strings.HasPrefix(text, "'") || strings.HasPrefix(text, `"`)
-		return quoted && isASCII(constant.GetString())
+		return constant.Type.GetFlag()&parsermysql.UnderScoreCharsetFlag == 0 && isASCII(constant.GetString())
 	}
 	return false
 }
@@ -130,30 +131,21 @@ func constantColumn(constant *test_driver.ValueExpr, text string, columns textCo
 }
 
 // fieldText returns the name that MySQL gives a field's column without an alias: the field as written, without
-// the comments after it.
-func fieldText(field *ast.SelectField) string {
+// the comments after it, read under the session's SQL mode.
+func fieldText(field *ast.SelectField, mode parsermysql.SQLMode) string {
 	text := field.Text()
-	for {
-		text = strings.TrimRight(text, " \t\r\n")
-		if !strings.HasSuffix(text, "*/") {
-			return text
-		}
-		start := strings.LastIndex(text, "/*")
-		if start < 0 {
-			return text
-		}
-		text = text[:start]
+	tokens, err := parser.Tokenize(text, mode)
+	if err != nil {
+		return text
 	}
-}
-
-// writtenName returns a field's setting name as written. The parser gives it in lower case, and the name ends
-// the field's text unless it is quoted.
-func writtenName(field *ast.SelectField, name string) string {
-	text := fieldText(field)
-	if len(text) < len(name) || !strings.EqualFold(text[len(text)-len(name):], name) {
-		return name
+	last := len(tokens)
+	for last > 0 && tokens[last-1].Kind == parser.TokenComment {
+		last--
 	}
-	return text[len(text)-len(name):]
+	if last == 0 {
+		return text
+	}
+	return text[:tokens[last-1].End]
 }
 
 // unknownSettingError is MySQL's error for a setting that it does not have.

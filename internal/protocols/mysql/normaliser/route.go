@@ -6,7 +6,7 @@ import (
 	"github.com/block/spectre/internal/model"
 )
 
-// statementRoute names commands that are no statement, and statements whose digest is empty, such as a comment.
+// statementRoute names commands that are no statement, such as a comment, and statements that do not parse.
 const statementRoute = model.Route("statement")
 
 // Routes of statements that name a savepoint. Client stacks choose savepoint names, so a route never holds one.
@@ -24,20 +24,13 @@ func CommandRoute(command Command) model.Route {
 		if route, ok := savepointRouteOf(command.Statement); ok {
 			return route
 		}
-		return routeOf(Digest(command.restoredWithoutCharsets()))
+		return model.Route(command.Digest())
 	case UnparsedQuery:
-		return routeOf(Digest(command.SQL))
+		return statementRoute
 	case UseDatabase:
 		return "USE"
 	}
 	return statementRoute
-}
-
-func routeOf(digest string) model.Route {
-	if digest == "" {
-		return statementRoute
-	}
-	return model.Route(digest)
 }
 
 // savepointRouteOf returns the route of a statement that names a savepoint, whether or not it changes one.

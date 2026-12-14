@@ -32,9 +32,12 @@ func newSession() *session {
 	return &session{}
 }
 
-// Reference offers a statement's reply under its text and default database. Selecting
-// a database offers nothing, and changes the database once the server accepts it.
+// Reference offers a statement's reply under its text and default database. Selecting a database, or a statement
+// that does not parse, offers nothing. A selection changes the database once the server accepts it.
 func (s *session) Reference(_ context.Context, command normaliser.Command, reply normaliser.Reply) ([]normaliser.Unit, error) {
+	if _, unparsed := command.(normaliser.UnparsedQuery); unparsed {
+		return nil, nil
+	}
 	text, database, selects := pairing(command)
 	if selects {
 		if _, ok := reply.(normaliser.OK); ok {
@@ -46,9 +49,12 @@ func (s *session) Reference(_ context.Context, command normaliser.Command, reply
 }
 
 // Candidate replays the reply of the same reference statement. Selecting a database
-// is answered without one.
+// is answered without one, and a statement that does not parse is not answered.
 func (s *session) Candidate(ctx context.Context, command normaliser.Command, claim normaliser.Claim,
 ) (normaliser.Reply, error) { //nolint:ireturn // Replies are the contract's sum type.
+	if unparsed, ok := command.(normaliser.UnparsedQuery); ok {
+		return nil, normaliser.UnsupportedError{Route: normaliser.CommandRoute(unparsed), Reason: unparsed.Reason}
+	}
 	text, database, selects := pairing(command)
 	if selects {
 		s.database = database
@@ -57,16 +63,13 @@ func (s *session) Candidate(ctx context.Context, command normaliser.Command, cla
 	return claim(ctx, normaliser.CommandRoute(command), s.key(text))
 }
 
-// pairing returns the text a statement pairs by, or the database it selects. A
-// statement that does not parse pairs by the text it was sent as.
+// pairing returns the text a statement pairs by, or the database it selects.
 func pairing(command normaliser.Command) (text, database string, selects bool) {
 	if selected, ok := normaliser.SelectedDatabase(command); ok {
 		return "", selected, true
 	}
 	switch command := command.(type) {
-	case normaliser.UseDatabase:
-	case normaliser.UnparsedQuery:
-		return command.SQL, "", false
+	case normaliser.UseDatabase, normaliser.UnparsedQuery:
 	case normaliser.Query:
 		return command.Text(), "", false
 	}

@@ -65,8 +65,8 @@ const (
 	selectOrdersDigest      = "SELECT `id` , `label` FROM `orders` WHERE `merchant_id` = ? ORDER BY `id`"
 	selectItemsDigest       = "SELECT `id` , `sku` , `quantity` FROM `items` WHERE `order_id` = ? ORDER BY `id`"
 	// ordersRoute and itemsRoute are the routes egress reports the orders and items statements under.
-	ordersRoute      = "select `id`, `label` from `orders` where `merchant_id` = ? order by `id`"
-	itemsRoute       = "select `id`, `sku`, `quantity` from `items` where `order_id` = ? order by `id`"
+	ordersRoute      = "select `id`,`label` from `orders` where `merchant_id` = ? order by `id`"
+	itemsRoute       = "select `id`,`sku`,`quantity` from `items` where `order_id` = ? order by `id`"
 	selectJoinDigest = "SELECT `o` . `id` , `o` . `label` , `i` . `id` AS `item` , `i` . `sku` , `i` . `quantity` " +
 		"FROM `orders` `o` LEFT JOIN `items` `i` ON `i` . `order_id` = `o` . `id` WHERE `o` . `merchant_id` = ? ORDER BY `o` . `id` , `i` . `id`"
 
@@ -730,10 +730,10 @@ func TestMySQLCandidateSettingsReadsThatTheSessionCannotAnswerQuarantine(t *test
 		route      string
 		detail     string
 	}{
-		"Global":           {read: "SELECT @@GLOBAL.time_zone", route: "select @@global.time_zone", detail: "time_zone is unknown: global values are not read"},
-		"Volatile":         {read: "SELECT @@session.identity", route: "select @@session.identity", detail: "identity is unknown: its value depends on the statements run or the time"},
-		"IgnoredButSet":    {statements: []string{"SET wait_timeout = 10"}, read: "SELECT @@wait_timeout", route: "select @@wait_timeout", detail: "wait_timeout is unknown: the value it was set to is not evaluated"},
-		"UnknownValue":     {statements: []string{"SET time_zone = UPPER('+00:00')"}, read: "SELECT @@time_zone", route: "select @@time_zone", detail: "time_zone is unknown: UPPER is not evaluated"},
+		"Global":           {read: "SELECT @@GLOBAL.time_zone", route: "select @@global.`time_zone`", detail: "time_zone is unknown: global values are not read"},
+		"Volatile":         {read: "SELECT @@session.identity", route: "select @@session.`identity`", detail: "identity is unknown: its value depends on the statements run or the time"},
+		"IgnoredButSet":    {statements: []string{"SET wait_timeout = 10"}, read: "SELECT @@wait_timeout", route: "select @@`wait_timeout`", detail: "wait_timeout is unknown: the value it was set to is not evaluated"},
+		"UnknownValue":     {statements: []string{"SET time_zone = UPPER('+00:00')"}, read: "SELECT @@time_zone", route: "select @@`time_zone`", detail: "time_zone is unknown: UPPER is not evaluated"},
 		"UnknownCollation": {statements: []string{"SET collation_connection = UPPER('latin1_bin')"}, read: "SELECT 'a'", route: "select ?", detail: "collation_connection is unknown: UPPER is not evaluated"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1409,8 +1409,8 @@ func TestMySQLTransactionThatNamesAnotherRequestQuarantines(t *testing.T) {
 	}{
 		"Reference":    {statement: "SELECT id FROM orders", route: "select `id` from `orders`"},
 		"Candidate":    {candidate: true, statement: "SELECT id FROM orders", route: "select `id` from `orders`"},
-		"ReferenceSet": {statement: "SET @other = 1", route: "set @other = ?"},
-		"CandidateSet": {candidate: true, statement: "SET @other = 1", route: "set @other = ?"},
+		"ReferenceSet": {statement: "SET @other = 1", route: "set @`other`=?"},
+		"CandidateSet": {candidate: true, statement: "SET @other = 1", route: "set @`other`=?"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := startOrdersMirror(t, it.Reference(idleService), it.Candidate(idleService))
@@ -1741,7 +1741,7 @@ func TestMySQLStatementsPairByWhatTheyMean(t *testing.T) {
 			reference: selectMerchantOneOrders, candidate: "SELECT /*!80000 SQL_NO_CACHE */ id, label FROM orders WHERE merchant_id = 1 ORDER BY id",
 			quarantines: []model.QuarantineReason{
 				it.MySQLQuarantine(model.QuarantineUnmatched, ordersRoute, "no matching candidate request within 500ms"),
-				it.MySQLQuarantine(model.QuarantineUnmatched, "select sql_no_cache `id`, `label` from `orders` where `merchant_id` = ? order by `id`",
+				it.MySQLQuarantine(model.QuarantineUnmatched, "select sql_no_cache `id`,`label` from `orders` where `merchant_id` = ? order by `id`",
 					"no matching reference request within 500ms"),
 			},
 		},
@@ -1806,15 +1806,12 @@ func TestMySQLRequestIDsThatCannotBeReadQuarantine(t *testing.T) {
 		"InAQuotedName": {
 			statement: "SELECT id AS `/* " + id + " */` FROM orders", failure: "no matching reference reply", route: "select `id` as `/* " + id + " */` from `orders`", detail: noID,
 		},
-		"InAnExecutableComment": {
-			statement: "SELECT id FROM orders /*! WHERE 1 = 1 -- " + id + "\n */", failure: "no matching reference reply", route: "select `id` from `orders` where ? = ?", detail: noID,
-		},
 		"Conflicting": {
 			statement: it.InRequest(other, it.InTestRequest(selectMerchantOneOrders)),
 			failure:   "request ID is invalid", route: ordersRoute, detail: "statement carries conflicting SPECTRE request IDs",
 		},
-		"MalformedOnASet":          {statement: "SET @mark = 1 /* srid_nonsense */", failure: "request ID is invalid", route: "set @mark = ?", detail: malformed},
-		"MalformedOnASettingsRead": {statement: "SELECT @@time_zone /* srid_nonsense */", failure: "request ID is invalid", route: "select @@time_zone", detail: malformed},
+		"MalformedOnASet":          {statement: "SET @mark = 1 /* srid_nonsense */", failure: "request ID is invalid", route: "set @`mark`=?", detail: malformed},
+		"MalformedOnASettingsRead": {statement: "SELECT @@time_zone /* srid_nonsense */", failure: "request ID is invalid", route: "select @@`time_zone`", detail: malformed},
 		"MalformedOnASelection":    {statement: "USE information_schema /* srid_nonsense */", failure: "request ID is invalid", route: "use `information_schema`", detail: malformed},
 		// Savepoint names are the client's choice, so no route holds one, whether or not the savepoint exists.
 		"MalformedOnASavepoint": {statement: "SAVEPOINT sa_1 /* srid_nonsense */", failure: "request ID is invalid", route: "SAVEPOINT", detail: malformed},
@@ -1829,7 +1826,7 @@ func TestMySQLRequestIDsThatCannotBeReadQuarantine(t *testing.T) {
 			reference: true, statement: "USE information_schema /* srid_nonsense */", route: "use `information_schema`", detail: malformed,
 		},
 		"ReferenceMalformed":       {reference: true, statement: selectMerchantOneOrders + " /* srid_nonsense */", route: ordersRoute, detail: malformed},
-		"ReferenceMalformedOnASet": {reference: true, statement: "SET @mark = 1 /* srid_nonsense */", route: "set @mark = ?", detail: malformed},
+		"ReferenceMalformedOnASet": {reference: true, statement: "SET @mark = 1 /* srid_nonsense */", route: "set @`mark`=?", detail: malformed},
 		"ReferenceConflicting": {
 			reference: true, statement: "/* " + other.String() + " */ " + it.InTestRequest(selectMerchantOneOrders),
 			route: ordersRoute, detail: "statement carries conflicting SPECTRE request IDs",

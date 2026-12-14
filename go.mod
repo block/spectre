@@ -77,3 +77,5 @@ require (
 // github.com/microsoft/TypeScript/tsc import its internal packages. This local
 // module claims a path under it so it can re-export the parser and transpiler.
 replace github.com/microsoft/TypeScript/tsc/shim/typescript => ./internal/typescript
+
+replace github.com/pingcap/tidb/pkg/parser => ../../../tidb-parser-fork

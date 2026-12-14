@@ -234,8 +234,8 @@ func namesPattern(rule rule, digest string) bool {
 	})
 }
 
-// matched is a single statement's pattern digest and its values. The digest ignores optimiser hints, so
-// pairedBy adds those that the parser left out of the statement's tree.
+// matched is a single statement's pattern digest and its values. The digest ignores optimiser hints, which
+// pairedBy keeps.
 type matched struct {
 	digest   string
 	pairedBy string
@@ -258,8 +258,8 @@ func (s *session) match(command normaliser.Command) (matched, bool) {
 	if _, selects := query.Statement.(*ast.SelectStmt); !selects {
 		return matched{}, false
 	}
-	text := normaliser.Digest(query.SQL)
-	return matched{digest: text, pairedBy: query.PairedBy(text), values: valuesOf(query.Statement), route: normaliser.CommandRoute(query)}, true
+	text := query.Digest()
+	return matched{digest: text, pairedBy: query.PairedBy(), values: valuesOf(query.Statement), route: normaliser.CommandRoute(query)}, true
 }
 
 // rowlessError carries a claimed reply that has no rows for the script to combine.

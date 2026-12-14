@@ -5,11 +5,11 @@ import (
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
+	"github.com/pingcap/tidb/pkg/parser"
 	parsermysql "github.com/pingcap/tidb/pkg/parser/mysql"
 	"go.jetify.com/typeid"
 
 	"github.com/block/spectre/internal/engine"
-	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 )
 
 // statementRequestID returns the request ID a command's comments carry, read under the connection's SQL mode,
@@ -34,13 +34,14 @@ func statementRequestID(sql string, mode parsermysql.SQLMode) (Option[engine.Req
 	return Some(id), nil
 }
 
-// comments returns the text of a statement's comments, skipping its strings and quoted names, so a
-// value never poses as a comment. Executable comments and optimiser hints are SQL, not comments.
+// comments returns the text of a statement's comments, as the parser reads them under mode, so a value never
+// poses as a comment. Executable comments and optimiser hints are SQL, not comments.
 func comments(sql string, mode parsermysql.SQLMode) []string {
+	tokens, _ := parser.Tokenize(sql, mode) //nolint:errcheck // Comments after an unreadable token are not read.
 	found := []string{}
-	for _, fragment := range normaliser.Fragments(sql, mode) {
-		if fragment.Kind == normaliser.PlainComment {
-			found = append(found, fragment.Body())
+	for _, token := range tokens {
+		if token.Kind == parser.TokenComment {
+			found = append(found, sql[token.Offset:token.End])
 		}
 	}
 	return found

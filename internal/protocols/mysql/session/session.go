@@ -284,14 +284,12 @@ func (s *Session) prepareSetting(command normaliser.Command, statement Statement
 	if !isSet {
 		return nothing
 	}
-	words := statementWords(query.SQL)
-	setsTransaction := setsTransaction(words)
-	if missing, ok := s.missingSetting(set, setsTransaction).Get(); ok {
+	if missing, ok := s.missingSetting(set).Get(); ok {
 		statement.Fails = Some(unknownSettingError(missing))
 		nothing.statement = statement
 		return nothing
 	}
-	assignments := s.assignments(words, set, setsTransaction)
+	assignments := s.assignments(set)
 	_, isOpen := s.open.Get()
 	turnsOn := false
 	for _, assignment := range assignments {
@@ -500,12 +498,13 @@ func (s *Session) prepareRead(command normaliser.Command, statement Statement) p
 		return nothing
 	}
 	columns, unknown := s.textColumns()
+	mode := s.ParserMode()
 	answer := normaliser.Rows{Rows: [][]normaliser.Value{{}}}
 	for _, field := range selection.Fields.Fields {
 		column, value := normaliser.Column{}, None[string]()
 		switch expression := field.Expr.(type) {
 		case *ast.VariableExpr:
-			variable, fails, unknownSetting := s.answerSetting(expression, writtenName(field, expression.Name), columns)
+			variable, fails, unknownSetting := s.answerSetting(expression, expression.WrittenName, columns)
 			if fails.Ok() {
 				// The server resolves every setting before it reads any, so a missing one fails the read.
 				statement.Fails = fails
@@ -516,9 +515,9 @@ func (s *Session) prepareRead(command normaliser.Command, statement Statement) p
 				unknown = unknownSetting
 			}
 			column, value = variable.Column, variable.Value
-			column.Name = fieldText(field)
+			column.Name = fieldText(field, mode)
 		case *test_driver.ValueExpr:
-			column, value = constantColumn(expression, fieldText(field), columns)
+			column, value = constantColumn(expression, fieldText(field, mode), columns)
 		}
 		if field.AsName.O != "" {
 			column.Name = field.AsName.O
@@ -719,12 +718,12 @@ type assignment struct {
 
 // missingSetting returns the first setting, as written, that a SET assigns and the server lacks, which fails
 // the whole statement. SET TRANSACTION's names are the parser's, so they are never missing.
-func (s *Session) missingSetting(statement *ast.SetStmt, transaction bool) Option[string] {
-	if _, unread := s.defaults.unknownReads().Get(); unread || transaction {
+func (s *Session) missingSetting(statement *ast.SetStmt) Option[string] {
+	if _, unread := s.defaults.unknownReads().Get(); unread {
 		return None[string]()
 	}
 	for _, variable := range statement.Variables {
-		if !variable.IsSystem || variable.Name == ast.SetNames || variable.Name == ast.SetCharset {
+		if !namesSetting(variable) {
 			continue
 		}
 		// Defaults leave out components' settings, whose names have a dot.
@@ -736,20 +735,25 @@ func (s *Session) missingSetting(statement *ast.SetStmt, transaction bool) Optio
 	return None[string]()
 }
 
+// namesSetting reports whether an assignment names a server setting as the client wrote it.
+func namesSetting(variable *ast.VariableAssignment) bool {
+	parserNamed := variable.SetTransaction || variable.Name == ast.SetNames || variable.Name == ast.SetCharset
+	return variable.IsSystem && !parserNamed
+}
+
 // assignments evaluates a SET statement's assignments. MySQL evaluates every value before it assigns any,
 // so no value sees another assignment of the same statement.
-func (s *Session) assignments(words []string, statement *ast.SetStmt, transaction bool) []assignment {
-	oneShot, scoped := oneShots(words, len(statement.Variables))
+func (s *Session) assignments(statement *ast.SetStmt) []assignment {
 	assignments := make([]assignment, 0, len(statement.Variables))
-	for index, variable := range statement.Variables {
-		assignments = append(assignments, s.assignment(variable, scoped && oneShot[index], scoped, transaction))
+	for _, variable := range statement.Variables {
+		assignments = append(assignments, s.assignment(variable))
 	}
 	return assignments
 }
 
-// assignment evaluates one assignment. Whether a transaction characteristic is the session's or the next
-// transaction's depends on how it is written, so one whose scope is not known becomes unknown in both.
-func (s *Session) assignment(variable *ast.VariableAssignment, oneShot, scoped, transaction bool) assignment {
+// assignment evaluates one assignment. A transaction characteristic assigned without a scope, as in SET TRANSACTION
+// or @@transaction_isolation, is the next transaction's; otherwise it is the session's.
+func (s *Session) assignment(variable *ast.VariableAssignment) assignment {
 	switch {
 	case variable.Name == ast.SetNames:
 		characterSet := s.characterSetOf(variable.Value)
@@ -764,7 +768,7 @@ func (s *Session) assignment(variable *ast.VariableAssignment, oneShot, scoped, 
 		return assignment{apply: func() { s.variables[name] = value }}
 	}
 	name := strings.ToLower(variable.Name)
-	if transaction {
+	if variable.SetTransaction {
 		name = s.defaults.rules().canonical(name)
 	}
 	if s.defaults.rules().isVolatile(name) {
@@ -772,7 +776,7 @@ func (s *Session) assignment(variable *ast.VariableAssignment, oneShot, scoped, 
 		return assignment{apply: func() { s.pin(name, resets) }}
 	}
 	value := s.assigned(name, variable.Value)
-	if transaction && name == transactionReadOnly {
+	if variable.SetTransaction && name == transactionReadOnly {
 		value = s.parsedReadOnly(variable.Value)
 	}
 	switch {
@@ -782,10 +786,7 @@ func (s *Session) assignment(variable *ast.VariableAssignment, oneShot, scoped, 
 			evaluated.autocommit = Some(value)
 		}
 		return evaluated
-	case !scoped:
-		unscoped := unknown{Reason: "the scope of the assignment is not evaluated"}
-		return assignment{apply: func() { s.settings[name], s.next[name] = unscoped, unscoped }}
-	case oneShot:
+	case variable.DefaultScope:
 		return assignment{oneShot: true, apply: func() { s.next[name] = value }}
 	}
 	// A session characteristic replaces one that the next transaction would have run with.
