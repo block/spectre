@@ -3,6 +3,17 @@
   "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
   "postUpdateOptions": ["gomodTidyAll"],
   "prCreation": "immediate",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Pin tsk's built-in linters to the same release as the tsk binary",
+      "managerFilePatterns": ["/^\\.tsk/lock\\.toml$/"],
+      "matchStrings": [
+        "repository = 'github\\.com/(?<depName>alecthomas/tsk)'\\nversion = '(?<currentValue>[^']+)'\\ndir = '[^']*'\\ncommit = '(?<currentDigest>[0-9a-f]{40})'"
+      ],
+      "datasourceTemplate": "github-tags"
+    }
+  ],
   "packageRules": [
     {
       "description": "The shim module's indirect dependencies are compiled into spectre, so update them; gomodTidyAll then moves the root module to the same versions, which bit lint-go-modules requires",
@@ -15,6 +26,12 @@
       "description": "Local shim module provided by a replace directive in go.mod",
       "matchPackageNames": ["github.com/microsoft/TypeScript/tsc/shim/typescript"],
       "enabled": false
+    },
+    {
+      "description": "Update the tsk binary and its linter library together",
+      "matchPackageNames": ["tsk", "alecthomas/tsk"],
+      "groupName": "tsk",
+      "minimumReleaseAge": "0 days"
     }
   ]
 }
