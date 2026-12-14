@@ -231,7 +231,7 @@ func TestStatementsThatDoNotParseAreUnparsed(t *testing.T) {
 		sql    string
 		reason string
 	}{
-		{name: "Syntax", sql: "SELEKT 1", reason: "line 1 column 6 near \"SELEKT 1\" "},
+		{name: "Syntax", sql: "SELEKT 1", reason: "it does not parse"},
 		{name: "Empty", sql: " ", reason: "no statement"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

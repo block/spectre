@@ -134,9 +134,17 @@ func (q Query) PairedBy() string {
 // UnparsedQuery is a text statement that the parser could not read, or whose tree cannot be restored. Neither
 // has a digest, so the proxy does not follow it.
 type UnparsedQuery struct {
-	SQL    string
+	SQL string
+	// Reason is one of the fixed reasons below. Quarantines report it, so it never quotes the statement.
 	Reason string
 }
+
+// The reasons a statement is unparsed. Parser errors quote the statement's text, which may hold values.
+const (
+	noStatement = "no statement"
+	unreadable  = "it does not parse"
+	unprintable = "its tree does not print"
+)
 
 func (UnparsedQuery) command() {}
 
@@ -242,7 +250,7 @@ func (p *Parser) ParseInMode(sql string, mode mysql.SQLMode) []Command {
 	case err != nil:
 		return p.parseApart(sql, mode)
 	case len(commands) == 0:
-		return []Command{UnparsedQuery{SQL: sql, Reason: "no statement"}}
+		return []Command{UnparsedQuery{SQL: sql, Reason: noStatement}}
 	}
 	return commands
 }
@@ -286,7 +294,7 @@ func (p *Parser) read(sql string, offset int, mode mysql.SQLMode) ([]Command, er
 		text := statementSQL(sql, tokens, start, end)
 		query, err := newQuery(text, statement, offset+end)
 		if err != nil {
-			commands = append(commands, UnparsedQuery{SQL: text, Reason: err.Error()})
+			commands = append(commands, UnparsedQuery{SQL: text, Reason: unprintable})
 			continue
 		}
 		commands = append(commands, query)
@@ -336,7 +344,7 @@ func (p *Parser) parseApart(sql string, mode mysql.SQLMode) []Command {
 		}
 		piece, err := p.read(sql[start:end], start, mode)
 		if err != nil {
-			return append(commands, UnparsedQuery{SQL: strings.TrimSpace(sql[start:]), Reason: err.Error()})
+			return append(commands, UnparsedQuery{SQL: strings.TrimSpace(sql[start:]), Reason: unreadable})
 		}
 		// A piece with no statement, such as a lone separator, joins the one after it.
 		if len(piece) > 0 {
@@ -344,7 +352,7 @@ func (p *Parser) parseApart(sql string, mode mysql.SQLMode) []Command {
 		}
 	}
 	if len(commands) == 0 {
-		return []Command{UnparsedQuery{SQL: strings.TrimSpace(sql), Reason: "no statement"}}
+		return []Command{UnparsedQuery{SQL: strings.TrimSpace(sql), Reason: noStatement}}
 	}
 	return commands
 }
