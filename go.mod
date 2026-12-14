@@ -1,6 +1,6 @@
 module github.com/block/spectre
 
-go 1.27.1
+go 1.27.3
 
 // The web frontend's dependencies are not Go packages.
 ignore ./internal/server/web/node_modules
@@ -78,4 +78,5 @@ require (
 // module claims a path under it so it can re-export the parser and transpiler.
 replace github.com/microsoft/TypeScript/tsc/shim/typescript => ./internal/typescript
 
-replace github.com/pingcap/tidb/pkg/parser => ../../../tidb-parser-fork
+// The fork keeps comments, hints and how statements were written, which statement digests need.
+replace github.com/pingcap/tidb/pkg/parser => github.com/block/tidb/pkg/parser v0.0.0-20261214052559-e3a47e93a962
