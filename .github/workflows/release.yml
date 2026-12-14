@@ -4,6 +4,15 @@ on:
   push:
     branches:
       - main
+    # Tags pushed by this workflow's token start no runs, so only hand-pushed tags land here.
+    tags:
+      - "v*"
+
+# Pushing main with a tag on its head starts two runs for one commit. Running them
+# in turn lets the second see the finished release and skip it.
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -37,7 +46,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag_created=false
-          version="$(git tag --points-at HEAD --list 'v*' | head -n 1)"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="$(git tag --points-at HEAD --list 'v*' | head -n 1)"
+          fi
           if [[ -z "$version" ]]; then
             version="$(svu next)"
             if [[ "$version" == "$(svu current)" ]]; then
@@ -114,9 +127,12 @@ jobs:
           restore-keys: build-test-${{ steps.cache-day.outputs.day }}-
       # Building every target at once runs out of memory and kills the runner.
       # Each go build already uses every CPU, so building two at a time costs little.
+      # GoReleaser would otherwise pick the highest tag on the commit, which may
+      # not be the version the tag job chose for the container images.
       - name: Publish binary release
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          GORELEASER_CURRENT_TAG: ${{ needs.tag.outputs.version }}
         run: goreleaser release --clean --fail-fast --parallelism 2
 
   # Moving the aliases waits for the whole release, so cleanup never strands them.
