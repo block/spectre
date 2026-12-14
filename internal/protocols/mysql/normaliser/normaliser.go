@@ -242,13 +242,19 @@ const strictestMode = mysql.ModeANSIQuotes | mysql.ModePipesAsConcat | mysql.Mod
 // ParseInMode returns the commands that sql holds, read under an SQL mode. Under UnknownMode, it marks as
 // Ambiguous each statement that reads differently under the default mode and under the strictest.
 func (p *Parser) ParseInMode(sql string, mode mysql.SQLMode) []Command {
+	return p.parseAt(sql, 0, mode)
+}
+
+// parseAt returns the commands that sql holds, which starts at offset in the text being parsed, so each
+// query's textEnd stays a position in that text however often what follows a statement is read again.
+func (p *Parser) parseAt(sql string, offset int, mode mysql.SQLMode) []Command {
 	if mode == UnknownMode {
-		return p.parseUnderUnknownMode(sql)
+		return p.parseUnderUnknownMode(sql, offset)
 	}
-	commands, err := p.read(sql, 0, mode)
+	commands, err := p.read(sql, offset, mode)
 	switch {
 	case err != nil:
-		return p.parseApart(sql, mode)
+		return p.parseApart(sql, offset, mode)
 	case len(commands) == 0:
 		return []Command{UnparsedQuery{SQL: sql, Reason: noStatement}}
 	}
@@ -257,8 +263,8 @@ func (p *Parser) ParseInMode(sql string, mode mysql.SQLMode) []Command {
 
 // parseUnderUnknownMode reads sql under the default mode and the strictest. A statement that restores
 // differently is ambiguous, and so is every one if the readings hold different numbers of statements.
-func (p *Parser) parseUnderUnknownMode(sql string) []Command {
-	usual, strict := p.ParseInMode(sql, mysql.ModeNone), p.ParseInMode(sql, strictestMode)
+func (p *Parser) parseUnderUnknownMode(sql string, offset int) []Command {
+	usual, strict := p.parseAt(sql, offset, mysql.ModeNone), p.parseAt(sql, offset, strictestMode)
 	for index, command := range usual {
 		query, isQuery := command.(Query)
 		if !isQuery {
@@ -334,7 +340,7 @@ func isSeparator(token parser.Token) bool {
 
 // parseApart reads each statement before the first that does not parse on its own, as MySQL runs them.
 // That one and those after it are one UnparsedQuery, as an earlier statement may change how they read.
-func (p *Parser) parseApart(sql string, mode mysql.SQLMode) []Command {
+func (p *Parser) parseApart(sql string, offset int, mode mysql.SQLMode) []Command {
 	commands := []Command{}
 	start := 0
 	// The last piece ends with the text, where no separator follows.
@@ -342,7 +348,7 @@ func (p *Parser) parseApart(sql string, mode mysql.SQLMode) []Command {
 		if end <= start {
 			continue
 		}
-		piece, err := p.read(sql[start:end], start, mode)
+		piece, err := p.read(sql[start:end], offset+start, mode)
 		if err != nil {
 			return append(commands, UnparsedQuery{SQL: strings.TrimSpace(sql[start:]), Reason: unreadable})
 		}
@@ -395,5 +401,5 @@ func (p *Parser) Remaining(sql string, commands []Command, ran int, mode mysql.S
 	if tokens, err := parser.Tokenize(sql[end:], mode); err == nil && len(tokens) == 0 {
 		return nil
 	}
-	return p.ParseInMode(sql[end:], mode)
+	return p.parseAt(sql[end:], end, mode)
 }

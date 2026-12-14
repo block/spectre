@@ -200,6 +200,25 @@ func TestStatementsPairByTheirHints(t *testing.T) {
 	}
 }
 
+// Statements read again keep their place in the whole text, so a second mode change reads on from it.
+func TestStatementsReadAgainAfterEachModeChange(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		sql  string
+	}{
+		{name: "Parsed", sql: `SET sql_mode = 'ANSI_QUOTES'; SET sql_mode = ''; SELECT "id"`},
+		{name: "ParsedApart", sql: `SET sql_mode = 'ANSI_QUOTES'; SELECT "id" FROM "t"; SET sql_mode = ''; SELECT "id"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			parser := normaliser.NewParser()
+			commands := parser.Parse(test.sql)
+			commands = append(commands[:1], parser.Remaining(test.sql, commands, 1, mysql.ModeANSIQuotes)...)
+			last := len(commands) - 1
+			assert.Equal(t, []string{`SELECT "id"`}, commandTexts(parser.Remaining(test.sql, commands, last, mysql.ModeNone)))
+		})
+	}
+}
+
 // A statement that sets the SQL mode lets those after it parse once read again.
 func TestStatementsThatParseOnlyUnderTheNewModeReadAgain(t *testing.T) {
 	const sql = `SET sql_mode = 'ANSI_QUOTES'; SELECT "id" FROM "orders"`
