@@ -71,6 +71,11 @@ func classify(command normaliser.Command) classified {
 	return classified{kind: Data}
 }
 
+// outlivesSession reports whether an assignment changes the server's settings rather than the session's.
+func outlivesSession(variable *ast.VariableAssignment) bool {
+	return variable.IsGlobal || variable.IsInstance || variable.IsPersist || variable.IsPersistOnly
+}
+
 func classifyStatement(node ast.StmtNode) classified {
 	switch statement := node.(type) {
 	case *ast.UseStmt:
@@ -79,7 +84,7 @@ func classifyStatement(node ast.StmtNode) classified {
 		for _, variable := range statement.Variables {
 			// A service's own account rarely may change the server's settings, and the proxy cannot follow the
 			// session assignments beside a global one, as a GLOBAL keyword covers later unscoped assignments.
-			if variable.IsGlobal || variable.IsInstance {
+			if outlivesSession(variable) {
 				return classified{kind: Unsupported, unsupported: "SET GLOBAL is not supported", changesDefaults: true}
 			}
 		}

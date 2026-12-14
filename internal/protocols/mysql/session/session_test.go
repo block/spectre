@@ -711,6 +711,12 @@ func TestTransactionsFollowTheConnectionsStatements(t *testing.T) {
 				{Kind: session.Setting}, {Kind: session.Data},
 			},
 		},
+		"PersistedIsNotTheSessions": {
+			statements: []string{"SET PERSIST autocommit = 0", "SELECT id FROM orders"},
+			expected: []ran{
+				{Kind: session.Unsupported, Unsupported: "SET GLOBAL is not supported", ChangesDefaults: true}, {Kind: session.Data},
+			},
+		},
 		"FailedStatementStartsATransaction": {
 			statements: []string{"SET autocommit = 0", "INSERT INTO orders VALUES (1)", "SELECT id FROM orders"},
 			failed:     []int{1},

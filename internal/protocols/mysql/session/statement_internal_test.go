@@ -40,6 +40,8 @@ func TestStatementsAreClassifiedByWhatTheyDoToTheConnection(t *testing.T) {
 		"SetGlobal":             {statement: "SET GLOBAL max_connections = 10", kind: Unsupported, unsupported: "SET GLOBAL is not supported"},
 		"SetGlobalAndSession":   {statement: "SET time_zone = '+00:00', @@GLOBAL.max_connections = 10", kind: Unsupported, unsupported: "SET GLOBAL is not supported"},
 		"SetGlobalTransaction":  {statement: "SET GLOBAL TRANSACTION ISOLATION LEVEL SERIALIZABLE", kind: Unsupported, unsupported: "SET GLOBAL is not supported"},
+		"SetPersist":            {statement: "SET PERSIST max_connections = 10", kind: Unsupported, unsupported: "SET GLOBAL is not supported"},
+		"SetPersistOnly":        {statement: "SET @@PERSIST_ONLY.max_connections = 10", kind: Unsupported, unsupported: "SET GLOBAL is not supported"},
 		"SetPassword":           {statement: "SET PASSWORD = 'secret'", kind: Unsupported, unsupported: administrative},
 		"CreateTable":           {statement: "CREATE TABLE scratch (id INT)", kind: Unsupported, unsupported: administrative},
 		"CreateTemporaryTable":  {statement: "CREATE TEMPORARY TABLE scratch (id INT)", kind: Unsupported, unsupported: administrative},
