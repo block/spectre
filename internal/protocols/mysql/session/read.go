@@ -2,7 +2,6 @@ package session
 
 import (
 	"strconv"
-	"strings"
 	"unicode/utf8"
 
 	. "github.com/alecthomas/types/optional"
@@ -113,7 +112,7 @@ func constantColumn(constant *test_driver.ValueExpr, text string, columns textCo
 	case test_driver.KindInt64:
 		// MySQL makes room for a sign, except for TRUE and FALSE.
 		length := uint32(len(text)) + 1 //nolint:gosec // Statements are far shorter than 4GB.
-		if strings.EqualFold(text, "TRUE") || strings.EqualFold(text, "FALSE") {
+		if constant.Type.GetFlag()&parsermysql.IsBooleanFlag != 0 {
 			length = 1
 		}
 		return normaliser.Column{

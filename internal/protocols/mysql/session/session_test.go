@@ -489,6 +489,16 @@ func TestSettingsReadsAreAnsweredFromTheSession(t *testing.T) {
 				Rows: [][]Option[string]{{Some("1"), Some("1"), Some("abc"), None[string]()}},
 			})},
 		},
+		"BooleanConstants": {
+			read: "SELECT false, true /* c */",
+			expected: ran{Kind: session.SettingsRead, Answer: Some(normaliser.Rows{
+				Columns: []normaliser.Column{
+					{Name: "false", Charset: 63, Length: 1, Type: mysql.MYSQL_TYPE_LONGLONG, Flags: mysql.NOT_NULL_FLAG | mysql.BINARY_FLAG},
+					{Name: "true", Charset: 63, Length: 1, Type: mysql.MYSQL_TYPE_LONGLONG, Flags: mysql.NOT_NULL_FLAG | mysql.BINARY_FLAG},
+				},
+				Rows: [][]Option[string]{{Some("0"), Some("1")}},
+			})},
+		},
 		"ServerValue": {
 			read:     "SELECT @@wait_timeout",
 			expected: ran{Kind: session.SettingsRead, Answer: Some(answerOf("@@wait_timeout", integerVariable("28800", 8, mysql.UNSIGNED_FLAG)))},
