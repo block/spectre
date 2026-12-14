@@ -5,6 +5,7 @@
 package normaliser
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -17,7 +18,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
-	"github.com/pingcap/tidb/pkg/parser/terror"
 	_ "github.com/pingcap/tidb/pkg/parser/test_driver" // Literal values for the parser, without the rest of TiDB.
 
 	"github.com/block/spectre/internal/model"
@@ -74,56 +74,78 @@ type Command interface {
 	command()
 }
 
-// Query is one statement, as text and as what it parsed to. Text that holds several
-// statements is split into a Query for each. A normaliser must not change the statement.
+// Query is one statement, as text and as what it parsed to, split from text that may hold several. A normaliser
+// must not change the statement, as its restored texts are read once, when it is parsed.
 type Query struct {
 	SQL       string
 	Statement ast.StmtNode
-	// Hints are the optimiser hint comments of a statement that the parser read with some hint left out of
-	// its tree, which MySQL may follow. They are empty for a statement whose tree holds all its hints.
-	Hints []string
 	// Ambiguous is set for a statement that reads differently under the SQL modes that an UnknownMode
 	// connection may be in, so what it means is not known.
 	Ambiguous bool
+	end       int
+	text      string
+	digest    string
+	pairedBy  string
+}
+
+// newQuery returns a statement whose text, with its separator, ends at end in the text it was parsed from.
+// It fails for a tree that cannot be restored, which then has no digest.
+func newQuery(sql string, statement ast.StmtNode, end int) (Query, error) {
+	query := Query{SQL: sql, Statement: statement, end: end}
+	for _, restore := range []struct {
+		text  *string
+		flags format.RestoreFlags
+	}{
+		{&query.text, format.DefaultRestoreFlags},
+		{&query.digest, digestFlags},
+		{&query.pairedBy, digestFlags &^ format.RestoreWithoutHints},
+	} {
+		text, err := restored(statement, restore.flags)
+		if err != nil {
+			return Query{}, err
+		}
+		*restore.text = text
+	}
+	return query, nil
 }
 
 func (Query) command() {}
 
-// Text returns the text a statement pairs by: what its tree restores to, and its hints. A statement
-// that cannot be restored pairs by the text it was sent as.
+// textEnd returns where the statement's text, with its separator, ends in the text it was parsed from.
+func (q Query) textEnd() int {
+	return q.end
+}
+
+// Text returns the text a statement pairs by: what its tree restores to, with its optimiser hints.
 func (q Query) Text() string {
-	var restored strings.Builder
-	if err := q.Statement.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &restored)); err != nil {
-		return q.SQL
-	}
-	return q.PairedBy(restored.String())
+	return q.text
 }
 
-// restoredWithoutCharsets returns the text of the statement's tree with every name quoted alike, and
-// without the character set introducers that the parser gives strings, which a digest would keep.
-func (q Query) restoredWithoutCharsets() string {
-	var restored strings.Builder
-	flags := format.DefaultRestoreFlags | format.RestoreStringWithoutCharset
-	if err := q.Statement.Restore(format.NewRestoreCtx(flags, &restored)); err != nil {
-		return q.SQL
-	}
-	return restored.String()
+// Digest returns the statement's text without its values, comments, optimiser hints or spacing, in lower
+// case. Lists of values fold into one (...), so the length of an IN list or of VALUES rows does not matter.
+func (q Query) Digest() string {
+	return q.digest
 }
 
-// PairedBy returns the text a statement pairs by, given what its tree restores to. The hints that the tree
-// lacks are part of it, so statements that differ only in them do not pair.
-func (q Query) PairedBy(restored string) string {
-	if len(q.Hints) == 0 {
-		return restored
-	}
-	return restored + " " + strings.Join(q.Hints, " ")
+// PairedBy returns the statement's digest with its optimiser hints, so statements that differ in them do not pair.
+func (q Query) PairedBy() string {
+	return q.pairedBy
 }
 
-// UnparsedQuery is a text statement that the parser could not read.
+// UnparsedQuery is a text statement that the parser could not read, or whose tree cannot be restored. Neither
+// has a digest, so the proxy does not follow it.
 type UnparsedQuery struct {
-	SQL    string
+	SQL string
+	// Reason is one of the fixed reasons below. Quarantines report it, so it never quotes the statement.
 	Reason string
 }
+
+// The reasons a statement is unparsed. Parser errors quote the statement's text, which may hold values.
+const (
+	noStatement = "no statement"
+	unreadable  = "it does not parse"
+	unprintable = "its tree does not print"
+)
 
 func (UnparsedQuery) command() {}
 
@@ -221,23 +243,29 @@ const strictestMode = mysql.ModeANSIQuotes | mysql.ModePipesAsConcat | mysql.Mod
 // ParseInMode returns the commands that sql holds, read under an SQL mode. Under UnknownMode, it marks as
 // Ambiguous each statement that reads differently under the default mode and under the strictest.
 func (p *Parser) ParseInMode(sql string, mode mysql.SQLMode) []Command {
+	return p.parseAt(sql, 0, mode)
+}
+
+// parseAt returns the commands that sql holds, which starts at offset in the text being parsed, so each
+// query's textEnd stays a position in that text however often what follows a statement is read again.
+func (p *Parser) parseAt(sql string, offset int, mode mysql.SQLMode) []Command {
 	if mode == UnknownMode {
-		return p.parseUnderUnknownMode(sql)
+		return p.parseUnderUnknownMode(sql, offset)
 	}
-	commands, err := p.read(sql, mode)
+	commands, err := p.read(sql, offset, mode)
 	switch {
 	case err != nil:
-		return p.parseApart(sql, mode)
+		return p.parseApart(sql, offset, mode)
 	case len(commands) == 0:
-		return []Command{UnparsedQuery{SQL: sql, Reason: "no statement"}}
+		return []Command{UnparsedQuery{SQL: sql, Reason: noStatement}}
 	}
 	return commands
 }
 
 // parseUnderUnknownMode reads sql under the default mode and the strictest. A statement that restores
 // differently is ambiguous, and so is every one if the readings hold different numbers of statements.
-func (p *Parser) parseUnderUnknownMode(sql string) []Command {
-	usual, strict := p.ParseInMode(sql, mysql.ModeNone), p.ParseInMode(sql, strictestMode)
+func (p *Parser) parseUnderUnknownMode(sql string, offset int) []Command {
+	usual, strict := p.parseAt(sql, offset, mysql.ModeNone), p.parseAt(sql, offset, strictestMode)
 	for index, command := range usual {
 		query, isQuery := command.(Query)
 		if !isQuery {
@@ -257,76 +285,63 @@ func sameReading(text string, command Command) bool {
 	return isQuery && query.Text() == text
 }
 
-// read returns a Query for each statement that sql holds.
-func (p *Parser) read(sql string, mode mysql.SQLMode) ([]Command, error) {
-	statements, droppedHint, err := p.statements(sql, mode)
+// read returns a Query for each statement that sql holds, which starts at offset in the text being parsed.
+func (p *Parser) read(sql string, offset int, mode mysql.SQLMode) ([]Command, error) {
+	statements, err := p.statements(sql, mode)
 	if err != nil {
 		return nil, err
 	}
+	tokens, err := parser.Tokenize(sql, mode)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
 	commands := make([]Command, 0, len(statements))
 	for _, statement := range statements {
-		// A statement's text runs from the end of the one before, so it holds the spacing and separator between them.
-		text := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(statement.Text()), ";"))
-		query := Query{SQL: text, Statement: statement}
-		if droppedHint {
-			// The warning does not say which statement lost a hint, so each one's hints count.
-			query.Hints = hintsOf(text, mode)
+		start, end := statement.OriginTextPosition(), statement.OriginTextPosition()+len(statement.Text())
+		text := statementSQL(sql, tokens, start, end)
+		query, err := newQuery(text, statement, offset+end)
+		if err != nil {
+			commands = append(commands, UnparsedQuery{SQL: text, Reason: unprintable})
+			continue
 		}
 		commands = append(commands, query)
 	}
 	return commands, nil
 }
 
-// hintsOf returns the optimiser hint comments of a statement's text, each as /*+ ... */ with its whitespace
-// collapsed outside strings and quoted names, so that spacing does not tell hints apart.
-func hintsOf(sql string, mode mysql.SQLMode) []string {
-	hints := []string{}
-	for _, fragment := range Fragments(sql, mode) {
-		if fragment.Kind != HintComment {
-			continue
-		}
-		body := strings.TrimSuffix(strings.TrimPrefix(fragment.Text, "/*+"), "*/")
-		hints = append(hints, "/*+ "+collapseSpace(body, mode)+" */")
+// statementSQL returns a statement's text, which runs from start to end in sql, from its first token to its
+// last, without the separator that ends it.
+func statementSQL(sql string, tokens []parser.Token, start, end int) string {
+	within := tokensWithin(tokens, start, end)
+	if len(within) > 0 && isSeparator(within[len(within)-1]) {
+		within = within[:len(within)-1]
 	}
-	return hints
+	if len(within) == 0 {
+		return ""
+	}
+	return sql[within[0].Offset:within[len(within)-1].End]
 }
 
-// collapseSpace replaces each run of whitespace outside strings and quoted names with one space,
-// and drops it at either end.
-func collapseSpace(text string, mode mysql.SQLMode) string {
-	var collapsed strings.Builder
-	space := false
-	for at := 0; at < len(text); {
-		char := text[at]
-		switch {
-		case char == ' ' || char == '\t' || char == '\n' || char == '\r' || char == '\f' || char == '\v':
-			space = collapsed.Len() > 0
-			at++
-			continue
-		case char == '\'' || char == '"' || char == '`':
-			length := quotedLength(text[at:], mode)
-			collapsed.WriteString(spaceBefore(space) + text[at:at+length])
-			at += length
-		default:
-			collapsed.WriteString(spaceBefore(space) + text[at:at+1])
-			at++
-		}
-		space = false
+// tokensWithin returns the tokens that run from start to end. Tokens are in text order, so the search for the
+// first is binary: a text of many statements calls it once for each.
+func tokensWithin(tokens []parser.Token, start, end int) []parser.Token {
+	first, _ := slices.BinarySearchFunc(tokens, start, func(token parser.Token, start int) int {
+		return cmp.Compare(token.Offset, start)
+	})
+	last := first
+	for last < len(tokens) && tokens[last].End <= end {
+		last++
 	}
-	return collapsed.String()
+	return tokens[first:last]
 }
 
-// spaceBefore returns the space that a collapsed run of whitespace leaves, if there was one.
-func spaceBefore(space bool) string {
-	if space {
-		return " "
-	}
-	return ""
+func isSeparator(token parser.Token) bool {
+	return token.Kind == parser.TokenSymbol && token.Text == ";"
 }
 
 // parseApart reads each statement before the first that does not parse on its own, as MySQL runs them.
 // That one and those after it are one UnparsedQuery, as an earlier statement may change how they read.
-func (p *Parser) parseApart(sql string, mode mysql.SQLMode) []Command {
+func (p *Parser) parseApart(sql string, offset int, mode mysql.SQLMode) []Command {
 	commands := []Command{}
 	start := 0
 	// The last piece ends with the text, where no separator follows.
@@ -334,9 +349,9 @@ func (p *Parser) parseApart(sql string, mode mysql.SQLMode) []Command {
 		if end <= start {
 			continue
 		}
-		piece, err := p.read(sql[start:end], mode)
+		piece, err := p.read(sql[start:end], offset+start, mode)
 		if err != nil {
-			return append(commands, UnparsedQuery{SQL: strings.TrimSpace(sql[start:]), Reason: err.Error()})
+			return append(commands, UnparsedQuery{SQL: strings.TrimSpace(sql[start:]), Reason: unreadable})
 		}
 		// A piece with no statement, such as a lone separator, joins the one after it.
 		if len(piece) > 0 {
@@ -344,38 +359,33 @@ func (p *Parser) parseApart(sql string, mode mysql.SQLMode) []Command {
 		}
 	}
 	if len(commands) == 0 {
-		return []Command{UnparsedQuery{SQL: strings.TrimSpace(sql), Reason: "no statement"}}
+		return []Command{UnparsedQuery{SQL: strings.TrimSpace(sql), Reason: noStatement}}
 	}
 	return commands
 }
 
-// statements parses sql under an SQL mode, and reports whether the parser left an optimiser hint out of a tree.
-func (p *Parser) statements(sql string, mode mysql.SQLMode) (statements []ast.StmtNode, droppedHint bool, err error) {
+// separatorEnds returns where each statement separator in sql ends, up to the first token that cannot be read.
+func separatorEnds(sql string, mode mysql.SQLMode) []int {
+	tokens, _ := parser.Tokenize(sql, mode) //nolint:errcheck // The text after an unreadable token is one piece.
+	ends := []int{}
+	for _, token := range tokens {
+		if isSeparator(token) {
+			ends = append(ends, token.End)
+		}
+	}
+	return ends
+}
+
+// statements parses sql under an SQL mode.
+func (p *Parser) statements(sql string, mode mysql.SQLMode) ([]ast.StmtNode, error) {
 	sqlParser, ok := p.parsers.Get().(*parser.Parser)
 	if !ok {
 		sqlParser = parser.New()
 	}
 	defer p.parsers.Put(sqlParser)
 	sqlParser.SetSQLMode(mode)
-	statements, warnings, err := sqlParser.Parse(sql, "", "")
-	if err != nil {
-		return nil, false, errors.WithStack(err)
-	}
-	return statements, slices.ContainsFunc(warnings, dropsHint), nil
-}
-
-// dropsHint reports whether a parser warning means it left a hint out of a statement's tree, which MySQL
-// may follow. A hint with a syntax error is reported as a parse error, as no other warning is.
-func dropsHint(warning error) bool {
-	for _, dropped := range []*terror.Error{
-		parser.ErrParse, parser.ErrWarnOptimizerHintUnsupportedHint, parser.ErrWarnOptimizerHintInvalidToken, parser.ErrWarnOptimizerHintParseError,
-		parser.ErrWarnOptimizerHintInvalidInteger, parser.ErrWarnOptimizerHintWrongPos,
-	} {
-		if dropped.Equal(warning) {
-			return true
-		}
-	}
-	return false
+	statements, _, err := sqlParser.Parse(sql, "", "")
+	return statements, errors.WithStack(err)
 }
 
 // Remaining returns the statements of sql after the first ran of commands, which parsing sql returned, read
@@ -387,16 +397,10 @@ func (p *Parser) Remaining(sql string, commands []Command, ran int, mode mysql.S
 		if !isQuery {
 			return commands[ran:]
 		}
-		// Statements' texts follow each other, but for a line break that may fall between them.
-		text := query.Statement.Text()
-		start := strings.Index(sql[end:], text)
-		if start < 0 {
-			return commands[ran:]
-		}
-		end += start + len(text)
+		end = query.textEnd()
 	}
-	if strings.TrimSpace(sql[end:]) == "" {
+	if tokens, err := parser.Tokenize(sql[end:], mode); err == nil && len(tokens) == 0 {
 		return nil
 	}
-	return p.ParseInMode(sql[end:], mode)
+	return p.parseAt(sql[end:], end, mode)
 }

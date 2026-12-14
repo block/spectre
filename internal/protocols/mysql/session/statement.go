@@ -1,8 +1,6 @@
 package session
 
 import (
-	"strings"
-
 	. "github.com/alecthomas/types/optional"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
@@ -53,21 +51,8 @@ func classify(command normaliser.Command) classified {
 	case normaliser.UseDatabase:
 		return classified{kind: Setting}
 	case normaliser.UnparsedQuery:
-		// The parser rejects some transaction statements, such as BEGIN WORK.
-		if read, ok := readControl(command.SQL); ok {
-			return controlled(read)
-		}
-		words := statementWords(command.SQL)
-		switch {
-		case len(words) > 0 && words[0] == setWord:
-			// The parser rejects some that the server accepts, such as SET NAMES of a character set it lacks.
-			return classified{kind: Unsupported, unsupported: "the SET statement is not read"}
-		case writesVariables(words):
-			return classified{kind: Unsupported, unsupported: variablesAssigned}
-		case administers(words):
-			return classified{kind: Unsupported, unsupported: administrative}
-		}
-		return classified{kind: Data}
+		// Without a tree, the session cannot tell what the statement does, and it has no digest to pair by.
+		return classified{kind: Unsupported, unsupported: "the statement is not read: " + command.Reason}
 	case normaliser.Query:
 		if command.Ambiguous {
 			// What it does depends on the SQL mode, so the session cannot tell whether it is a setting or a read.
@@ -76,8 +61,8 @@ func classify(command normaliser.Command) classified {
 		if newVariableAssignments().foundIn(command.Statement) {
 			return classified{kind: Unsupported, unsupported: variablesAssigned}
 		}
-		sorted := classifyStatement(command.Statement, command.SQL)
-		if sorted.kind == SettingsRead && hinted(command.Statement, command.Hints) {
+		sorted := classifyStatement(command.Statement)
+		if sorted.kind == SettingsRead && hinted(command.Statement) {
 			// A hint such as SET_VAR changes settings for the statement alone, which the session does not follow.
 			return classified{kind: Unanswerable, unsupported: "settings reads with optimiser hints are not supported"}
 		}
@@ -86,7 +71,12 @@ func classify(command normaliser.Command) classified {
 	return classified{kind: Data}
 }
 
-func classifyStatement(node ast.StmtNode, sql string) classified {
+// outlivesSession reports whether an assignment changes the server's settings rather than the session's.
+func outlivesSession(variable *ast.VariableAssignment) bool {
+	return variable.IsGlobal || variable.IsInstance || variable.IsPersist || variable.IsPersistOnly
+}
+
+func classifyStatement(node ast.StmtNode) classified {
 	switch statement := node.(type) {
 	case *ast.UseStmt:
 		return classified{kind: Setting}
@@ -94,7 +84,7 @@ func classifyStatement(node ast.StmtNode, sql string) classified {
 		for _, variable := range statement.Variables {
 			// A service's own account rarely may change the server's settings, and the proxy cannot follow the
 			// session assignments beside a global one, as a GLOBAL keyword covers later unscoped assignments.
-			if variable.IsGlobal || variable.IsInstance {
+			if outlivesSession(variable) {
 				return classified{kind: Unsupported, unsupported: "SET GLOBAL is not supported", changesDefaults: true}
 			}
 		}
@@ -119,7 +109,7 @@ func classifyStatement(node ast.StmtNode, sql string) classified {
 			return classified{kind: Unanswerable, unsupported: "SHOW VARIABLES is not supported"}
 		}
 	case *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SavepointStmt, *ast.ReleaseSavepointStmt:
-		if read, ok := readControl(sql); ok {
+		if read, ok := controlOf(statement); ok {
 			return controlled(read)
 		}
 		return classified{kind: Unsupported, unsupported: "the transaction statement is not supported"}
@@ -165,30 +155,12 @@ func touchesTables(command normaliser.Command) bool {
 // account rarely may run them, and they change what the session follows, such as by committing.
 const administrative = "DDL and administrative statements are not supported"
 
-// administers reports whether the words of a statement that the parser rejects are those of DDL or an
-// administrative statement, such as CHANGE REPLICATION SOURCE or INSTALL COMPONENT.
-func administers(words []string) bool {
-	if len(words) == 0 {
-		return false
-	}
-	switch words[0] {
-	case "create", "alter", "drop", "rename", "truncate", "grant", "revoke", "flush", "shutdown", "restart", "install",
-		"uninstall", "clone", "change", "reset", "purge", "binlog":
-		return true
-	case "start", "stop":
-		return len(words) > 1 && (words[1] == "replica" || words[1] == "slave" || words[1] == "group_replication")
-	case "lock", "unlock":
-		return len(words) > 1 && words[1] == "instance"
-	}
-	return false
-}
-
 // variablesAssigned is why a statement that assigns user variables other than as SET does is unsupported. The
 // proxy cannot evaluate what it assigns, and would otherwise compare later statements under stale values.
 const variablesAssigned = "assignments to user variables outside SET are not supported"
 
-// variableAssignments finds whether a statement assigns a user variable with :=, or passes one to a procedure,
-// whose OUT parameters assign it.
+// variableAssignments finds whether a statement assigns a user variable with := or INTO, or passes one to a
+// procedure, whose OUT parameters assign it.
 type variableAssignments struct {
 	found bool
 }
@@ -207,38 +179,31 @@ func (v *variableAssignments) Enter(node ast.Node) (ast.Node, bool) {
 	switch node := node.(type) {
 	case *ast.VariableExpr:
 		v.found = v.found || !node.IsSystem && node.Value != nil
+	case *ast.SelectIntoOption:
+		v.found = v.found || node.Tp == ast.SelectIntoVars
 	case *ast.CallStmt:
-		for _, argument := range node.Procedure.Args {
-			if variable, isVariable := argument.(*ast.VariableExpr); isVariable && !variable.IsSystem {
-				v.found = true
-			}
-		}
+		v.found = v.found || passesUserVariable(node)
 	}
 	return node, v.found
 }
 
-func (v *variableAssignments) Leave(node ast.Node) (ast.Node, bool) {
-	return node, true
-}
-
-// writesVariables reports whether the words of a statement that the parser rejects assign a user variable with
-// := or INTO, which the parser does not read.
-func writesVariables(words []string) bool {
-	for index, word := range words {
-		if !strings.HasPrefix(word, "@") || strings.HasPrefix(word, "@@") {
-			continue
-		}
-		if (index > 0 && words[index-1] == "into") || (index+1 < len(words) && words[index+1] == ":=") {
+func passesUserVariable(call *ast.CallStmt) bool {
+	for _, argument := range call.Procedure.Args {
+		if variable, isVariable := argument.(*ast.VariableExpr); isVariable && !variable.IsSystem {
 			return true
 		}
 	}
 	return false
 }
 
-// hinted reports whether a SELECT carries optimiser hints, given those the parser left out.
-func hinted(statement ast.StmtNode, dropped []string) bool {
+func (v *variableAssignments) Leave(node ast.Node) (ast.Node, bool) {
+	return node, true
+}
+
+// hinted reports whether a SELECT carries optimiser hints, including those the parser could not read.
+func hinted(statement ast.StmtNode) bool {
 	selection, isSelect := statement.(*ast.SelectStmt)
-	return len(dropped) > 0 || isSelect && len(selection.TableHints) > 0
+	return isSelect && len(selection.TableHints) > 0
 }
 
 // readsSettings reports whether a SELECT reads only system variables and constants that the session can
@@ -256,7 +221,7 @@ func readsSettings(selection *ast.SelectStmt) (reads bool) {
 				return false
 			}
 		case *test_driver.ValueExpr:
-			if !answersConstant(expression, field.Text()) {
+			if !answersConstant(expression) {
 				return false
 			}
 		default:

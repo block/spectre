@@ -154,8 +154,15 @@ func TestStatementsThatDifferDoNotPair(t *testing.T) {
 	}
 }
 
-func TestStatementsThatDoNotParsePairByTheirText(t *testing.T) {
-	assert.Equal(t, normaliser.Key{Database: "", Statement: "SELEKT 1 /* x */"}, keyOf(t, "SELEKT 1 /* x */"))
+func TestStatementsThatDoNotParseAreNotPaired(t *testing.T) {
+	session := exact.New().NewSession()
+	unparsed := statement("SELEKT 1")
+	units, err := session.Reference(t.Context(), unparsed, normaliser.OK{})
+	assert.NoError(t, err)
+	assert.Equal(t, 0, len(units))
+	_, err = session.Candidate(t.Context(), unparsed, nil)
+	reason := unparsed.(normaliser.UnparsedQuery).Reason
+	assert.Equal(t, error(normaliser.UnsupportedError{Route: "statement", Reason: reason}), err)
 }
 
 func TestFailedUseStatementsKeepTheDatabase(t *testing.T) {

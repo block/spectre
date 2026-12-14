@@ -46,7 +46,7 @@ func newPattern(statements *normaliser.Parser, text string) (pattern, error) {
 		}
 		fields = append(fields, resolved)
 	}
-	read := pattern{text: text, digest: normaliser.Digest(text), statementRoute: normaliser.CommandRoute(query), fields: fields, tables: tables}
+	read := pattern{text: text, digest: query.Digest(), statementRoute: normaliser.CommandRoute(query), fields: fields, tables: tables}
 	return read, read.checkLabels()
 }
 

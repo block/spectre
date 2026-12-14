@@ -2,6 +2,7 @@ package normaliser_test
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +31,11 @@ func TestStatementsParseIntoAQueryEach(t *testing.T) {
 			restored: []string{"SELECT 1", "START TRANSACTION"},
 		},
 		{name: "TrailingSemicolon", sql: "SELECT 1;", texts: []string{"SELECT 1"}, restored: []string{"SELECT 1"}},
+		{
+			name: "ExecutableComments", sql: "/*!40101 SET @x = 1 */; SELECT 1 /*!80000 + 2 */ ;",
+			texts:    []string{"/*!40101 SET @x = 1 */", "SELECT 1 /*!80000 + 2 */"},
+			restored: []string{"SET @`x`=1", "SELECT 1+2"},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			texts, statements := []string{}, []ast.StmtNode{}
@@ -151,6 +157,12 @@ func TestStatementsBeforeOneThatDoesNotParseReadApart(t *testing.T) {
 }
 
 // A script of many statements is read in one pass over its text, whatever it ends with.
+func TestManyStatementsReadWhole(t *testing.T) {
+	const count = 5000
+	commands := normaliser.NewParser().Parse(strings.Repeat("SELECT 1;\n", count) + "SELECT 2")
+	assert.Equal(t, append(slices.Repeat([]string{"SELECT 1"}, count), "SELECT 2"), commandTexts(commands))
+}
+
 func TestManyStatementsBeforeOneThatDoesNotParseReadApart(t *testing.T) {
 	const count = 5000
 	commands := normaliser.NewParser().Parse(strings.Repeat("SELECT 1;\n", count) + "SELEKT 1; SELECT 2")
@@ -158,117 +170,58 @@ func TestManyStatementsBeforeOneThatDoesNotParseReadApart(t *testing.T) {
 	assert.Equal(t, "unparsed SELEKT 1; SELECT 2", commandTexts(commands)[count])
 }
 
-func TestFragmentsSplitTextByWhatMySQLReadsItAs(t *testing.T) {
-	type fragments = []normaliser.Fragment
+// A statement pairs by its hints, including those the parser cannot read, as MySQL may follow them. Their
+// spacing does not tell them apart.
+func TestStatementsPairByTheirHints(t *testing.T) {
 	for name, test := range map[string]struct {
 		sql      string
-		mode     mysql.SQLMode
-		expected fragments
+		expected []string
 	}{
-		"Code": {sql: "SELECT 1", expected: fragments{{Kind: normaliser.Code, Text: "SELECT 1"}}},
-		"StringsAndNames": {
-			sql: "a 'b;' \"c\" `d`", expected: fragments{
-				{Kind: normaliser.Code, Text: "a "}, {Kind: normaliser.Quoted, Text: "'b;'"}, {Kind: normaliser.Code, Text: " "},
-				{Kind: normaliser.Quoted, Text: `"c"`}, {Kind: normaliser.Code, Text: " "}, {Kind: normaliser.Quoted, Text: "`d`"},
-			},
-		},
-		"EscapedQuote": {sql: `'a\'b'`, expected: fragments{{Kind: normaliser.Quoted, Text: `'a\'b'`}}},
-		"NoBackslashEscapes": {
-			sql: `'a\'b'`, mode: mysql.ModeNoBackslashEscapes,
-			expected: fragments{{Kind: normaliser.Quoted, Text: `'a\'`}, {Kind: normaliser.Code, Text: "b"}, {Kind: normaliser.Quoted, Text: "'"}},
-		},
-		"AnsiQuotes": {
-			sql: `"a\"b"`, mode: mysql.ModeANSIQuotes,
-			expected: fragments{{Kind: normaliser.Quoted, Text: `"a\"`}, {Kind: normaliser.Code, Text: "b"}, {Kind: normaliser.Quoted, Text: `"`}},
-		},
-		"DoubledQuote": {sql: "'a''b'", expected: fragments{{Kind: normaliser.Quoted, Text: "'a''b'"}}},
-		"LineComments": {
-			sql: "1 # a\n2 -- b\n3 --c", expected: fragments{
-				{Kind: normaliser.Code, Text: "1 "}, {Kind: normaliser.PlainComment, Text: "# a"}, {Kind: normaliser.Code, Text: "\n2 "},
-				{Kind: normaliser.PlainComment, Text: "-- b"}, {Kind: normaliser.Code, Text: "\n3 --c"},
-			},
-		},
-		"BlockComments": {
-			sql: "/* a */ /*! b */ /*+ c */ /* d", expected: fragments{
-				{Kind: normaliser.PlainComment, Text: "/* a */"}, {Kind: normaliser.Code, Text: " "},
-				{Kind: normaliser.ExecutableComment, Text: "/*! b */"}, {Kind: normaliser.Code, Text: " "},
-				{Kind: normaliser.HintComment, Text: "/*+ c */"}, {Kind: normaliser.Code, Text: " "},
-				{Kind: normaliser.PlainComment, Text: "/* d"},
-			},
-		},
-		"QuoteInComment": {
-			sql: "/* ' */ 1", expected: fragments{{Kind: normaliser.PlainComment, Text: "/* ' */"}, {Kind: normaliser.Code, Text: " 1"}},
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, test.expected, normaliser.Fragments(test.sql, test.mode))
-		})
-	}
-}
-
-// A hint that the parser leaves out of a statement's tree stays part of the statement, as MySQL may follow
-// it. Statements whose trees hold every hint have none.
-func TestStatementsKeepHintsThatTheParserLeavesOut(t *testing.T) {
-	type read struct {
-		text  string
-		hints []string
-	}
-	for name, test := range map[string]struct {
-		sql      string
-		mode     mysql.SQLMode
-		expected []read
-	}{
-		"Unknown": {
-			sql:      "SELECT /*+ NO_INDEX(orders) */ id FROM orders",
-			expected: []read{{text: "SELECT /*+ NO_INDEX(orders) */ id FROM orders", hints: []string{"/*+ NO_INDEX(orders) */"}}},
-		},
-		"Malformed": {
-			sql:      "SELECT /*+ MAX_EXECUTION_TIME(1.5) */ id FROM orders",
-			expected: []read{{text: "SELECT /*+ MAX_EXECUTION_TIME(1.5) */ id FROM orders", hints: []string{"/*+ MAX_EXECUTION_TIME(1.5) */"}}},
-		},
-		"Spacing": {
-			sql:      "SELECT /*+\n  INDEX(orders   by_user)\t*/ 1",
-			expected: []read{{text: "SELECT /*+\n  INDEX(orders   by_user)\t*/ 1", hints: []string{"/*+ INDEX(orders by_user) */"}}},
-		},
+		"Unknown":   {sql: "SELECT /*+ NO_INDEX(orders) */ id FROM orders", expected: []string{"SELECT /*+ NO_INDEX(orders) */ `id` FROM `orders`"}},
+		"Malformed": {sql: "SELECT /*+ MAX_EXECUTION_TIME(1.5) */ 1", expected: []string{"SELECT /*+ MAX_EXECUTION_TIME(1.5) */ 1"}},
+		"Spacing":   {sql: "SELECT /*+\n  INDEX(orders   by_user)\t*/ 1", expected: []string{"SELECT /*+ INDEX(orders by_user) */ 1"}},
 		"SpacingInStrings": {
-			sql:      "SELECT /*+ NO_INDEX(t   'a  b') */ 1",
-			expected: []read{{text: "SELECT /*+ NO_INDEX(t   'a  b') */ 1", hints: []string{"/*+ NO_INDEX(t 'a  b') */"}}},
+			sql: "SELECT /*+ NO_INDEX(t   'a  b') */ 1", expected: []string{"SELECT /*+ NO_INDEX(t 'a  b') */ 1"},
 		},
-		"SeveralHints": {
-			sql:      "SELECT /*+ NO_ICP(t) */ /* x */ /*+ BKA(t) */ 1",
-			expected: []read{{text: "SELECT /*+ NO_ICP(t) */ /* x */ /*+ BKA(t) */ 1", hints: []string{"/*+ NO_ICP(t) */", "/*+ BKA(t) */"}}},
+		"OnlyAHintAfterTheKeyword": {
+			sql: "SELECT /*+ NO_ICP(t) */ /* x */ /*+ BKA(t) */ 1", expected: []string{"SELECT /*+ NO_ICP(t) */ 1"},
 		},
-		"OnlyTheStatementsWithHints": {
-			sql: "SELECT 1; SELECT /*+ NO_INDEX(t) */ 2; COMMIT",
-			expected: []read{
-				{text: "SELECT 1"}, {text: "SELECT /*+ NO_INDEX(t) */ 2", hints: []string{"/*+ NO_INDEX(t) */"}}, {text: "COMMIT"},
-			},
-		},
-		"HintLookalikeInAString": {sql: "SELECT '/*+ x */', /*+ NO_INDEX(t) */ 1", expected: []read{
-			{text: "SELECT '/*+ x */', /*+ NO_INDEX(t) */ 1", hints: []string{"/*+ NO_INDEX(t) */"}},
-		}},
-		"KnownHint": {
-			sql: "SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1", expected: []read{{text: "SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1"}},
-		},
-		"NoHint": {sql: "SELECT /* x */ 1", expected: []read{{text: "SELECT /* x */ 1"}}},
+		"KnownHint": {sql: "SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1", expected: []string{"SELECT /*+ MAX_EXECUTION_TIME(1000)*/ 1"}},
 		"AfterAStatementThatDoesNotParse": {
-			sql: "SELECT /*+ NO_INDEX(t) */ 1; SELEKT 2", expected: []read{
-				{text: "SELECT /*+ NO_INDEX(t) */ 1", hints: []string{"/*+ NO_INDEX(t) */"}}, {text: "unparsed SELEKT 2"},
-			},
+			sql: "SELECT /*+ NO_INDEX(t) */ 1; SELEKT 2", expected: []string{"SELECT /*+ NO_INDEX(t) */ 1", "unparsed SELEKT 2"},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			actual := []read{}
-			for _, command := range normaliser.NewParser().ParseInMode(test.sql, test.mode) {
+			actual := []string{}
+			for _, command := range normaliser.NewParser().Parse(test.sql) {
 				switch command := command.(type) {
 				case normaliser.Query:
-					actual = append(actual, read{text: command.SQL, hints: command.Hints})
+					actual = append(actual, command.Text())
 				case normaliser.UnparsedQuery:
-					actual = append(actual, read{text: "unparsed " + command.SQL})
+					actual = append(actual, "unparsed "+command.SQL)
 				case normaliser.UseDatabase:
 				}
 			}
 			assert.Equal(t, test.expected, actual)
+		})
+	}
+}
+
+// Statements read again keep their place in the whole text, so a second mode change reads on from it.
+func TestStatementsReadAgainAfterEachModeChange(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		sql  string
+	}{
+		{name: "Parsed", sql: `SET sql_mode = 'ANSI_QUOTES'; SET sql_mode = ''; SELECT "id"`},
+		{name: "ParsedApart", sql: `SET sql_mode = 'ANSI_QUOTES'; SELECT "id" FROM "t"; SET sql_mode = ''; SELECT "id"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			parser := normaliser.NewParser()
+			commands := parser.Parse(test.sql)
+			commands = append(commands[:1], parser.Remaining(test.sql, commands, 1, mysql.ModeANSIQuotes)...)
+			last := len(commands) - 1
+			assert.Equal(t, []string{`SELECT "id"`}, commandTexts(parser.Remaining(test.sql, commands, last, mysql.ModeNone)))
 		})
 	}
 }
@@ -304,7 +257,7 @@ func TestStatementsThatDoNotParseAreUnparsed(t *testing.T) {
 		sql    string
 		reason string
 	}{
-		{name: "Syntax", sql: "SELEKT 1", reason: "line 1 column 6 near \"SELEKT 1\" "},
+		{name: "Syntax", sql: "SELEKT 1", reason: "it does not parse"},
 		{name: "Empty", sql: " ", reason: "no statement"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -326,14 +279,19 @@ func TestCommandsAreRoutedByTheirDigest(t *testing.T) {
 		"Parenthesis":  {command: normaliser.NewParser().Parse("(SELECT 1)")[0], expected: "(select ?)"},
 		"Use":          {command: normaliser.NewParser().Parse("use shop /* tag */")[0], expected: "use `shop`"},
 		"SelectedByID": {command: normaliser.UseDatabase{Name: "shop"}, expected: "USE"},
-		"Unparsed":     {command: normaliser.NewParser().Parse("SELEKT 1 /* tag */")[0], expected: "`selekt` ?"},
+		"Unparsed":     {command: normaliser.NewParser().Parse("SELEKT 1 /* tag */")[0], expected: "statement"},
+		"Kill":         {command: normaliser.NewParser().Parse("KILL QUERY 42")[0], expected: "kill query ?"},
+		"CreateUser":   {command: normaliser.NewParser().Parse("CREATE USER 'app' IDENTIFIED BY 'secret'")[0], expected: "create user `app`@`%` identified by ?"},
+		"Outfile":      {command: normaliser.NewParser().Parse("SELECT id FROM orders INTO OUTFILE '/tmp/o'")[0], expected: "select `id` from `orders` into outfile ?"},
+		"ShowLike":     {command: normaliser.NewParser().Parse("SHOW TABLES LIKE 'ord%'")[0], expected: "show tables like ?"},
+		"TypeLength":   {command: normaliser.NewParser().Parse("CREATE TABLE t (a VARCHAR(255) COMMENT 'x')")[0], expected: "create table `t` (`a` varchar(255) comment ?)"},
 		"OnlyComment":  {command: normaliser.UnparsedQuery{SQL: "/* tag */"}, expected: "statement"},
 		"Savepoint":    {command: normaliser.NewParser().Parse("SAVEPOINT sa_1")[0], expected: "SAVEPOINT"},
 		"Release":      {command: normaliser.NewParser().Parse("RELEASE SAVEPOINT sa_1")[0], expected: "RELEASE SAVEPOINT"},
 		"RollbackTo":   {command: normaliser.NewParser().Parse("ROLLBACK TO sa_1")[0], expected: "ROLLBACK TO SAVEPOINT"},
 		"Rollback":     {command: normaliser.NewParser().Parse("ROLLBACK")[0], expected: "rollback"},
-		"CountStar":    {command: normaliser.NewParser().Parse("SELECT COUNT(*) FROM t")[0], expected: "select count (*) from `t`"},
-		"SelectList":   {command: normaliser.NewParser().Parse("SELECT 1, 2")[0], expected: "select ?, ?"},
+		"CountStar":    {command: normaliser.NewParser().Parse("SELECT COUNT(*) FROM t")[0], expected: "select count(*) from `t`"},
+		"SelectList":   {command: normaliser.NewParser().Parse("SELECT 1, 2")[0], expected: "select ?,?"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, test.expected, normaliser.CommandRoute(test.command))
@@ -341,8 +299,8 @@ func TestCommandsAreRoutedByTheirDigest(t *testing.T) {
 	}
 }
 
-// A digest keeps one space between words, but none around dots, before commas or inside parentheses.
-// Spaces and punctuation inside a quoted name are part of the name.
+// A digest keeps one space between words and around operators, but none around dots, after commas or inside
+// parentheses. Spaces and punctuation inside a quoted name are part of the name.
 func TestDigestCompactsPunctuation(t *testing.T) {
 	for name, test := range map[string]struct {
 		sql      string
@@ -350,45 +308,45 @@ func TestDigestCompactsPunctuation(t *testing.T) {
 	}{
 		"QualifiedNames": {
 			sql:      "SELECT u.id, u.name FROM users AS u WHERE u.id = 7",
-			expected: "select `u`.`id`, `u`.`name` from `users` as `u` where `u`.`id` = ?",
+			expected: "select `u`.`id`,`u`.`name` from `users` as `u` where `u`.`id` = ?",
 		},
-		"Functions": {sql: "SELECT MAX( t.id ), t.* FROM t", expected: "select max (`t`.`id`), `t`.* from `t`"},
+		"Functions": {sql: "SELECT MAX( t.id ), t.* FROM t", expected: "select max(`t`.`id`),`t`.* from `t`"},
 		"Lists":     {sql: "SELECT id FROM t WHERE id IN (1, 2, 3)", expected: "select `id` from `t` where `id` in (...)"},
-		"Nested":    {sql: "INSERT INTO t (a, b) VALUES ((1), 2)", expected: "insert into `t` (`a`, `b`) values ((?), ?)"},
+		"Nested":    {sql: "INSERT INTO t (a, b) VALUES ((1), 2)", expected: "insert into `t` (`a`,`b`) values ((?),?)"},
 		"QuotedNamesKeepTheirSpacing": {
 			sql:      "SELECT `a . b`, `c , d`, `( e )` FROM `t`",
-			expected: "select `a . b`, `c , d`, `( e )` from `t`",
+			expected: "select `a . b`,`c , d`,`( e )` from `t`",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, test.expected, normaliser.Digest(test.sql))
+			assert.Equal(t, test.expected, digest(t, test.sql))
 		})
 	}
 }
 
-// Every value is ?, but count(*) and the JSON operators keep their text. Only values in parentheses
-// fold into one ..., so a select list or LIMIT keeps one ? for each value.
+// Every value is ?, but count(*) keeps its text and the JSON operators are the functions they stand for. Only
+// IN lists and VALUES rows fold into one (...), so a select list or LIMIT keeps one ? for each value.
 func TestDigestReplacesValues(t *testing.T) {
 	for name, test := range map[string]struct {
 		sql      string
 		expected string
 	}{
-		"CountStar":       {sql: "SELECT COUNT(*) FROM t", expected: "select count (*) from `t`"},
-		"CountOne":        {sql: "SELECT COUNT(1), COUNT(2) FROM t", expected: "select count (*), count (?) from `t`"},
-		"JSONOperators":   {sql: "SELECT doc->'$.a', doc->>'$.b' FROM t", expected: "select `doc` -> ?, `doc` ->> ? from `t`"},
-		"JSONInAString":   {sql: "SELECT '->', doc->>'$.b' FROM t", expected: "select ?, `doc` ->> ? from `t`"},
-		"SelectList":      {sql: "SELECT 1, 'a', NULL", expected: "select ?, ?, ?"},
-		"Limit":           {sql: "SELECT id FROM t LIMIT 10, 20", expected: "select `id` from `t` limit ?, ?"},
-		"Arguments":       {sql: "SELECT f(1, 'a b', ?)", expected: "select `f` (...)"},
-		"Rows":            {sql: "INSERT INTO t (a, b) VALUES (1, 2), (3, 4)", expected: "insert into `t` (`a`, `b`) values (...)"},
+		"CountStar":       {sql: "SELECT COUNT(*) FROM t", expected: "select count(*) from `t`"},
+		"CountOne":        {sql: "SELECT COUNT(1), COUNT(2) FROM t", expected: "select count(*),count(?) from `t`"},
+		"JSONOperators":   {sql: "SELECT doc->'$.a', doc->>'$.b' FROM t", expected: "select json_extract(`doc`, ?),json_unquote(json_extract(`doc`, ?)) from `t`"},
+		"JSONInAString":   {sql: "SELECT '->', doc->>'$.b' FROM t", expected: "select ?,json_unquote(json_extract(`doc`, ?)) from `t`"},
+		"SelectList":      {sql: "SELECT 1, 'a', NULL", expected: "select ?,?,?"},
+		"Limit":           {sql: "SELECT id FROM t LIMIT 10, 20", expected: "select `id` from `t` limit ?,?"},
+		"Arguments":       {sql: "SELECT f(1, 'a b', ?)", expected: "select f(?, ?, ?)"},
+		"Rows":            {sql: "INSERT INTO t (a, b) VALUES (1, 2), (3, 4)", expected: "insert into `t` (`a`,`b`) values (...)"},
 		"Charsets":        {sql: "SELECT id FROM t WHERE c IN (_utf8mb4'a', _utf8mb4'b')", expected: "select `id` from `t` where `c` in (...)"},
-		"OneValue":        {sql: "SELECT id FROM t WHERE id IN (1)", expected: "select `id` from `t` where `id` in (?)"},
-		"Signs":           {sql: "SELECT a - 1, -2 FROM t WHERE b = -3", expected: "select `a` - ?, ? from `t` where `b` = ?"},
-		"Positions":       {sql: "SELECT a FROM t GROUP BY (1, 2) ORDER BY 1 LIMIT 3", expected: "select `a` from `t` group by (1, 2) order by 1 limit ?"},
-		"MarkersInValues": {sql: "SELECT 'a‹b› c', `n‹m`", expected: "select ?, `n‹m`"},
+		"OneValue":        {sql: "SELECT id FROM t WHERE id IN (1)", expected: "select `id` from `t` where `id` in (...)"},
+		"Signs":           {sql: "SELECT a - 1, -2 FROM t WHERE b = -3", expected: "select `a` - ?,? from `t` where `b` = ?"},
+		"Positions":       {sql: "SELECT a FROM t GROUP BY 1, (2) ORDER BY 1 LIMIT 3", expected: "select `a` from `t` group by 1,(?) order by 1 limit ?"},
+		"MarkersInValues": {sql: "SELECT 'a‹b› c', `n‹m`", expected: "select ?,`n‹m`"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, test.expected, normaliser.Digest(test.sql))
+			assert.Equal(t, test.expected, digest(t, test.sql))
 		})
 	}
 }
@@ -410,6 +368,16 @@ func TestConcurrentStatementsKeepTheirOwnParts(t *testing.T) {
 	for index, statement := range parsed {
 		assert.Equal(t, []string{fmt.Sprintf("SELECT %d", index)}, restored(t, []ast.StmtNode{statement}))
 	}
+}
+
+// digest is the digest of the one statement that sql holds.
+func digest(t *testing.T, sql string) string {
+	t.Helper()
+	commands := normaliser.NewParser().Parse(sql)
+	assert.Equal(t, 1, len(commands))
+	query, ok := commands[0].(normaliser.Query)
+	assert.True(t, ok)
+	return query.Digest()
 }
 
 // restored is each statement printed back from its parse tree.
