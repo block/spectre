@@ -2,6 +2,7 @@ package normaliser_test
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -156,6 +157,12 @@ func TestStatementsBeforeOneThatDoesNotParseReadApart(t *testing.T) {
 }
 
 // A script of many statements is read in one pass over its text, whatever it ends with.
+func TestManyStatementsReadWhole(t *testing.T) {
+	const count = 5000
+	commands := normaliser.NewParser().Parse(strings.Repeat("SELECT 1;\n", count) + "SELECT 2")
+	assert.Equal(t, append(slices.Repeat([]string{"SELECT 1"}, count), "SELECT 2"), commandTexts(commands))
+}
+
 func TestManyStatementsBeforeOneThatDoesNotParseReadApart(t *testing.T) {
 	const count = 5000
 	commands := normaliser.NewParser().Parse(strings.Repeat("SELECT 1;\n", count) + "SELEKT 1; SELECT 2")

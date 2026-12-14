@@ -5,6 +5,7 @@
 package normaliser
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -321,12 +322,12 @@ func statementSQL(sql string, tokens []parser.Token, start, end int) string {
 	return sql[within[0].Offset:within[len(within)-1].End]
 }
 
-// tokensWithin returns the tokens that run from start to end.
+// tokensWithin returns the tokens that run from start to end. Tokens are in text order, so the search for the
+// first is binary: a text of many statements calls it once for each.
 func tokensWithin(tokens []parser.Token, start, end int) []parser.Token {
-	first := slices.IndexFunc(tokens, func(token parser.Token) bool { return token.Offset >= start })
-	if first < 0 {
-		return nil
-	}
+	first, _ := slices.BinarySearchFunc(tokens, start, func(token parser.Token, start int) int {
+		return cmp.Compare(token.Offset, start)
+	})
 	last := first
 	for last < len(tokens) && tokens[last].End <= end {
 		last++
