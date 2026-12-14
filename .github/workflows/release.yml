@@ -127,9 +127,12 @@ jobs:
           restore-keys: build-test-${{ steps.cache-day.outputs.day }}-
       # Building every target at once runs out of memory and kills the runner.
       # Each go build already uses every CPU, so building two at a time costs little.
+      # GoReleaser would otherwise pick the highest tag on the commit, which may
+      # not be the version the tag job chose for the container images.
       - name: Publish binary release
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          GORELEASER_CURRENT_TAG: ${{ needs.tag.outputs.version }}
         run: goreleaser release --clean --fail-fast --parallelism 2
 
   # Moving the aliases waits for the whole release, so cleanup never strands them.
