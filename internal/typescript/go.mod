@@ -4,7 +4,7 @@ go 1.27.1
 
 require (
 	github.com/alecthomas/errors v0.9.1
-	github.com/microsoft/TypeScript/tsc v0.0.0-20261205001300-7141cc0b494f
+	github.com/microsoft/TypeScript/tsc v0.0.0-20261211212002-9cb19ed126c7
 )
 
 require (
