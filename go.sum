@@ -70,8 +70,8 @@ github.com/google/pprof v0.0.0-20230207041349-798e818bf904 h1:4/hN5RUoecvl+RmJRE
 github.com/google/pprof v0.0.0-20230207041349-798e818bf904/go.mod h1:uglQLonpP8qtYCYyzA+8c/9qtqgA3qsXGYqCPKARAFg=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
-github.com/grafana/sobek v0.0.0-20261125131616-0e687e3d4abf h1:KwV/NnudvhFFymCc0K4tU27GCTKTlpMBH4DXYArvkpc=
-github.com/grafana/sobek v0.0.0-20261125131616-0e687e3d4abf/go.mod h1:1DV4vy4+S+JlM9q7ULwulpzt6wvUAN6pcV7Cgs8cbFg=
+github.com/grafana/sobek v0.0.0-20261210140523-c6722e49b5a5 h1:DT0avIfHrR+QOKoagA406qRp8Q2bMu9+cxRLInfqdwE=
+github.com/grafana/sobek v0.0.0-20261210140523-c6722e49b5a5/go.mod h1:1DV4vy4+S+JlM9q7ULwulpzt6wvUAN6pcV7Cgs8cbFg=
 github.com/hexops/gotextdiff v1.0.3 h1:gitA9+qJrrTCsiCl7+kh75nPqQt1cx4ZkudSTLoUqJM=
 github.com/hexops/gotextdiff v1.0.3/go.mod h1:pSWU5MAI3yDq+fZBTazCSJysOMbxWL1BSow5/V2vxeg=
 github.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXlrwSs=

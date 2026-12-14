@@ -23,7 +23,7 @@ require (
 	github.com/go-sql-driver/mysql v1.10.2
 	github.com/gobwas/glob v1.1.0
 	github.com/google/nftables v0.3.0
-	github.com/grafana/sobek v0.0.0-20261125131616-0e687e3d4abf
+	github.com/grafana/sobek v0.0.0-20261210140523-c6722e49b5a5
 	github.com/lmittmann/tint v1.2.1
 	github.com/microsoft/TypeScript/tsc/shim/typescript v0.0.0
 	github.com/pelletier/go-toml/v2 v2.4.3
