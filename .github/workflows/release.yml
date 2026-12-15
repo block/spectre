@@ -33,10 +33,10 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       tag_created: ${{ steps.release.outputs.tag_created }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
+      - uses: cashapp/activate-hermit@v1.1.6
       - name: Create release tag
         id: release
         env:
@@ -81,17 +81,17 @@ jobs:
       contents: read # Checks out the repository.
       packages: write # Pushes the images to GitHub Container Registry.
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
+      - uses: cashapp/activate-hermit@v1.1.6
       # Reads CI's Test job cache, so the images' binaries reuse its compiled
       # packages and modules. Only CI's Test job saves it.
       - uses: $/.github/actions/build-cache
         with:
           name: test
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # ratchet:docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # ratchet:docker/setup-buildx-action@v4
+      - uses: docker/setup-qemu-action@v4.4.0
+      - uses: docker/setup-buildx-action@v4.4.1
         with:
           cache-binary: false
       - name: Log in to GitHub Container Registry
@@ -117,11 +117,11 @@ jobs:
     permissions:
       contents: write # Creates the GitHub release and uploads its binaries.
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
+      - uses: cashapp/activate-hermit@v1.1.6
       # Reads CI's Test job cache, which shares the release builds' Go flags, so
       # linux/amd64 reuses its compiled packages and every target its modules.
       - uses: $/.github/actions/build-cache
@@ -147,11 +147,11 @@ jobs:
       contents: read # Checks out the repository.
       packages: write # Moves the version aliases in GitHub Container Registry.
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # ratchet:docker/setup-buildx-action@v4
+      - uses: cashapp/activate-hermit@v1.1.6
+      - uses: docker/setup-buildx-action@v4.4.1
         with:
           cache-binary: false
       - name: Log in to GitHub Container Registry
@@ -183,9 +183,9 @@ jobs:
     env:
       VERSION: ${{ needs.tag.outputs.version }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # ratchet:docker/setup-buildx-action@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: cashapp/activate-hermit@v1.1.6
+      - uses: docker/setup-buildx-action@v4.4.1
         with:
           cache-binary: false
       - name: Delete GitHub release

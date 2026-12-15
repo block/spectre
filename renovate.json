@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "extends": ["config:recommended"],
   "postUpdateOptions": ["gomodTidyAll"],
   "prCreation": "immediate",
   "customManagers": [
@@ -26,6 +26,12 @@
       "description": "Local shim module provided by a replace directive in go.mod",
       "matchPackageNames": ["github.com/microsoft/TypeScript/tsc/shim/typescript"],
       "enabled": false
+    },
+    {
+      "description": "The lockfile verify action is released under verify/vX.Y.Z tags, alongside the CLI's vX.Y.Z tags",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["github/gh-actions-lock"],
+      "versioning": "regex:^verify/v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)$"
     },
     {
       "description": "Update the tsk binary and its linter library together",
