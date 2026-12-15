@@ -151,8 +151,8 @@ explicit test-container(version = "dev") = exec.test {
 fmt-go[go-module] = go.fmt { dir = go-module }
 lint-fmt-go[go-module] = go.fmt-l { dir = go-module }
 fmt-action-pins = exec {
-  command = "ratchet pin .github/workflows/*.yml"
-  inputs = [".github/workflows/*.yml", "bin/ratchet"]
+  command = "ratchet pin .github/workflows/*.yml .github/actions/*/action.yml"
+  inputs = [".github/workflows/*.yml", ".github/actions/*/action.yml", "bin/ratchet"]
 }
 # Files that decide which dependency versions the TypeScript shim module compiles.
 let go-module-sync-inputs = ["go.mod", "go.sum", "internal/typescript/go.mod", "internal/typescript/go.sum", "scripts/go-module-sync", "bin/go", "bin/jq"]
@@ -174,12 +174,12 @@ protected fmt-tsk = exec {
 }
 lint-proto = buf.lint {}
 lint-actions = exec {
-  command = "actionlint"
-  inputs = [".github/workflows/*.yml", "bin/actionlint"]
+  command = "jactionlint"
+  inputs = [".github/workflows/*.yml", ".github/actions/*/action.yml", ".github/jactionlint.yaml", "bin/jactionlint"]
 }
 lint-action-pins = exec {
-  command = "ratchet lint .github/workflows/*.yml"
-  inputs = [".github/workflows/*.yml", "bin/ratchet"]
+  command = "ratchet lint .github/workflows/*.yml .github/actions/*/action.yml"
+  inputs = [".github/workflows/*.yml", ".github/actions/*/action.yml", "bin/ratchet"]
 }
 lint-dockerfile = exec.test {
   command = "hadolint Dockerfile"

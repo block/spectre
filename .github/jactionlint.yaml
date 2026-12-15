@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/jdx/jactionlint/main/schema/jactionlint-config.json
+profile: pedantic
+online: true
+
+ignores:
+  - rule: cache-poisoning
+    file: .github/actions/build-cache/action.yml
+    uses: actions/cache/restore
+    reason: >-
+      Release restores CI's build cache to build faster. Only workflows on main
+      write it, so branches and pull requests cannot poison it.
+  - rule: secrets-outside-env
+    file: .github/workflows/release.yml
+    reason: The Docker Hub token stays a repository secret, used only by release jobs.

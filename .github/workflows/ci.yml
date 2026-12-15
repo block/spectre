@@ -15,96 +15,82 @@ on:
 permissions:
   contents: read
 
-env:
-  # Bit's build cache, Go's build and module caches, and tsk's lint results,
-  # at their Linux defaults.
-  BUILD_CACHE_PATHS: |
-    ~/.cache/bit
-    ~/.cache/go-build
-    ~/.cache/tsk
-    ~/go/pkg/mod
+# A new push to a pull request cancels its older runs. Other runs group by
+# commit, so every commit on main finishes and saves the build cache.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Only main saves the build cache, so every branch restores main's latest
-# entry and branches never evict it with entries nothing else reads. Keys
-# include the Sydney date and never fall back to an earlier day, so the cache
-# starts empty each day instead of accumulating old builds. The date changes
-# at midnight in Sydney, outside working hours, rather than mid-morning at
-# the UTC date change.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test:
     name: Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
-      - id: cache-day
-        run: echo "day=$(TZ=Australia/Sydney date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
         with:
-          path: ${{ env.BUILD_CACHE_PATHS }}
-          key: build-test-${{ steps.cache-day.outputs.day }}-${{ github.sha }}
-          restore-keys: build-test-${{ steps.cache-day.outputs.day }}-
+          persist-credentials: false
+      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
+      - uses: $/.github/actions/build-cache
+        with:
+          name: test
+          save: "true"
       - name: Run tests
         run: bit test
-      - if: github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/save@v6.1.0
-        with:
-          path: ${{ env.BUILD_CACHE_PATHS }}
-          key: build-test-${{ steps.cache-day.outputs.day }}-${{ github.sha }}
 
   integration:
     name: Integration
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
-      - id: cache-day
-        run: echo "day=$(TZ=Australia/Sydney date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
       # Reads the Test job's cache, which holds most of the packages these
       # tests compile. Only the Test job saves it.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
+      - uses: $/.github/actions/build-cache
         with:
-          path: ${{ env.BUILD_CACHE_PATHS }}
-          key: build-test-${{ steps.cache-day.outputs.day }}-${{ github.sha }}
-          restore-keys: build-test-${{ steps.cache-day.outputs.day }}-
+          name: test
       - name: Run integration tests
         run: bit test-integration
 
   lint:
     name: Lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
-      - id: cache-day
-        run: echo "day=$(TZ=Australia/Sydney date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
+      - uses: $/.github/actions/build-cache
         with:
-          path: ${{ env.BUILD_CACHE_PATHS }}
-          key: build-lint-${{ steps.cache-day.outputs.day }}-${{ github.sha }}
-          restore-keys: build-lint-${{ steps.cache-day.outputs.day }}-
+          name: lint
+          save: "true"
       - name: Run lint checks
+        env:
+          # jactionlint's online checks query the GitHub API.
+          GITHUB_TOKEN: ${{ github.token }}
         run: bit lint
-      - if: github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/save@v6.1.0
-        with:
-          path: ${{ env.BUILD_CACHE_PATHS }}
-          key: build-lint-${{ steps.cache-day.outputs.day }}-${{ github.sha }}
 
   container:
     name: Container
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
-      - id: cache-day
-        run: echo "day=$(TZ=Australia/Sydney date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
       # Reads the Test job's cache, so building the image's binaries reuses its
       # compiled Go packages. Only the Test job saves it.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
+      - uses: $/.github/actions/build-cache
         with:
-          path: ${{ env.BUILD_CACHE_PATHS }}
-          key: build-test-${{ steps.cache-day.outputs.day }}-${{ github.sha }}
-          restore-keys: build-test-${{ steps.cache-day.outputs.day }}-
+          name: test
       - name: Build and test container
         run: bit test-container
