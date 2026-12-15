@@ -39,13 +39,13 @@ runs:
         } >> "$GITHUB_OUTPUT"
     # actions/cache saves in a post step at the end of the job, only if it succeeded.
     - if: ${{ inputs.save == 'true' && github.ref == 'refs/heads/main' }}
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache@v6.1.0
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.cache.outputs.paths }}
         key: ${{ steps.cache.outputs.key }}
         restore-keys: ${{ steps.cache.outputs.restore-key }}
     - if: ${{ inputs.save != 'true' || github.ref != 'refs/heads/main' }}
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.cache.outputs.paths }}
         key: ${{ steps.cache.outputs.key }}
