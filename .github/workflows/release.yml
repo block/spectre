@@ -75,7 +75,7 @@ jobs:
       - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
       # Reads CI's Test job cache, so the images' binaries reuse its compiled
       # packages and modules. Only CI's Test job saves it.
-      - uses: ./.github/actions/build-cache
+      - uses: $/.github/actions/build-cache
         with:
           name: test
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # ratchet:docker/setup-qemu-action@v4
@@ -105,7 +105,7 @@ jobs:
       - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
       # Reads CI's Test job cache, which shares the release builds' Go flags, so
       # linux/amd64 reuses its compiled packages and every target its modules.
-      - uses: ./.github/actions/build-cache
+      - uses: $/.github/actions/build-cache
         with:
           name: test
       # Building every target at once runs out of memory and kills the runner.
