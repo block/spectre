@@ -1,0 +1,50 @@
+name: Build cache
+description: Restore the day's build cache from main, and save it when a saving job on main succeeds.
+
+# Only main saves, so every branch restores main's latest entry and branches
+# never evict it with entries nothing else reads. Keys include the Sydney date
+# and never fall back to an earlier day, so the cache starts empty each day
+# instead of accumulating old builds. The date changes at midnight in Sydney,
+# outside working hours, rather than mid-morning at the UTC date change.
+inputs:
+  name:
+    description: Which cache to use, such as test or lint.
+    required: true
+  save:
+    description: Save the cache when the job succeeds on main. Give each cache only one saving job.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    # Bit's build cache, Go's build and module caches, and tsk's lint results,
+    # at their Linux defaults.
+    - id: cache
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+      run: |
+        day=$(TZ=Australia/Sydney date +%Y-%m-%d)
+        {
+          echo "key=build-$NAME-$day-$GITHUB_SHA"
+          echo "restore-key=build-$NAME-$day-"
+          echo "paths<<EOF"
+          echo "~/.cache/bit"
+          echo "~/.cache/go-build"
+          echo "~/.cache/tsk"
+          echo "~/go/pkg/mod"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+    # actions/cache saves in a post step at the end of the job, only if it succeeded.
+    - if: inputs.save == 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache@v6.1.0
+      with:
+        path: ${{ steps.cache.outputs.paths }}
+        key: ${{ steps.cache.outputs.key }}
+        restore-keys: ${{ steps.cache.outputs.restore-key }}
+    - if: inputs.save != 'true' || github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
+      with:
+        path: ${{ steps.cache.outputs.paths }}
+        key: ${{ steps.cache.outputs.key }}
+        restore-keys: ${{ steps.cache.outputs.restore-key }}
