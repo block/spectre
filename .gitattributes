@@ -3,3 +3,4 @@
 *_test.go linguist-generated=true
 *.test.sh linguist-generated=true
 **/testdata/** linguist-generated=true
+.github/workflows/actions.lock linguist-generated=true linguist-language=YAML
