@@ -18,7 +18,7 @@ runs:
   using: composite
   steps:
     # Bit's build cache, Go's build and module caches, and tsk's lint results,
-    # at their Linux defaults.
+    # at their Linux defaults. actions/cache expands the literal `~` itself.
     - id: cache
       shell: bash
       env:
@@ -28,21 +28,23 @@ runs:
         {
           echo "key=build-$NAME-$day-$GITHUB_SHA"
           echo "restore-key=build-$NAME-$day-"
-          echo "paths<<EOF"
-          echo "~/.cache/bit"
-          echo "~/.cache/go-build"
-          echo "~/.cache/tsk"
-          echo "~/go/pkg/mod"
-          echo "EOF"
+          cat <<'EOF'
+        paths<<PATHS
+        ~/.cache/bit
+        ~/.cache/go-build
+        ~/.cache/tsk
+        ~/go/pkg/mod
+        PATHS
+        EOF
         } >> "$GITHUB_OUTPUT"
     # actions/cache saves in a post step at the end of the job, only if it succeeded.
-    - if: inputs.save == 'true' && github.ref == 'refs/heads/main'
+    - if: ${{ inputs.save == 'true' && github.ref == 'refs/heads/main' }}
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache@v6.1.0
       with:
         path: ${{ steps.cache.outputs.paths }}
         key: ${{ steps.cache.outputs.key }}
         restore-keys: ${{ steps.cache.outputs.restore-key }}
-    - if: inputs.save != 'true' || github.ref != 'refs/heads/main'
+    - if: ${{ inputs.save != 'true' || github.ref != 'refs/heads/main' }}
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
       with:
         path: ${{ steps.cache.outputs.paths }}

@@ -174,8 +174,8 @@ protected fmt-tsk = exec {
 }
 lint-proto = buf.lint {}
 lint-actions = exec {
-  command = "actionlint"
-  inputs = [".github/workflows/*.yml", ".github/actions/*/action.yml", ".github/actionlint.yaml", "bin/actionlint"]
+  command = "jactionlint"
+  inputs = [".github/workflows/*.yml", ".github/actions/*/action.yml", ".github/jactionlint.yaml", "bin/jactionlint"]
 }
 lint-action-pins = exec {
   command = "ratchet lint .github/workflows/*.yml .github/actions/*/action.yml"

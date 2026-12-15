@@ -14,14 +14,20 @@ concurrency:
   group: release-${{ github.sha }}
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  packages: write
+# Each job grants only the permissions it uses.
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   tag:
     name: Tag release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # Pushes the release tag.
     outputs:
       should_release: ${{ steps.release.outputs.should_release }}
       version: ${{ steps.release.outputs.version }}
@@ -68,10 +74,16 @@ jobs:
   containers:
     name: Publish container images
     needs: tag
-    if: needs.tag.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
+    if: ${{ needs.tag.outputs.should_release == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read # Checks out the repository.
+      packages: write # Pushes the images to GitHub Container Registry.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
       # Reads CI's Test job cache, so the images' binaries reuse its compiled
       # packages and modules. Only CI's Test job saves it.
@@ -80,10 +92,13 @@ jobs:
           name: test
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # ratchet:docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # ratchet:docker/setup-buildx-action@v4
+        with:
+          cache-binary: false
       - name: Log in to GitHub Container Registry
         env:
+          GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ github.token }}
-        run: echo "$GHCR_TOKEN" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+        run: echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
       - name: Log in to Docker Hub
         env:
           DOCKER_HUB_PUSH_TOKEN: ${{ secrets.DOCKER_HUB_PUSH_TOKEN }}
@@ -96,12 +111,16 @@ jobs:
   binaries:
     name: Publish binary release
     needs: tag
-    if: needs.tag.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
+    if: ${{ needs.tag.outputs.should_release == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: write # Creates the GitHub release and uploads its binaries.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
       # Reads CI's Test job cache, which shares the release builds' Go flags, so
       # linux/amd64 reuses its compiled packages and every target its modules.
@@ -122,15 +141,24 @@ jobs:
   promote:
     name: Promote container images
     needs: [tag, containers, binaries]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # Checks out the repository.
+      packages: write # Moves the version aliases in GitHub Container Registry.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # ratchet:docker/setup-buildx-action@v4
+        with:
+          cache-binary: false
       - name: Log in to GitHub Container Registry
         env:
+          GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ github.token }}
-        run: echo "$GHCR_TOKEN" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+        run: echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
       - name: Log in to Docker Hub
         env:
           DOCKER_HUB_PUSH_TOKEN: ${{ secrets.DOCKER_HUB_PUSH_TOKEN }}
@@ -145,15 +173,21 @@ jobs:
     name: Delete incomplete release
     needs: [tag, containers, binaries]
     if: >-
-      always() && needs.tag.outputs.should_release == 'true' &&
-      (needs.containers.result != 'success' || needs.binaries.result != 'success')
-    runs-on: ubuntu-latest
+      ${{ always() && needs.tag.outputs.should_release == 'true' &&
+      (needs.containers.result != 'success' || needs.binaries.result != 'success') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # Deletes the GitHub release and the release tag.
+      packages: write # Deletes the images from GitHub Container Registry.
     env:
       VERSION: ${{ needs.tag.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
       - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # ratchet:cashapp/activate-hermit@v1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # ratchet:docker/setup-buildx-action@v4
+        with:
+          cache-binary: false
       - name: Delete GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -162,7 +196,7 @@ jobs:
             gh release delete "$VERSION" --yes
           fi
       - name: Delete container images
-        if: always()
+        if: ${{ always() }}
         env:
           GH_TOKEN: ${{ github.token }}
           DOCKER_HUB_USERNAME: blockossreleases
@@ -171,5 +205,5 @@ jobs:
       # Deleting the tag lets the next run release the same version again.
       # A tag pushed by hand is kept so the release can be retried.
       - name: Delete release tag
-        if: always() && needs.tag.outputs.tag_created == 'true'
+        if: ${{ always() && needs.tag.outputs.tag_created == 'true' }}
         run: git push --delete origin "refs/tags/$VERSION"
