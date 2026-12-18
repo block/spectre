@@ -14,10 +14,10 @@ import (
 
 	"github.com/alecthomas/errors"
 	"github.com/alecthomas/kong"
-	kongtoml "github.com/alecthomas/kong-toml"
 
 	"github.com/block/spectre/internal"
 	"github.com/block/spectre/internal/cli"
+	"github.com/block/spectre/internal/configfile"
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/protocols"
 	eventprotocol "github.com/block/spectre/internal/protocols/event"
@@ -150,7 +150,7 @@ func newParser(command *cli.CommandLine, options ...Option) (*kong.Kong, error) 
 	}
 	kongOptions := append([]kong.Option{
 		kong.Vars{"version": internal.Version, "template_repo": "", "server_url": "", collectorServersVar: localServerURL},
-		kong.Configuration(kongtoml.Loader),
+		kong.Configuration(configfile.Loader(os.LookupEnv)), //nolint:forbidigo // The config file names environment variables, as Kong's envars do.
 		kong.DefaultEnvars("SPECTRE"),
 	}, registered.kongOptions...)
 	parser, err := kong.New(command, kongOptions...)

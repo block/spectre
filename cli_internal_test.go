@@ -261,9 +261,10 @@ policy = "pair"
 protocol = "mysql"
 reference = "unix:/sockets/mysql-reference.sock"
 candidate = "unix:/sockets/mysql-candidate.sock"
-target = "db.example:3306"
+target = "${DB_TARGET}"
 `, scripts, schema, descriptors)), 0o600)
 	assert.NoError(t, err)
+	t.Setenv("DB_TARGET", "db.example:3306")
 	command := newCommandLine(t)
 	parser, err := newParser(command)
 	assert.NoError(t, err)
