@@ -32,7 +32,7 @@ func environment(vars map[string]string) configfile.Lookup {
 }
 
 func TestLoaderExpandsEnvironmentVariables(t *testing.T) {
-	vars := map[string]string{"DB": "db.example:3306", "REGION": "us-west-2", "EMPTY": "", "QUOTED": `a "b" \c`}
+	vars := map[string]string{"DB": "db.example:3306", "REGION": "us-west-2", "EMPTY": "", "QUOTED": `a "b" \c`, "PRICE": "$DB"}
 	for name, test := range map[string]struct {
 		config   string
 		expected command
@@ -46,6 +46,10 @@ func TestLoaderExpandsEnvironmentVariables(t *testing.T) {
 			config:   `target = "db-${REGION}.example:${EMPTY}3306"`,
 			expected: command{Target: "db-us-west-2.example:3306"},
 		},
+		"ValueWithADollar": {
+			config:   "target = \"${PRICE}\"\n[socket.db]\ntarget = \"${PRICE}\"",
+			expected: command{Target: "$DB", Socket: map[string]socket{"db": {Target: "$DB"}}},
+		},
 		"Quoted": {
 			config:   `target = "${QUOTED}"`,
 			expected: command{Target: `a "b" \c`},
@@ -54,9 +58,9 @@ func TestLoaderExpandsEnvironmentVariables(t *testing.T) {
 			config:   "hosts = [\"${REGION}\", \"other\"]\nretries = 3\n[socket.db]\ntarget = \"${DB}\"",
 			expected: command{Hosts: []string{"us-west-2", "other"}, Retries: 3, Socket: map[string]socket{"db": {Target: "db.example:3306"}}},
 		},
-		"NotAReference": {
-			config:   `target = "$DB ${1} ${"`,
-			expected: command{Target: "$DB ${1} ${"},
+		"WithoutBraces": {
+			config:   `target = "$DB"`,
+			expected: command{Target: "db.example:3306"},
 		},
 		"MultilineAndLiteral": {
 			config:   "hosts = ['${REGION}', \"\"\"\n${DB}\"\"\"]\n",
@@ -68,7 +72,7 @@ func TestLoaderExpandsEnvironmentVariables(t *testing.T) {
 		},
 		"Invalid": {
 			config: "target = \"${DB}\"\nhosts = [",
-			err:    "spectre.toml: 2:9: array is incomplete",
+			err:    "spectre.toml: 2:9: toml: array is incomplete",
 		},
 		"Unset": {
 			config: `target = "${MISSING}"`,

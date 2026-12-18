@@ -75,9 +75,10 @@ reference = "unix:/sockets/egress-reference.sock"
 candidate = "unix:/sockets/egress-candidate.sock"
 ```
 
-A string value in the file may name an environment variable as `${NAME}`, which
-is replaced with its value, so one file serves every environment. Naming a
-variable that is not set is an error, and `$NAME` without braces is left as it is:
+A string value in the file may name an environment variable as `${NAME}` or
+`$NAME`, which is replaced with its value, so one file serves every environment.
+Naming a variable that is not set is an error. A value that needs a literal `$`
+before a name takes it from a variable, as values are expanded only once:
 
 ```toml
 [socket.db]
