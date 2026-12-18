@@ -4,21 +4,15 @@ import (
 	"context"
 
 	"github.com/alecthomas/errors"
+	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/httpservice"
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/protocols"
 )
 
-// The listener names, which Provider.Listens and server.Serve agree on.
-const (
-	// IngressListener receives client traffic.
-	IngressListener = "ingress"
-	// ReferenceEgressListener receives the reference's dependency calls.
-	ReferenceEgressListener = "reference-egress"
-	// CandidateEgressListener receives the candidate's dependency calls.
-	CandidateEgressListener = "candidate-egress"
-)
+// IngressListener receives client traffic. Provider.Listens and server.Serve agree on its name.
+const IngressListener = "ingress"
 
 const (
 	// The log subsystems of the two proxies.
@@ -26,37 +20,65 @@ const (
 	egressSubsystem  = "egress"
 )
 
-// server serves ingress and egress together, and stops both when either stops.
+// pairedEgress is egress on the paired socket whose listeners it serves, with its backend transport.
+type pairedEgress struct {
+	egress    *Egress
+	socket    string
+	transport *httpservice.Transport
+}
+
+// server serves ingress and any egress together, and stops both when either stops.
 // Ingress stays unready until both backends accept, so no mirrored traffic starts early.
 type server struct {
-	ingress    *Ingress
-	egress     *Egress
-	transports []*httpservice.Transport
+	ingress          *Ingress
+	ingressTransport *httpservice.Transport
+	egress           Option[pairedEgress]
 }
 
-// newServer serves ingress and egress, and closes the idle connections of transports once they stop.
-func newServer(ingress *Ingress, egress *Egress, transports ...*httpservice.Transport) *server {
-	return &server{ingress: ingress, egress: egress, transports: transports}
+// newServer serves ingress and egress, and closes the idle connections of their transports once they stop.
+func newServer(ingress *Ingress, ingressTransport *httpservice.Transport, egress Option[pairedEgress]) *server {
+	return &server{ingress: ingress, ingressTransport: ingressTransport, egress: egress}
 }
 
-// Serve runs both proxies until ctx is done or one fails, then stops the other.
+// Serve runs the proxies until ctx is done or one fails, then stops the other.
 func (s *server) Serve(ctx context.Context, listeners protocols.Listeners) error {
-	defer func() {
-		for _, transport := range s.transports {
-			transport.CloseIdleConnections()
+	defer s.closeIdleConnections()
+	ingress := listeners.Streams[IngressListener]
+	if ingress == nil {
+		return errors.New("HTTP ingress listener is not open")
+	}
+	serves := []func(ctx context.Context) error{
+		func(ctx context.Context) error {
+			return s.ingress.Serve(logger.WithSubsystem(ctx, ingressSubsystem), ingress)
+		},
+	}
+	if paired, ok := s.egress.Get(); ok {
+		reference := listeners.Streams[protocols.ReferenceListener(paired.socket)]
+		candidate := listeners.Streams[protocols.CandidateListener(paired.socket)]
+		if reference == nil || candidate == nil {
+			return errors.Errorf("HTTP egress listeners of socket %s are not open", paired.socket)
 		}
-	}()
-	streams := listeners.Streams
-	ingress, reference, candidate := streams[IngressListener], streams[ReferenceEgressListener], streams[CandidateEgressListener]
-	if ingress == nil || reference == nil || candidate == nil {
-		return errors.New("HTTP listeners are not open")
+		serves = append(serves, func(ctx context.Context) error {
+			return paired.egress.Serve(logger.WithSubsystem(ctx, egressSubsystem), reference, candidate)
+		})
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	results := make(chan error, 2)
-	go func() { results <- s.egress.Serve(logger.WithSubsystem(ctx, egressSubsystem), reference, candidate) }()
-	go func() { results <- s.ingress.Serve(logger.WithSubsystem(ctx, ingressSubsystem), ingress) }()
-	first := <-results
+	results := make(chan error, len(serves))
+	for _, serve := range serves {
+		go func() { results <- serve(ctx) }()
+	}
+	errs := []error{<-results}
 	cancel()
-	return errors.Join(first, <-results)
+	for range len(serves) - 1 {
+		errs = append(errs, <-results)
+	}
+	return errors.Join(errs...)
+}
+
+func (s *server) closeIdleConnections() {
+	s.ingressTransport.CloseIdleConnections()
+	if paired, ok := s.egress.Get(); ok {
+		paired.transport.CloseIdleConnections()
+	}
 }

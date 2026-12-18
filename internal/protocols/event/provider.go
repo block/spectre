@@ -70,6 +70,11 @@ func (p *Provider) Scripts() javascript.Binding {
 	return p.binding
 }
 
+// Policies is empty, as the provider serves no sockets.
+func (p *Provider) Policies() []protocols.Policy {
+	return nil
+}
+
 // Listens names the reference and candidate listeners, when events are served.
 func (p *Provider) Listens(config Config) []protocols.Listen {
 	if !config.Enabled() {

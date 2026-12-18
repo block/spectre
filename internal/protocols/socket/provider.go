@@ -2,8 +2,6 @@ package socket
 
 import (
 	"context"
-	"maps"
-	"slices"
 
 	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/model"
@@ -42,16 +40,17 @@ func (p *Provider) Scripts() javascript.Binding {
 	return p.binding
 }
 
-// Listens names a stream listener after each socket, in name order.
-func (p *Provider) Listens(config Config) []protocols.Listen { //nolint:narrowdeps // Provider's signature.
-	listens := make([]protocols.Listen, 0, len(config.Sockets))
-	for _, name := range slices.Sorted(maps.Keys(config.Sockets)) {
-		listens = append(listens, protocols.Listen{Name: name, Address: config.Sockets[name].Listen, Transport: protocols.Stream})
-	}
-	return listens
+// Policies are forward and discard.
+func (p *Provider) Policies() []protocols.Policy {
+	return []protocols.Policy{protocols.Forward, protocols.Discard}
 }
 
-// New builds the server of the candidate's sockets.
-func (p *Provider) New(_ context.Context, config Config, _ protocols.Runtime) (protocols.Server, error) {
-	return newServer(config), nil
+// Listens is empty, as the registry names the sockets' listeners.
+func (p *Provider) Listens(Config) []protocols.Listen {
+	return nil
+}
+
+// New builds the server of the candidate's forwarded and discarded sockets.
+func (p *Provider) New(_ context.Context, _ Config, runtime protocols.Runtime) (protocols.Server, error) { //nolint:narrowdeps // Provider's signature.
+	return newServer(runtime.Sockets), nil
 }

@@ -71,7 +71,7 @@ type Server struct {
 
 // New returns a MySQL proxy that pairs the units of statements on the egress side, as the replacements
 // that scripts declared through the handle say. The mirror owns the side's candidates and engine.
-func New(config Config, handle scripted.Handle, runtime protocols.Runtime, side protocols.Side) (*Server, error) {
+func New(config Config, handle scripted.Handle, runtime protocols.Runtime) (*Server, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
@@ -81,6 +81,10 @@ func New(config Config, handle scripted.Handle, runtime protocols.Runtime, side 
 	upstreamTLS, err := upstreamTLS(config.UpstreamCA)
 	if err != nil {
 		return nil, err
+	}
+	side, hasEgress := runtime.Egress.Get()
+	if !hasEgress {
+		return nil, errors.New("MySQL needs an egress side")
 	}
 	if runtime.Scripts == nil || runtime.Schema == nil || side.Candidates == nil || side.Health == nil {
 		return nil, errors.New("scripts, schema, candidates and health are required")

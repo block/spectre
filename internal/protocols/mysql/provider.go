@@ -52,6 +52,11 @@ func (p *Provider) Scripts() javascript.Binding {
 	return p.binding
 }
 
+// Policies is empty, as the provider serves no sockets.
+func (p *Provider) Policies() []protocols.Policy {
+	return nil
+}
+
 // Listens names the reference and candidate listeners, when MySQL is proxied.
 func (p *Provider) Listens(config Config) []protocols.Listen {
 	if !config.Enabled() {
@@ -73,7 +78,7 @@ func (p *Provider) New(_ context.Context, config Config, runtime protocols.Runti
 	if !config.Enabled() {
 		return newIdle(side.Health), nil
 	}
-	server, err := New(config, p.handle, runtime, side)
+	server, err := New(config, p.handle, runtime)
 	if err != nil {
 		return nil, errors.Wrap(err, "configure MySQL")
 	}

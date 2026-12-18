@@ -55,6 +55,11 @@ func (p *fakeProvider) Kinds() []state.Kind {
 
 func (p *fakeProvider) Scripts() javascript.Binding { return p.binding }
 
+// Policies is empty, as the provider serves no sockets.
+func (p *fakeProvider) Policies() []protocols.Policy {
+	return nil
+}
+
 func (p *fakeProvider) Listens(fakeConfig) []protocols.Listen {
 	listens := make([]protocols.Listen, 0, len(p.addresses))
 	for i, address := range p.addresses {

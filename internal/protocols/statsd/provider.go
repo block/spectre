@@ -56,6 +56,11 @@ func (p *Provider) Scripts() javascript.Binding {
 	return p.binding
 }
 
+// Policies is empty, as the provider serves no sockets.
+func (p *Provider) Policies() []protocols.Policy {
+	return nil
+}
+
 // Listens names the datagram listeners that config sets.
 func (p *Provider) Listens(config Config) []protocols.Listen { //nolint:narrowdeps // Provider's signature.
 	listens := []protocols.Listen{}
@@ -69,6 +74,8 @@ func (p *Provider) Listens(config Config) []protocols.Listen { //nolint:narrowde
 }
 
 // New builds the relay on the egress side, comparing the sides' metrics when scripts declare StatsD rules.
+//
+//nolint:narrowdeps // Provider's signature.
 func (p *Provider) New(ctx context.Context, config Config, runtime protocols.Runtime) (protocols.Server, error) {
 	ctx = logger.WithSubsystem(ctx, subsystem)
 	side, hasEgress := runtime.Egress.Get()

@@ -16,30 +16,32 @@ import (
 
 // server relays the candidate's forwarded sockets and answers its discarded ones.
 type server struct {
-	config Config
+	sockets map[string]protocols.Socket
 }
 
-func newServer(config Config) *server {
-	return &server{config: config}
+func newServer(sockets map[string]protocols.Socket) *server {
+	return &server{sockets: sockets}
 }
 
 // Serve serves every socket until ctx ends or one fails, which stops the others.
 // With no sockets, it waits for ctx.
 func (s *server) Serve(ctx context.Context, listeners protocols.Listeners) error {
 	ctx = logger.WithSubsystem(ctx, subsystem)
-	if len(s.config.Sockets) == 0 {
+	if len(s.sockets) == 0 {
 		<-ctx.Done()
 		return nil
 	}
 	group, ctx := errgroup.WithContext(ctx)
 	discarded := []httpservice.Binding{}
-	for name, socket := range s.config.Sockets {
-		listener := listeners.Streams[name]
+	for name, socket := range s.sockets {
+		listener := listeners.Streams[protocols.CandidateListener(name)]
 		switch socket.Policy {
-		case Forward:
+		case protocols.Forward:
 			group.Go(func() error { return forward(ctx, name, listener, netaddr.ParseListen(socket.Target)) })
-		case Discard:
+		case protocols.Discard:
 			discarded = append(discarded, httpservice.NewBinding(listener, http.HandlerFunc(discard)))
+		case protocols.Pair:
+			return errors.Errorf("socket %s is paired, which the socket provider does not serve", name)
 		}
 	}
 	if len(discarded) > 0 {

@@ -82,7 +82,7 @@ func NewIngress(
 	ctx context.Context,
 	config IngressConfig,
 	handle script.Handle,
-	runtime protocols.Runtime,
+	scripts *comparison.Scripts,
 	side protocols.Side,
 	transport nethttp.RoundTripper,
 	loader Option[DescriptorLoader],
@@ -93,7 +93,7 @@ func NewIngress(
 	if transport == nil {
 		return nil, errors.New("transport is required")
 	}
-	if runtime.Scripts == nil || side.Spools == nil || side.Candidates == nil || side.Quarantiner == nil || side.Health == nil {
+	if scripts == nil || side.Spools == nil || side.Candidates == nil || side.Quarantiner == nil || side.Health == nil {
 		return nil, errors.New("scripts, spools, candidates, quarantiner and health are required")
 	}
 	if config.Reflection && !loader.Ok() {
@@ -119,7 +119,7 @@ func NewIngress(
 	if err != nil {
 		return nil, errors.Wrap(err, "route migration state")
 	}
-	routes, err := route.NewMatcher(runtime.Scripts.Endpoints(), handle.Declared(runtime.Scripts.Program()).Rules)
+	routes, err := route.NewMatcher(scripts.Endpoints(), handle.Declared(scripts.Program()).Rules)
 	if err != nil {
 		return nil, errors.Wrap(err, "configure response comparison")
 	}
@@ -133,7 +133,7 @@ func NewIngress(
 		reference:        newPoint(side.Reference, side.Spools, responseLimit, true, false),
 		candidate:        newPoint(side.Candidate, side.Spools, responseLimit, false, false),
 		config:           config,
-		scripts:          runtime.Scripts,
+		scripts:          scripts,
 		handle:           handle,
 		routes:           routes,
 		spools:           side.Spools,

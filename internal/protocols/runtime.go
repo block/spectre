@@ -18,6 +18,8 @@ import (
 type Runtime struct {
 	Schema  *schema.Schema
 	Scripts *comparison.Scripts
+	// Sockets are the sockets whose policies the provider serves, by name.
+	Sockets map[string]Socket
 	// Ingress and Egress are present for each direction that the provider's Kinds name.
 	Ingress Option[Side]
 	Egress  Option[Side]

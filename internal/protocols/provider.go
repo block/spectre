@@ -29,7 +29,11 @@ type Provider[C Config] interface {
 	Kinds() []state.Kind
 	// Scripts is the protocol's part of the spectre script module.
 	Scripts() javascript.Binding
-	// Listens names the listeners the server serves, with their addresses from config.
+	// Policies names the socket policies the provider serves. The registry opens the
+	// listeners of the sockets with them, and gives the provider those sockets.
+	Policies() []Policy
+	// Listens names the listeners the server serves, with their addresses from config,
+	// besides those of its sockets.
 	Listens(config C) []Listen
 	// New builds the protocol's proxies. An error fails startup before anything serves.
 	New(ctx context.Context, config C, runtime Runtime) (Server, error)

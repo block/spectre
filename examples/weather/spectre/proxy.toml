@@ -1,0 +1,9 @@
+# Sockets of the local weather example. Paths are relative to the repository root.
+
+[socket.egress]
+policy = "pair"
+reference = "unix:dist/sockets/egress-reference.sock"
+candidate = "unix:dist/sockets/egress-candidate.sock"
+
+[socket.egress.destination]
+"forecasts.example" = "http://127.0.0.1:50053"

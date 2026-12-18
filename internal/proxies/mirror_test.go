@@ -2,6 +2,7 @@ package proxies_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -47,12 +48,12 @@ func TestProxyMirrorsServicesThatRunElsewhere(t *testing.T) {
 	registry := protocols.NewRegistry()
 	assert.NoError(t, registry.Register(httpprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(statsdprotocol.NewProvider()))
-	protocolstest.Configure(t, registry.Plugins(),
+	configFile := fmt.Sprintf("[socket.egress]\npolicy = \"pair\"\nreference = %q\ncandidate = %q\n",
+		"unix:"+socket("egress-reference.sock"), "unix:"+socket("egress-candidate.sock"))
+	protocolstest.ConfigureFile(t, registry.Plugins(), configFile,
 		"--listen=unix:"+socket("ingress.sock"),
 		"--reference-url="+reference.URL,
 		"--candidate-url="+candidate.URL,
-		"--reference-egress-listen=unix:"+socket("egress-reference.sock"),
-		"--candidate-egress-listen=unix:"+socket("egress-candidate.sock"),
 		"--no-reflection",
 		"--statsd-reference-listen=unix:"+socket("statsd-reference.sock"),
 		"--statsd-candidate-listen=unix:"+socket("statsd-candidate.sock"),

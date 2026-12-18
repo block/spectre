@@ -34,8 +34,11 @@ type fakeProvider struct {
 	directions []model.Direction
 	// kindProtocol is the protocol its kinds name, when it is not the provider's own.
 	kindProtocol model.Protocol
-	// built receives the config of each server that New builds.
-	built []fakeConfig
+	// policies are the socket policies it serves.
+	policies []protocols.Policy
+	// built receives the config of each server that New builds, and runtimes its runtime.
+	built    []fakeConfig
+	runtimes []protocols.Runtime
 }
 
 func newFakeProvider(protocol model.Protocol, directions ...model.Direction) *fakeProvider {
@@ -58,12 +61,15 @@ func (p *fakeProvider) Kinds() []state.Kind {
 
 func (p *fakeProvider) Scripts() javascript.Binding { return javascripttest.Binding() }
 
+func (p *fakeProvider) Policies() []protocols.Policy { return p.policies }
+
 func (p *fakeProvider) Listens(config fakeConfig) []protocols.Listen {
 	return []protocols.Listen{{Name: "main", Address: config.Address, Transport: protocols.Stream}}
 }
 
-func (p *fakeProvider) New(_ context.Context, config fakeConfig, _ protocols.Runtime) (protocols.Server, error) {
+func (p *fakeProvider) New(_ context.Context, config fakeConfig, runtime protocols.Runtime) (protocols.Server, error) {
 	p.built = append(p.built, config)
+	p.runtimes = append(p.runtimes, runtime)
 	return fakeServer{}, nil
 }
 
@@ -106,6 +112,13 @@ func TestRegister(t *testing.T) {
 			providers: []*fakeProvider{{protocol: "alpha", directions: []model.Direction{model.Egress}, kindProtocol: "beta"}},
 			err:       "provider of protocol alpha defines egress[beta], which has another protocol",
 		},
+		"PolicyServedTwice": {
+			providers: []*fakeProvider{
+				{protocol: "alpha", policies: []protocols.Policy{protocols.Forward}},
+				{protocol: "beta", policies: []protocols.Policy{protocols.Discard, protocols.Forward}},
+			},
+			err: "socket policy forward is served by both alpha and beta",
+		},
 		"DirectionDefinedTwice": {
 			providers: []*fakeProvider{newFakeProvider("alpha", model.Egress, model.Egress)},
 			err:       "egress[alpha] is defined more than once",
@@ -133,7 +146,7 @@ func TestRegistryKeepsRegistrationOrder(t *testing.T) {
 	assert.NoError(t, registerAll(registry, newFakeProvider("beta"), newFakeProvider("alpha")))
 
 	assert.Equal(t, []model.Protocol{"beta", "alpha"}, registry.Protocols())
-	assert.Equal(t, 2, len(registry.Plugins()))
+	assert.Equal(t, 3, len(registry.Plugins()), "one plugin per provider, and one for the sockets")
 	assert.Equal(t, 2, len(registry.Bindings()))
 }
 

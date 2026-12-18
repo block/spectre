@@ -2,6 +2,9 @@ package http
 
 import (
 	"context"
+	"maps"
+	"slices"
+	"strings"
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
@@ -62,38 +65,65 @@ func (p *Provider) Scripts() javascript.Binding {
 	return p.binding
 }
 
-// Listens names the ingress listener and the two egress listeners.
-func (p *Provider) Listens(config Config) []protocols.Listen {
-	return []protocols.Listen{
-		{Name: IngressListener, Address: config.Listen, Transport: protocols.Stream},
-		{Name: ReferenceEgressListener, Address: config.ReferenceEgressListen, Transport: protocols.Stream},
-		{Name: CandidateEgressListener, Address: config.CandidateEgressListen, Transport: protocols.Stream},
-	}
+// Policies is pair: HTTP egress pairs the candidate's calls on a socket with the reference's.
+func (p *Provider) Policies() []protocols.Policy {
+	return []protocols.Policy{protocols.Pair}
 }
 
-// New builds ingress and egress on the shared sides. Each has a backend transport of its own.
+// Listens names the ingress listener. The registry names those of the paired socket.
+func (p *Provider) Listens(config Config) []protocols.Listen { //nolint:narrowdeps // Provider's signature.
+	return []protocols.Listen{{Name: IngressListener, Address: config.Listen, Transport: protocols.Stream}}
+}
+
+// New builds ingress, and egress on the paired socket, on the shared sides. Each has a
+// backend transport of its own.
 //
 //nolint:narrowdeps // Provider[Config] fixes the signature.
 func (p *Provider) New(ctx context.Context, config Config, runtime protocols.Runtime) (protocols.Server, error) {
 	ingressSide, hasIngress := runtime.Ingress.Get()
-	egressSide, hasEgress := runtime.Egress.Get()
-	if !hasIngress || !hasEgress {
+	if !hasIngress || !runtime.Egress.Ok() {
 		return nil, errors.New("HTTP needs an ingress side and an egress side")
 	}
-	egressConfig, ingressConfig := config.egressConfig(), config.ingressConfig()
-	egressTransport := httpservice.NewTransport(egressConfig.TransportConfig)
-	egress, err := NewEgress(logger.WithSubsystem(ctx, egressSubsystem), egressConfig, p.handle, runtime, egressSide, egressTransport)
+	egress, err := p.newEgress(ctx, config, runtime)
 	if err != nil {
-		egressTransport.CloseIdleConnections()
-		return nil, errors.Wrap(err, "configure egress")
+		return nil, err
 	}
+	ingressConfig := config.ingressConfig()
 	ingressTransport := httpservice.NewTransport(ingressConfig.TransportConfig)
 	loader := Some[DescriptorLoader](descriptors.NewReflectionLoader())
-	ingress, err := NewIngress(logger.WithSubsystem(ctx, ingressSubsystem), ingressConfig, p.handle, runtime, ingressSide, ingressTransport, loader)
+	ingress, err := NewIngress(logger.WithSubsystem(ctx, ingressSubsystem), ingressConfig, p.handle, runtime.Scripts, ingressSide, ingressTransport, loader)
 	if err != nil {
-		egressTransport.CloseIdleConnections()
 		ingressTransport.CloseIdleConnections()
+		if paired, ok := egress.Get(); ok {
+			paired.transport.CloseIdleConnections()
+		}
 		return nil, errors.Wrap(err, "configure ingress")
 	}
-	return newServer(ingress, egress, ingressTransport, egressTransport), nil
+	return newServer(ingress, ingressTransport, egress), nil
+}
+
+// newEgress builds egress on the paired socket. Without one the services call no HTTP
+// dependencies through SPECTRE, so egress is ready at once.
+func (p *Provider) newEgress(ctx context.Context, config Config, runtime protocols.Runtime) (Option[pairedEgress], error) {
+	side, hasEgress := runtime.Egress.Get()
+	if !hasEgress {
+		return None[pairedEgress](), errors.New("HTTP needs an egress side")
+	}
+	names := slices.Sorted(maps.Keys(runtime.Sockets))
+	if len(names) == 0 {
+		side.Health.SetReady(true)
+		return None[pairedEgress](), nil
+	}
+	if len(names) > 1 {
+		return None[pairedEgress](), errors.Errorf("HTTP pairs one socket, but sockets %s have policy pair", strings.Join(names, ", "))
+	}
+	name := names[0]
+	egressConfig := config.egressConfig(runtime.Sockets[name])
+	transport := httpservice.NewTransport(egressConfig.TransportConfig)
+	egress, err := NewEgress(logger.WithSubsystem(ctx, egressSubsystem), egressConfig, p.handle, runtime.Scripts, side, transport)
+	if err != nil {
+		transport.CloseIdleConnections()
+		return None[pairedEgress](), errors.Wrapf(err, "configure egress on socket %s", name)
+	}
+	return Some(pairedEgress{egress: egress, socket: name, transport: transport}), nil
 }

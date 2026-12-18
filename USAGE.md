@@ -61,15 +61,17 @@ exception is `--version`.
 
 `--config=FILE` loads flag values from a TOML file. Keys are flag names without
 the leading dashes, and command-line flags take precedence. Unknown keys are
-rejected:
+rejected. The file also sets the [sockets](#sockets) the services are pointed at:
 
 ```toml
 scripts-dir = "spectre/scripts"
 schema-dir = "spectre/schema"
 descriptors-dir = "spectre/descriptors"
 
-[destination]
-"forecasts.example" = "http://127.0.0.1:50053"
+[socket.egress]
+policy = "pair"
+reference = "unix:/sockets/egress-reference.sock"
+candidate = "unix:/sockets/egress-candidate.sock"
 ```
 
 ### Addresses
@@ -85,6 +87,47 @@ Flags that name a service take a URL with one of these schemes:
 - `http+unix:<socket>` and `h2c+unix:<socket>`, for a unix socket.
 
 SPECTRE creates unix socket files readable and writable by their group.
+
+### Sockets
+
+The services reach their HTTP dependencies, and the candidate reaches any of the
+pod's sidecars, through sockets of the proxy. Set each as a `[socket.<name>]`
+table in the `--config` file:
+
+```toml
+[socket.egress]
+policy = "pair"
+reference = "unix:/spectre/reference/egress.sock"
+candidate = "unix:/spectre/candidate/egress.sock"
+
+[socket.egress.destination]
+"forecasts.example" = "http://127.0.0.1:50053"
+
+[socket.launchdarkly]
+policy = "forward"
+candidate = "unix:/spectre/candidate/launchdarkly.sock"
+target = "unix:@launchdarkly.sock"
+
+[socket.datadog]
+policy = "discard"
+candidate = "unix:/spectre/candidate/datadog.sock"
+```
+
+`candidate` is the address the candidate connects to. A socket's `policy` is one of:
+
+- `pair`, for the services' HTTP dependency calls. The reference connects to
+  `reference`, and each call goes to the URL that `destination` maps its host
+  to, as [Egress](#egress) describes. A mirror has at most one paired socket.
+- `forward`, which relays each connection to `target` unchanged, for sidecars
+  without side effects, such as one the candidate reads feature flags from.
+- `discard`, which answers every HTTP request with 200 and an empty JSON
+  object, and drops it, for sidecars such as a tracing agent.
+
+A policy rejects the keys it does not take. Point the candidate at its sockets
+through the environment variables that name its dependencies' and sidecars'
+sockets, since a candidate that reaches a sidecar uses it as the service.
+Addresses take the forms in [Addresses](#addresses). The proxy compares none
+of the traffic of forwarded and discarded sockets.
 
 ### Logging
 
@@ -131,21 +174,28 @@ error.
 SPECTRE server. It never starts the services, so the candidate and reference run
 on their own, such as in other containers of the same pod. Pass where ingress reaches each service with
 `--reference-url` and `--candidate-url`, and give each service the matching
-egress address, `--reference-egress-listen` or `--candidate-egress-listen`, as
-its dependency proxy. Any address may be a unix socket in a shared volume:
+address of a paired [socket](#sockets) as its dependency proxy. Any address may
+be a unix socket in a shared volume:
 
 ```sh
 spectre proxy \
+  --config=spectre.toml \
   --listen=0.0.0.0:8080 \
   --reference-url=h2c+unix:/sockets/reference.sock \
   --candidate-url=h2c+unix:/sockets/candidate.sock \
-  --reference-egress-listen=unix:/sockets/egress-reference.sock \
-  --candidate-egress-listen=unix:/sockets/egress-candidate.sock \
   --health-listen=0.0.0.0:8081 \
   --server-url=... --service=... --environment=... --revision=...
 ```
 
+```toml
+[socket.egress]
+policy = "pair"
+reference = "unix:/sockets/egress-reference.sock"
+candidate = "unix:/sockets/egress-candidate.sock"
+```
+
 The candidate's URL and egress address must be a loopback IP or a unix socket.
+Without a paired socket, the services call no HTTP dependencies through the proxy.
 
 Ingress listens on `--listen`, `127.0.0.1:50050` by default, and accepts HTTP/1
 and unencrypted HTTP/2.
@@ -241,15 +291,16 @@ reference receives it.
 
 The egress proxy forwards each reference service's dependency calls to
 the real upstream and records the responses. A service sends each call to its
-egress address with the dependency's host name in the `Host` header. Map each
-dependency host to its real URL with a `--destination=HOST=URL` flag:
+address of the paired [socket](#sockets) with the dependency's host name in the
+`Host` header. Map each dependency host to its real URL in the socket's
+`destination` table:
 
-```sh
-spectre proxy ... --destination=forecasts.example=http://127.0.0.1:50053
+```toml
+[socket.egress.destination]
+"forecasts.example" = "http://127.0.0.1:50053"
 ```
 
-A `HOST` may be a glob, such as `--destination="*.example=http://127.0.0.1:50053"`,
-where `*` also matches dots. A host takes the first destination, in pattern order,
+A host may be a glob, such as `"*.example"`, where `*` also matches dots. A host takes the first destination, in pattern order,
 that matches it. A reference call to a host no destination matches gets a `502`.
 
 Egress pairs a candidate call only with a reference call made for the same
@@ -1051,35 +1102,6 @@ exceeded, for example `distribution http.latency{endpoint}: running count
 below the 10% lower bound, p95 above the 20% upper bound, in 3 successive 1m0s
 windows from 10:02:00`. A divergence also lists each statistic that differs,
 such as `~ count` and `~ p95`.
-
-### Sidecars
-
-A service's pod often has sidecars on unix sockets, such as a feature flag relay
-or a tracing agent. A candidate that reaches them uses them as the service. Point
-the candidate at the proxy's sockets instead, usually through the environment
-variables that name the sidecars' sockets, and set each socket as a
-`[socket.<name>]` table in the `--config` file:
-
-```toml
-[socket.launchdarkly]
-listen = "unix:/spectre/candidate/launchdarkly.sock"
-policy = "forward"
-target = "unix:@launchdarkly.sock"
-
-[socket.datadog]
-listen = "unix:/spectre/candidate/datadog.sock"
-policy = "discard"
-```
-
-`listen` is the address the candidate connects to. Its `policy` is one of:
-
-- `forward`, which relays each connection to `target` unchanged, for sidecars
-  without side effects, such as one the candidate reads feature flags from.
-- `discard`, which answers every HTTP request with 200 and an empty JSON object,
-  and drops it, for sidecars such as a tracing agent. It takes no `target`.
-
-Both addresses take the forms in [Addresses](#addresses). Unknown keys are
-rejected, and the proxy compares none of this traffic.
 
 ### Quarantine
 

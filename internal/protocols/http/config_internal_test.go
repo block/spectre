@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/alecthomas/assert/v2"
+
+	"github.com/block/spectre/internal/protocols"
 )
 
 func TestConfigValidate(t *testing.T) {
@@ -30,16 +32,19 @@ func TestConfigValidate(t *testing.T) {
 
 func TestEgressConfig(t *testing.T) {
 	config := NewConfig()
-	config.ReferenceEgressListen = "unix:/sockets/egress-reference.sock"
-	config.CandidateEgressListen = "unix:/sockets/egress-candidate.sock"
-	config.Destinations = map[string]string{"b.example": "http://b", "a.example": "http://a"}
 	config.Descriptors.DescriptorsDir = "descriptors"
+	socket := protocols.Socket{
+		Policy:      protocols.Pair,
+		Reference:   "unix:/sockets/egress-reference.sock",
+		Candidate:   "unix:/sockets/egress-candidate.sock",
+		Destination: map[string]string{"b.example": "http://b", "a.example": "http://a"},
+	}
 	expected := NewEgressConfig()
 	expected.ReferenceListen = "unix:/sockets/egress-reference.sock"
 	expected.CandidateListen = "unix:/sockets/egress-candidate.sock"
-	expected.Destinations = config.Destinations
+	expected.Destinations = socket.Destination
 	expected.Descriptors = config.Descriptors
-	assert.Equal(t, expected, config.egressConfig())
+	assert.Equal(t, expected, config.egressConfig(socket))
 }
 
 func TestIngressConfig(t *testing.T) {

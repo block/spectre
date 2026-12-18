@@ -64,6 +64,9 @@ const (
 	eventProtocol = eventscript.Protocol
 )
 
+// egressSocket is the paired socket that the services send their HTTP dependency calls to.
+const egressSocket = "egress"
+
 // Egress is where a service sends its dependency calls, with the transport to
 // send them on.
 type Egress struct {
@@ -296,21 +299,18 @@ func (s *setup) writeSchema(t *testing.T) string {
 }
 
 // proxyConfig configures the mirror shared by the protocols, and returns the flags of the HTTP
-// protocol in front of the services on listeners.
+// protocol in front of the services on listeners, and the config file with its paired socket.
 func (s *setup) proxyConfig(listeners proxies.Listeners, reference, candidate net.Listener,
 	destinations map[string]string, scriptsDir, schemaDir, serverURL string,
-) (config proxies.Config, httpArgs []string) {
+) (config proxies.Config, httpArgs []string, configFile string) {
 	bound := listeners.Providers[httpProtocol].Streams
 	httpArgs = []string{
 		"--listen=" + bound[httpprotocol.IngressListener].Addr().String(),
 		"--reference-url=h2c://" + reference.Addr().String(),
 		"--candidate-url=h2c://" + candidate.Addr().String(),
-		"--reference-egress-listen=" + bound[httpprotocol.ReferenceEgressListener].Addr().String(),
-		"--candidate-egress-listen=" + bound[httpprotocol.CandidateEgressListener].Addr().String(),
 	}
-	for host, url := range destinations {
-		httpArgs = append(httpArgs, "--destination="+host+"="+url)
-	}
+	configFile = pairedSocketConfig(bound[protocols.ReferenceListener(egressSocket)].Addr().String(),
+		bound[protocols.CandidateListener(egressSocket)].Addr().String(), destinations)
 	if s.descriptorsDir != "" {
 		httpArgs = append(httpArgs, "--descriptors-dir="+s.descriptorsDir)
 	}
@@ -323,7 +323,19 @@ func (s *setup) proxyConfig(listeners proxies.Listeners, reference, candidate ne
 	config.Server.Client.URL = serverURL
 	config.Server.KeepaliveInterval = keepaliveInterval
 	config.Server.Service, config.Server.Environment, config.Server.Revision = "integration", "integration", "candidate"
-	return config, httpArgs
+	return config, httpArgs, configFile
+}
+
+// pairedSocketConfig is the config file of the egress socket, which pairs the services' calls
+// on the reference and candidate addresses and sends them on to destinations.
+func pairedSocketConfig(reference, candidate string, destinations map[string]string) string {
+	var text strings.Builder
+	fmt.Fprintf(&text, "[socket.%s]\npolicy = %q\nreference = %q\ncandidate = %q\n[socket.%s.destination]\n",
+		egressSocket, protocols.Pair, reference, candidate, egressSocket)
+	for host, url := range destinations {
+		fmt.Fprintf(&text, "%q = %q\n", host, url)
+	}
+	return text.String()
 }
 
 // Mirror is a running mirror, which stops when its test ends.
@@ -372,9 +384,9 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	})
 
 	bound := map[string]net.Listener{
-		httpprotocol.IngressListener:         listen(t),
-		httpprotocol.ReferenceEgressListener: listen(t),
-		httpprotocol.CandidateEgressListener: listen(t),
+		httpprotocol.IngressListener:              listen(t),
+		protocols.ReferenceListener(egressSocket): listen(t),
+		protocols.CandidateListener(egressSocket): listen(t),
 	}
 	listeners := proxies.Listeners{
 		Providers:    map[model.Protocol]protocols.Listeners{httpProtocol: {Streams: bound}},
@@ -382,8 +394,8 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 		Health:       listen(t),
 	}
 	m.Ingress = newIngressEndpoint(t, httpClient, baseURL(bound[httpprotocol.IngressListener]))
-	m.ReferenceEgress = newEgressEndpoint(t, httpClient, baseURL(bound[httpprotocol.ReferenceEgressListener]))
-	m.CandidateEgress = newEgressEndpoint(t, httpClient, baseURL(bound[httpprotocol.CandidateEgressListener]))
+	m.ReferenceEgress = newEgressEndpoint(t, httpClient, baseURL(bound[protocols.ReferenceListener(egressSocket)]))
+	m.CandidateEgress = newEgressEndpoint(t, httpClient, baseURL(bound[protocols.CandidateListener(egressSocket)]))
 	mysqlArgs, database := setup.createDatabase(t, m.watch, listeners)
 	m.mysql = database
 	statsdArgs, statsd := setup.createStatsD(t, listeners)
@@ -396,14 +408,14 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	dependencies, destinations := setup.serveDependencies(t)
 	m.dependencies = dependencies
 
-	proxyConfig, httpArgs := setup.proxyConfig(listeners, referenceListener, candidateListener, destinations, scriptsDir, schemaDir, serverURL)
+	proxyConfig, httpArgs, configFile := setup.proxyConfig(listeners, referenceListener, candidateListener, destinations, scriptsDir, schemaDir, serverURL)
 	proxyConfig.StateFile = setup.writeMigrationState(t)
 	registry := protocols.NewRegistry()
 	assert.NoError(t, registry.Register(httpprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(mysqlprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(statsdprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(eventprotocol.NewProvider()))
-	protocolstest.Configure(t, registry.Plugins(), slices.Concat(httpArgs, mysqlArgs, statsdArgs, eventArgs)...)
+	protocolstest.ConfigureFile(t, registry.Plugins(), configFile, slices.Concat(httpArgs, mysqlArgs, statsdArgs, eventArgs)...)
 	proxy, err := proxies.New(ctx, proxyConfig, registry)
 	assert.NoError(t, err)
 	assert.NoError(t, proxy.StartListeners(ctx, listeners))

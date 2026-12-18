@@ -9,6 +9,7 @@ import (
 	"github.com/alecthomas/kong"
 
 	"github.com/block/spectre/internal/descriptors"
+	"github.com/block/spectre/internal/protocols"
 )
 
 // requiredPlaceholder fills a required field while Kong applies the defaults, which fails on one left empty.
@@ -23,14 +24,8 @@ type Config struct {
 	ReferenceURL string `name:"reference-url" required:"" help:"Reference service URL: http, https, h2c, or http+unix:<socket> / h2c+unix:<socket>."`
 	// CandidateURL is where ingress reaches the candidate service.
 	CandidateURL string `name:"candidate-url" required:"" help:"Candidate service URL on a loopback IP or unix socket: http, https, h2c, http+unix, or h2c+unix."`
-	// ReferenceEgressListen receives the reference's dependency calls.
-	ReferenceEgressListen string `default:"127.0.0.1:50060" help:"Address the reference sends its dependency calls to: host:port, or unix:<path|@abstract>."`
-	// CandidateEgressListen receives the candidate's dependency calls.
-	CandidateEgressListen string `default:"127.0.0.1:50061" help:"Address the candidate sends its dependency calls to, on a loopback IP or unix socket: host:port, or unix:<path|@abstract>."`
 	// Reflection loads and compares both backends' descriptors via gRPC reflection.
 	Reflection bool `name:"reflection" negatable:"" default:"true" help:"Load backend descriptors with gRPC reflection and require them to match; disable to compare using only the static descriptors. Ingress is ready only once both backends accept."`
-	// Destinations maps each request host to its upstream URL for egress.
-	Destinations map[string]string `name:"destination" placeholder:"HOST=URL" help:"Upstream URL for requests to HOST, passed to the egress proxy. HOST may be a glob, such as *.example. Repeat for each dependency."`
 	// CandidateStartupTimeout bounds how long the candidate has to accept a first connection.
 	CandidateStartupTimeout time.Duration `default:"5m" help:"Maximum time for the candidate to accept a first connection before it is quarantined. Ingress sends it nothing until then."`
 	// Descriptors supplies protobuf descriptors to both proxies.
@@ -69,12 +64,12 @@ func (c Config) ingressConfig() IngressConfig {
 	return config
 }
 
-// egressConfig builds the egress proxy configuration.
-func (c Config) egressConfig() EgressConfig {
+// egressConfig builds the configuration of the egress proxy on the paired socket.
+func (c Config) egressConfig(socket protocols.Socket) EgressConfig {
 	config := NewEgressConfig()
-	config.ReferenceListen = c.ReferenceEgressListen
-	config.CandidateListen = c.CandidateEgressListen
-	config.Destinations = c.Destinations
+	config.ReferenceListen = socket.Reference
+	config.CandidateListen = socket.Candidate
+	config.Destinations = socket.Destination
 	config.Descriptors = c.Descriptors
 	return config
 }

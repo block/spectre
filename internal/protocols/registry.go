@@ -2,6 +2,8 @@ package protocols
 
 import (
 	"context"
+	"maps"
+	"slices"
 
 	"github.com/alecthomas/errors"
 	"github.com/alecthomas/kong"
@@ -11,16 +13,19 @@ import (
 	"github.com/block/spectre/internal/state"
 )
 
-// Registry is the set of protocols a binary supports. It owns the checks across
-// providers: no protocol is registered twice and no kind is defined twice.
+// Registry is the set of protocols a binary supports, and the sockets the services are pointed at.
+// It owns the checks across providers: no protocol, kind, or socket policy is registered twice.
 type Registry struct {
 	registered []registered
 	kinds      state.Kinds
+	// policies maps each socket policy to the protocol that serves it.
+	policies map[Policy]model.Protocol
+	sockets  sockets
 }
 
 // NewRegistry returns a Registry that supports no protocols.
 func NewRegistry() *Registry {
-	return &Registry{kinds: state.NewKinds()}
+	return &Registry{kinds: state.NewKinds(), policies: map[Policy]model.Protocol{}}
 }
 
 // Register adds provider. Kong parses its flags into its config when the registry's plugins join a command.
@@ -38,7 +43,21 @@ func (r *Registry) Register[C Config](provider Provider[C]) error {
 			return errors.WithStack(err)
 		}
 	}
+	if err := r.serve(protocol, entry.policies()); err != nil {
+		return err
+	}
 	r.registered = append(r.registered, entry)
+	return nil
+}
+
+// serve records that protocol serves the sockets of policies, which no other protocol may serve.
+func (r *Registry) serve(protocol model.Protocol, policies []Policy) error {
+	for _, policy := range policies {
+		if other, taken := r.policies[policy]; taken {
+			return errors.Errorf("socket policy %s is served by both %s and %s", policy, other, protocol)
+		}
+		r.policies[policy] = protocol
+	}
 	return nil
 }
 
@@ -51,21 +70,29 @@ func (r *Registry) Protocols() []model.Protocol {
 	return protocols
 }
 
-// Listens returns the listeners that protocol's server serves, from its parsed config.
+// Listens returns the listeners that protocol's server serves, from its parsed config,
+// then those of its sockets in name order.
 func (r *Registry) Listens(protocol model.Protocol) []Listen {
 	entry, ok := r.lookup(protocol)
 	if !ok {
 		return nil
 	}
-	return entry.listens()
+	listens := entry.listens()
+	sockets := r.sockets.served(entry.policies())
+	for _, name := range slices.Sorted(maps.Keys(sockets)) {
+		listens = append(listens, sockets[name].listens(name)...)
+	}
+	return listens
 }
 
-// New builds the server of protocol from its parsed config. An unregistered protocol is an error.
+// New builds the server of protocol from its parsed config and its sockets. An unregistered
+// protocol is an error.
 func (r *Registry) New(ctx context.Context, protocol model.Protocol, runtime Runtime) (Server, error) {
 	entry, ok := r.lookup(protocol)
 	if !ok {
 		return nil, errors.Errorf("protocol %s is not registered", protocol)
 	}
+	runtime.Sockets = r.sockets.served(entry.policies())
 	server, err := entry.newServer(ctx, runtime)
 	return server, errors.Wrapf(err, "configure %s", protocol)
 }
@@ -84,23 +111,29 @@ func (r *Registry) Bindings() []javascript.Binding {
 	return bindings
 }
 
-// Plugins returns the providers as Kong plugins, which parse their flags into their configs.
+// Plugins returns the providers as Kong plugins, which parse their flags into their configs,
+// and the plugin that parses the sockets.
 func (r *Registry) Plugins() kong.Plugins {
-	plugins := make(kong.Plugins, 0, len(r.registered))
+	plugins := make(kong.Plugins, 0, len(r.registered)+1)
 	for _, entry := range r.registered {
 		plugins = append(plugins, entry)
 	}
-	return plugins
+	return append(plugins, &r.sockets)
 }
 
-// Validate checks each provider's parsed config.
+// Sockets returns the parsed sockets by name.
+func (r *Registry) Sockets() map[string]Socket {
+	return r.sockets.Sockets
+}
+
+// Validate checks each provider's parsed config, and the sockets.
 func (r *Registry) Validate() error {
 	for _, entry := range r.registered {
 		if err := entry.validate(); err != nil {
 			return errors.Wrapf(err, "configure %s", entry.protocol())
 		}
 	}
-	return nil
+	return r.sockets.validate(r.policies)
 }
 
 func (r *Registry) lookup(protocol model.Protocol) (entry registered, found bool) {
