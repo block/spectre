@@ -1057,19 +1057,29 @@ such as `~ count` and `~ p95`.
 A service's pod often has sidecars on unix sockets, such as a feature flag relay
 or a tracing agent. A candidate that reaches them uses them as the service. Point
 the candidate at the proxy's sockets instead, usually through the environment
-variables that name the sidecars' sockets:
+variables that name the sidecars' sockets, and set each socket as a
+`[socket.<name>]` table in the `--config` file:
 
-```sh
-spectre proxy ... \
-  --socket-candidate-forward=unix:/spectre/candidate/launchdarkly.sock=unix:@launchdarkly.sock \
-  --socket-candidate-discard=unix:/spectre/candidate/datadog.sock
+```toml
+[socket.launchdarkly]
+listen = "unix:/spectre/candidate/launchdarkly.sock"
+policy = "forward"
+target = "unix:@launchdarkly.sock"
+
+[socket.datadog]
+listen = "unix:/spectre/candidate/datadog.sock"
+policy = "discard"
 ```
 
-`--socket-candidate-forward` relays each connection to its target unchanged,
-for sidecars without side effects, such as one the candidate reads feature flags
-from. `--socket-candidate-discard` answers every HTTP request with 200 and an
-empty JSON object, and drops it, for sidecars such as a tracing agent. Repeat
-either flag for each socket. The proxy compares none of this traffic.
+`listen` is the address the candidate connects to. Its `policy` is one of:
+
+- `forward`, which relays each connection to `target` unchanged, for sidecars
+  without side effects, such as one the candidate reads feature flags from.
+- `discard`, which answers every HTTP request with 200 and an empty JSON object,
+  and drops it, for sidecars such as a tracing agent. It takes no `target`.
+
+Both addresses take the forms in [Addresses](#addresses). Unknown keys are
+rejected, and the proxy compares none of this traffic.
 
 ### Quarantine
 

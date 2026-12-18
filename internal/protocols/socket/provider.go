@@ -42,12 +42,11 @@ func (p *Provider) Scripts() javascript.Binding {
 	return p.binding
 }
 
-// Listens names a stream listener after each address that config sets, forwards first.
+// Listens names a stream listener after each socket, in name order.
 func (p *Provider) Listens(config Config) []protocols.Listen { //nolint:narrowdeps // Provider's signature.
-	addresses := append(slices.Sorted(maps.Keys(config.CandidateForward)), config.CandidateDiscard...)
-	listens := make([]protocols.Listen, 0, len(addresses))
-	for _, address := range addresses {
-		listens = append(listens, protocols.Listen{Name: address, Address: address, Transport: protocols.Stream})
+	listens := make([]protocols.Listen, 0, len(config.Sockets))
+	for _, name := range slices.Sorted(maps.Keys(config.Sockets)) {
+		listens = append(listens, protocols.Listen{Name: name, Address: config.Sockets[name].Listen, Transport: protocols.Stream})
 	}
 	return listens
 }

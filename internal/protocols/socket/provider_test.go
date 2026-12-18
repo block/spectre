@@ -7,48 +7,74 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/alecthomas/assert/v2"
+	"github.com/alecthomas/kong"
+	kongtoml "github.com/alecthomas/kong-toml"
 
 	"github.com/block/spectre/internal/netaddr"
 	"github.com/block/spectre/internal/protocols"
-	"github.com/block/spectre/internal/protocols/protocolstest"
 	"github.com/block/spectre/internal/protocols/socket"
 )
 
 // stopTimeout bounds how long a test waits for the server to stop.
 const stopTimeout = 5 * time.Second
 
-func TestProviderListensOnEveryConfiguredAddress(t *testing.T) {
+func TestProviderListensOnEachSocketInNameOrder(t *testing.T) {
 	config := socket.NewConfig()
-	config.CandidateForward = map[string]string{"unix:@z.sock": "unix:@launchdarkly.sock", "unix:@a.sock": "127.0.0.1:9000"}
-	config.CandidateDiscard = []string{"unix:@traces.sock"}
+	config.Sockets = map[string]socket.Socket{
+		"launchdarkly": {Listen: "unix:@flags.sock", Policy: socket.Forward, Target: "unix:@launchdarkly.sock"},
+		"datadog":      {Listen: "127.0.0.1:9000", Policy: socket.Discard},
+	}
 
 	assert.Equal(t, []protocols.Listen{
-		{Name: "unix:@a.sock", Address: "unix:@a.sock", Transport: protocols.Stream},
-		{Name: "unix:@z.sock", Address: "unix:@z.sock", Transport: protocols.Stream},
-		{Name: "unix:@traces.sock", Address: "unix:@traces.sock", Transport: protocols.Stream},
+		{Name: "datadog", Address: "127.0.0.1:9000", Transport: protocols.Stream},
+		{Name: "launchdarkly", Address: "unix:@flags.sock", Transport: protocols.Stream},
 	}, socket.NewProvider().Listens(config))
 }
 
-func TestFlagsListenOnEachSocketAddress(t *testing.T) {
-	registry := protocols.NewRegistry()
-	assert.NoError(t, registry.Register(socket.NewProvider()))
-	protocolstest.Configure(t, registry.Plugins(),
-		"--socket-candidate-forward=unix:/spectre/candidate/launchdarkly.sock=unix:@launchdarkly.sock",
-		"--socket-candidate-forward=127.0.0.1:9000=127.0.0.1:8126",
-		"--socket-candidate-discard=unix:/spectre/candidate/datadog.sock",
-	)
+func TestConfigFileSetsEachSocketAsATable(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "spectre.toml")
+	assert.NoError(t, os.WriteFile(file, []byte(`
+[socket.launchdarkly]
+listen = "unix:/spectre/candidate/launchdarkly.sock"
+policy = "forward"
+target = "unix:@launchdarkly.sock"
 
-	assert.NoError(t, registry.Validate())
-	assert.Equal(t, []protocols.Listen{
-		{Name: "127.0.0.1:9000", Address: "127.0.0.1:9000", Transport: protocols.Stream},
-		{Name: "unix:/spectre/candidate/launchdarkly.sock", Address: "unix:/spectre/candidate/launchdarkly.sock", Transport: protocols.Stream},
-		{Name: "unix:/spectre/candidate/datadog.sock", Address: "unix:/spectre/candidate/datadog.sock", Transport: protocols.Stream},
-	}, registry.Listens(socket.Protocol))
+[socket.datadog]
+listen = "unix:/spectre/candidate/datadog.sock"
+policy = "discard"
+`), 0o600))
+	config := parseConfigFile(t, file)
+
+	assert.NoError(t, config.Validate())
+	assert.Equal(t, map[string]socket.Socket{
+		"launchdarkly": {Listen: "unix:/spectre/candidate/launchdarkly.sock", Policy: socket.Forward, Target: "unix:@launchdarkly.sock"},
+		"datadog":      {Listen: "unix:/spectre/candidate/datadog.sock", Policy: socket.Discard},
+	}, config.Sockets)
+}
+
+func TestConfigFileRejectsUnknownSocketKeys(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "spectre.toml")
+	assert.NoError(t, os.WriteFile(file, []byte(`
+[socket.datadog]
+listen = "unix:/spectre/candidate/datadog.sock"
+policy = "discard"
+upstream = "unix:@datadog.sock"
+`), 0o600))
+	var command struct {
+		Config socket.Config `embed:""`
+	}
+	parser, err := kong.New(&command, kong.Configuration(kongtoml.Loader, file))
+	assert.NoError(t, err)
+
+	_, err = parser.Parse(nil)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), `unknown field "upstream"`)
 }
 
 func TestServeRelaysTheCandidateToTheTarget(t *testing.T) {
@@ -56,7 +82,9 @@ func TestServeRelaysTheCandidateToTheTarget(t *testing.T) {
 	echo := listen(t, "unix:"+dir+"/target.sock")
 	go serveEcho(echo)
 	config := socket.NewConfig()
-	config.CandidateForward = map[string]string{"unix:" + dir + "/candidate.sock": "unix:" + dir + "/target.sock"}
+	config.Sockets = map[string]socket.Socket{
+		"launchdarkly": {Listen: "unix:" + dir + "/candidate.sock", Policy: socket.Forward, Target: "unix:" + dir + "/target.sock"},
+	}
 	stop := serve(t, config)
 
 	conn, err := net.Dial("unix", dir+"/candidate.sock")
@@ -75,7 +103,7 @@ func TestServeRelaysTheCandidateToTheTarget(t *testing.T) {
 func TestServeAnswersDiscardedRequests(t *testing.T) {
 	dir := shortSocketDir(t)
 	config := socket.NewConfig()
-	config.CandidateDiscard = []string{"unix:" + dir + "/traces.sock"}
+	config.Sockets = map[string]socket.Socket{"datadog": {Listen: "unix:" + dir + "/traces.sock", Policy: socket.Discard}}
 	stop := serve(t, config)
 	client := http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -115,6 +143,19 @@ func serve(t *testing.T, config socket.Config) (stop func()) {
 			t.Fatal("server did not stop")
 		}
 	}
+}
+
+// parseConfigFile parses the socket config from file, as --config does.
+func parseConfigFile(t *testing.T, file string) socket.Config {
+	t.Helper()
+	var command struct {
+		Config socket.Config `embed:""`
+	}
+	parser, err := kong.New(&command, kong.Configuration(kongtoml.Loader, file))
+	assert.NoError(t, err)
+	_, err = parser.Parse(nil)
+	assert.NoError(t, err)
+	return command.Config
 }
 
 // listen opens a stream listener at address, closed when the test ends.

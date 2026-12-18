@@ -12,13 +12,13 @@ import (
 	"github.com/block/spectre/internal/netaddr"
 )
 
-// forward relays each connection accepted on listener to the target until ctx ends, then
-// closes the listener and every relayed connection.
-func forward(ctx context.Context, listener net.Listener, target *netaddr.Endpoint) error {
+// forward relays each connection accepted on the named socket's listener to the target until
+// ctx ends, then closes the listener and every relayed connection.
+func forward(ctx context.Context, name string, listener net.Listener, target *netaddr.Endpoint) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
-	logger.FromContext(ctx).InfoContext(ctx, "Relaying the candidate to a target", "listen", listener.Addr().String(), "target", target.Address())
+	logger.FromContext(ctx).InfoContext(ctx, "Relaying the candidate to a target", "socket", name, "listen", listener.Addr().String(), "target", target.Address())
 	var relays sync.WaitGroup
 	err := acceptAll(ctx, listener, target, &relays)
 	cancel()

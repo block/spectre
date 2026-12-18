@@ -23,26 +23,29 @@ func newServer(config Config) *server {
 	return &server{config: config}
 }
 
-// Serve serves every socket listener until ctx ends or one fails, which stops the others.
-// With no listeners, it waits for ctx.
+// Serve serves every socket until ctx ends or one fails, which stops the others.
+// With no sockets, it waits for ctx.
 func (s *server) Serve(ctx context.Context, listeners protocols.Listeners) error {
 	ctx = logger.WithSubsystem(ctx, subsystem)
-	if len(s.config.CandidateForward) == 0 && len(s.config.CandidateDiscard) == 0 {
+	if len(s.config.Sockets) == 0 {
 		<-ctx.Done()
 		return nil
 	}
 	group, ctx := errgroup.WithContext(ctx)
-	for listen, target := range s.config.CandidateForward {
-		group.Go(func() error { return forward(ctx, listeners.Streams[listen], netaddr.ParseListen(target)) })
-	}
-	if len(s.config.CandidateDiscard) > 0 {
-		bindings := make([]httpservice.Binding, 0, len(s.config.CandidateDiscard))
-		for _, listen := range s.config.CandidateDiscard {
-			bindings = append(bindings, httpservice.NewBinding(listeners.Streams[listen], http.HandlerFunc(discard)))
+	discarded := []httpservice.Binding{}
+	for name, socket := range s.config.Sockets {
+		listener := listeners.Streams[name]
+		switch socket.Policy {
+		case Forward:
+			group.Go(func() error { return forward(ctx, name, listener, netaddr.ParseListen(socket.Target)) })
+		case Discard:
+			discarded = append(discarded, httpservice.NewBinding(listener, http.HandlerFunc(discard)))
 		}
+	}
+	if len(discarded) > 0 {
 		lifecycle := httpservice.NewLifecycle(func(context.Context) {}, func() {}, func(context.Context) error { return nil })
 		group.Go(func() error {
-			return errors.Wrap(httpservice.Serve(ctx, httpservice.NewServeConfig(), bindings, lifecycle), "serve discarded sockets")
+			return errors.Wrap(httpservice.Serve(ctx, httpservice.NewServeConfig(), discarded, lifecycle), "serve discarded sockets")
 		})
 	}
 	return errors.WithStack(group.Wait())
