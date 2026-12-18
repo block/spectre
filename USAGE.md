@@ -1052,6 +1052,25 @@ below the 10% lower bound, p95 above the 20% upper bound, in 3 successive 1m0s
 windows from 10:02:00`. A divergence also lists each statistic that differs,
 such as `~ count` and `~ p95`.
 
+### Sidecars
+
+A service's pod often has sidecars on unix sockets, such as a feature flag relay
+or a tracing agent. A candidate that reaches them uses them as the service. Point
+the candidate at the proxy's sockets instead, usually through the environment
+variables that name the sidecars' sockets:
+
+```sh
+spectre proxy ... \
+  --sidecar-candidate-forward=unix:/spectre/candidate/launchdarkly.sock=unix:@launchdarkly.sock \
+  --sidecar-candidate-discard=unix:/spectre/candidate/datadog.sock
+```
+
+`--sidecar-candidate-forward` relays each connection to the sidecar unchanged,
+for sidecars without side effects, such as one the candidate reads feature flags
+from. `--sidecar-candidate-discard` answers every HTTP request with 200 and an
+empty JSON object, and drops it, for sidecars such as a tracing agent. Repeat
+either flag for each sidecar. The proxy compares none of this traffic.
+
 ### Quarantine
 
 A mirror quarantines its candidate for one of these reasons:
