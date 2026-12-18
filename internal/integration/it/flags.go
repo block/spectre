@@ -15,19 +15,26 @@ import (
 	"github.com/block/spectre/internal/protocols/protocolstest"
 )
 
-// proxyFlags are a protocol's flags, and the sockets it serves.
+// proxyFlags are a protocol's flags, and the ingresses and sockets it serves.
 type proxyFlags struct {
-	args    []string
-	sockets map[string]protocols.Socket
+	args      []string
+	ingresses map[string]protocols.Ingress
+	sockets   map[string]protocols.Socket
 }
 
-// configure parses the flags of each protocol into plugins, with their sockets in a config file.
+// configure parses the flags of each protocol into plugins, with their ingresses and sockets in
+// a config file.
 func configure(t *testing.T, plugins kong.Plugins, flags ...proxyFlags) {
 	t.Helper()
 	var file strings.Builder
 	args := []string{}
 	for _, protocol := range flags {
 		args = append(args, protocol.args...)
+		for _, name := range slices.Sorted(maps.Keys(protocol.ingresses)) {
+			ingress := protocol.ingresses[name]
+			fmt.Fprintf(&file, "[ingress.%s]\nprotocol = %q\nlisten = %q\nreference = %q\ncandidate = %q\n",
+				name, ingress.Protocol, ingress.Listen, ingress.Reference, ingress.Candidate)
+		}
 		for _, name := range slices.Sorted(maps.Keys(protocol.sockets)) {
 			writeSocket(&file, name, protocol.sockets[name])
 		}

@@ -12,7 +12,6 @@ import (
 	"github.com/block/spectre/internal/comparison/javascript/javascripttest"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols"
-	"github.com/block/spectre/internal/protocols/protocolstest"
 	"github.com/block/spectre/internal/state"
 )
 
@@ -34,8 +33,9 @@ type fakeProvider struct {
 	directions []model.Direction
 	// kindProtocol is the protocol its kinds name, when it is not the provider's own.
 	kindProtocol model.Protocol
-	// socketPolicies are the socket policies it serves.
+	// socketPolicies are the socket policies it serves, and servesIngress whether it serves ingresses.
 	socketPolicies []protocols.SocketPolicy
+	servesIngress  bool
 	// built receives the config of each server that New builds, and runtimes its runtime.
 	built    []fakeConfig
 	runtimes []protocols.Runtime
@@ -63,9 +63,7 @@ func (p *fakeProvider) Scripts() javascript.Binding { return javascripttest.Bind
 
 func (p *fakeProvider) SocketPolicies() []protocols.SocketPolicy { return p.socketPolicies }
 
-func (p *fakeProvider) Listens(config fakeConfig) []protocols.Listen {
-	return []protocols.Listen{{Name: "main", Address: config.Address, Transport: protocols.Stream}}
-}
+func (p *fakeProvider) ServesIngress() bool { return p.servesIngress }
 
 func (p *fakeProvider) New(_ context.Context, config fakeConfig, runtime protocols.Runtime) (protocols.Server, error) {
 	p.built = append(p.built, config)
@@ -115,9 +113,9 @@ func TestRegister(t *testing.T) {
 		"PolicyServedTwice": {
 			providers: []*fakeProvider{
 				{protocol: "alpha", socketPolicies: []protocols.SocketPolicy{{Policy: protocols.Discard}}},
-				{protocol: "beta", socketPolicies: []protocols.SocketPolicy{{Policy: protocols.Pair}, {Policy: protocols.Discard}}},
+				{protocol: "beta", socketPolicies: []protocols.SocketPolicy{{Policy: protocols.Discard}, {Policy: protocols.Discard}}},
 			},
-			err: "socket policy discard is served by both alpha and beta",
+			err: "protocol beta serves policy discard more than once",
 		},
 		"ForwardOfAnotherProtocol": {
 			providers: []*fakeProvider{{protocol: "alpha", socketPolicies: []protocols.SocketPolicy{{Policy: protocols.Forward}}}},
@@ -150,7 +148,7 @@ func TestRegistryKeepsRegistrationOrder(t *testing.T) {
 	assert.NoError(t, registerAll(registry, newFakeProvider("beta"), newFakeProvider("alpha")))
 
 	assert.Equal(t, []model.Protocol{"beta", "alpha"}, registry.Protocols())
-	assert.Equal(t, 3, len(registry.Plugins()), "one plugin per provider, and one for the sockets")
+	assert.Equal(t, 4, len(registry.Plugins()), "one plugin per provider, and one each for the sockets and ingresses")
 	assert.Equal(t, 2, len(registry.Bindings()))
 }
 
@@ -184,7 +182,7 @@ func TestValidateChecksTheParsedConfig(t *testing.T) {
 }
 
 // Registered providers are Kong plugins: each config's flags join the command's, with
-// defaults and environment variables, and Listens then reports what was parsed.
+// defaults and environment variables, and New builds the server from what was parsed.
 func TestPluginsParseEachProvidersConfig(t *testing.T) {
 	for name, test := range map[string]struct {
 		args     []string
@@ -199,8 +197,9 @@ func TestPluginsParseEachProvidersConfig(t *testing.T) {
 			if test.env != "" {
 				t.Setenv("TEST_ADDRESS", test.env)
 			}
+			provider := newFakeProvider("alpha")
 			registry := protocols.NewRegistry()
-			assert.NoError(t, registry.Register(newFakeProvider("alpha")))
+			assert.NoError(t, registry.Register(provider))
 			var command struct {
 				Providers kong.Plugins `embed:""`
 			}
@@ -209,23 +208,13 @@ func TestPluginsParseEachProvidersConfig(t *testing.T) {
 			assert.NoError(t, err)
 
 			_, err = parser.Parse(test.args)
+			assert.NoError(t, err)
+			_, err = registry.New(t.Context(), "alpha", protocols.Runtime{})
 
 			assert.NoError(t, err)
-			assert.Equal(t, []protocols.Listen{{Name: "main", Address: test.expected, Transport: protocols.Stream}}, registry.Listens("alpha"))
+			assert.Equal(t, []fakeConfig{{Address: test.expected}}, provider.built)
 		})
 	}
-}
-
-func TestNewBuildsTheServerFromTheWholeParsedConfig(t *testing.T) {
-	provider := newFakeProvider("alpha")
-	registry := protocols.NewRegistry()
-	assert.NoError(t, registry.Register(provider))
-	protocolstest.Configure(t, registry.Plugins(), "--address=127.0.0.1:2")
-
-	_, err := registry.New(t.Context(), "alpha", protocols.Runtime{})
-
-	assert.NoError(t, err)
-	assert.Equal(t, []fakeConfig{{Address: "127.0.0.1:2"}}, provider.built)
 }
 
 func TestNewFailsForAnUnregisteredProtocol(t *testing.T) {

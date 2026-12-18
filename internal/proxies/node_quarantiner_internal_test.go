@@ -13,7 +13,7 @@ import (
 )
 
 func TestNodeQuarantinerNamesNodeOfIngressRoute(t *testing.T) {
-	kinds := fakeRegistry(t, newFakeProvider()).Kinds()
+	kinds := fakeRegistry(t, newFakeProvider("")).Kinds()
 	const listed = "GET /compared/{name}"
 	const listedWithHost = "GET api.example/compared/{name}"
 	ingress := func(route model.Route) Option[model.Traffic] {

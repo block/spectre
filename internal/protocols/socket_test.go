@@ -20,9 +20,15 @@ import (
 	"github.com/block/spectre/internal/state"
 )
 
-// socketConfig serves discarded sockets from alpha, paired ones from beta, and forwarded ones
-// from launchdarkly.
+// socketConfig serves an ingress and discarded sockets from alpha, paired ones from beta, and
+// forwarded ones from launchdarkly.
 const socketConfig = `
+[ingress.api]
+protocol = "alpha"
+listen = "127.0.0.1:1"
+reference = "http://127.0.0.1:2"
+candidate = "http://127.0.0.1:3"
+
 [socket.launchdarkly]
 policy = "forward"
 protocol = "launchdarkly"
@@ -31,6 +37,7 @@ target = "unix:@launchdarkly.sock"
 
 [socket.datadog]
 policy = "discard"
+protocol = "alpha"
 candidate = "unix:/spectre/candidate/datadog.sock"
 
 [socket.egress]
@@ -62,7 +69,7 @@ func (p *socketProvider) Scripts() javascript.Binding { return javascripttest.Bi
 func (p *socketProvider) SocketPolicies() []protocols.SocketPolicy {
 	return []protocols.SocketPolicy{p.policy}
 }
-func (p *socketProvider) Listens(noConfig) []protocols.Listen { return nil }
+func (p *socketProvider) ServesIngress() bool { return false }
 func (p *socketProvider) New(_ context.Context, _ noConfig, runtime protocols.Runtime) (protocols.Server, error) {
 	p.runtimes = append(p.runtimes, runtime)
 	return fakeServer{}, nil
@@ -75,12 +82,12 @@ type socketProviders struct {
 	launchDarkly *socketProvider
 }
 
-// newSocketRegistry registers alpha, which serves discard, beta, which serves pair with a
+// newSocketRegistry registers alpha, which serves ingress and discard, beta, which serves pair with a
 // reference and a target address or table of hosts, and launchdarkly, which serves forward.
 func newSocketRegistry(t *testing.T) (*protocols.Registry, socketProviders) {
 	t.Helper()
 	providers := socketProviders{
-		alpha: &fakeProvider{protocol: "alpha", socketPolicies: []protocols.SocketPolicy{{Policy: protocols.Discard, Transport: protocols.Stream}}},
+		alpha: &fakeProvider{protocol: "alpha", servesIngress: true, socketPolicies: []protocols.SocketPolicy{{Policy: protocols.Discard, Transport: protocols.Stream}}},
 		beta: &socketProvider{protocol: "beta", policy: protocols.SocketPolicy{
 			Policy:      protocols.Pair,
 			Required:    []protocols.Field{protocols.Reference, protocols.TargetField},
@@ -105,7 +112,7 @@ func TestConfigFileSetsEachSocketAsATable(t *testing.T) {
 	assert.NoError(t, registry.Validate())
 	assert.Equal(t, map[string]protocols.Socket{
 		"launchdarkly": {Policy: protocols.Forward, Protocol: protocols.LaunchDarkly, Candidate: "unix:/spectre/candidate/launchdarkly.sock", Target: protocols.Target{Address: "unix:@launchdarkly.sock"}},
-		"datadog":      {Policy: protocols.Discard, Candidate: "unix:/spectre/candidate/datadog.sock"},
+		"datadog":      {Policy: protocols.Discard, Protocol: "alpha", Candidate: "unix:/spectre/candidate/datadog.sock"},
 		"egress": {
 			Policy:    protocols.Pair,
 			Protocol:  "beta",
@@ -114,6 +121,9 @@ func TestConfigFileSetsEachSocketAsATable(t *testing.T) {
 			Target:    protocols.Target{Hosts: map[string]string{"*.example": "http+unix:@egress.sock"}},
 		},
 	}, registry.Sockets())
+	assert.Equal(t, map[string]protocols.Ingress{
+		"api": {Protocol: "alpha", Listen: "127.0.0.1:1", Reference: "http://127.0.0.1:2", Candidate: "http://127.0.0.1:3"},
+	}, registry.Ingresses())
 }
 
 func TestConfigFileRejectsUnknownSocketKeys(t *testing.T) {
@@ -142,7 +152,7 @@ func TestRegistryListensOnTheSocketsOfEachProvidersPolicies(t *testing.T) {
 	protocolstest.ConfigureFile(t, registry.Plugins(), socketConfig)
 
 	assert.Equal(t, []protocols.Listen{
-		{Name: "main", Address: "127.0.0.1:1", Transport: protocols.Stream},
+		{Name: "ingress/api", Address: "127.0.0.1:1", Transport: protocols.Stream},
 		{Name: "socket/datadog/candidate", Address: "unix:/spectre/candidate/datadog.sock", Transport: protocols.Stream},
 	}, registry.Listens("alpha"))
 	assert.Equal(t, []protocols.Listen{
@@ -164,6 +174,8 @@ func TestNewGivesEachProviderTheSocketsOfItsPolicies(t *testing.T) {
 	}
 
 	assert.Equal(t, []string{"datadog"}, socketNames(providers.alpha.runtimes[0].Sockets))
+	assert.Equal(t, []string{"api"}, slices.Sorted(maps.Keys(providers.alpha.runtimes[0].Ingresses)))
+	assert.Equal(t, map[string]protocols.Ingress{}, providers.beta.runtimes[0].Ingresses)
 	assert.Equal(t, []string{"egress"}, socketNames(providers.beta.runtimes[0].Sockets))
 	assert.Equal(t, []string{"launchdarkly"}, socketNames(providers.launchDarkly.runtimes[0].Sockets))
 }
@@ -184,7 +196,7 @@ target = "http+unix:@egress.sock"`
 		"None":   {},
 		"Served": {config: socketConfig},
 		"NoCandidate": {
-			config: "[socket.datadog]\npolicy = \"discard\"",
+			config: "[socket.datadog]\npolicy = \"discard\"\nprotocol = \"alpha\"",
 			err:    "socket datadog: needs a candidate address",
 		},
 		"ForwardWithoutTarget": {
@@ -192,8 +204,8 @@ target = "http+unix:@egress.sock"`
 			err:    "socket launchdarkly: has policy forward with protocol launchdarkly, so it needs a target",
 		},
 		"DiscardWithTarget": {
-			config: "[socket.datadog]\npolicy = \"discard\"\ncandidate = \"unix:@traces.sock\"\ntarget = \"unix:@datadog.sock\"",
-			err:    "socket datadog: has policy discard, so it takes no target",
+			config: "[socket.datadog]\npolicy = \"discard\"\nprotocol = \"alpha\"\ncandidate = \"unix:@traces.sock\"\ntarget = \"unix:@datadog.sock\"",
+			err:    "socket datadog: has policy discard with protocol alpha, so it takes no target",
 		},
 		"PairWithoutProtocol": {
 			config: "[socket.egress]\n" + pair,
@@ -218,9 +230,13 @@ target = "http+unix:@egress.sock"`
 			config: "[socket.flags]\npolicy = \"forward\"\nprotocol = \"beta\"\ncandidate = \"unix:@flags.sock\"\ntarget = \"unix:@flags-target.sock\"",
 			err:    "socket flags: has policy forward with protocol beta, which no registered protocol serves",
 		},
-		"DiscardWithProtocol": {
-			config: "[socket.datadog]\npolicy = \"discard\"\nprotocol = \"alpha\"\ncandidate = \"unix:@traces.sock\"",
-			err:    "socket datadog: has policy discard, so it takes no protocol",
+		"DiscardWithoutProtocol": {
+			config: "[socket.datadog]\npolicy = \"discard\"\ncandidate = \"unix:@traces.sock\"",
+			err:    "socket datadog: has policy discard, so it needs a protocol",
+		},
+		"DiscardOfAnotherProtocol": {
+			config: "[socket.datadog]\npolicy = \"discard\"\nprotocol = \"beta\"\ncandidate = \"unix:@traces.sock\"",
+			err:    "socket datadog: has policy discard with protocol beta, which no registered protocol serves",
 		},
 		"ForwardWithHosts": {
 			config: "[socket.launchdarkly]\npolicy = \"forward\"\nprotocol = \"launchdarkly\"\ncandidate = \"unix:@flags.sock\"\n[socket.launchdarkly.target]\n\"*\" = \"http://a\"",
@@ -231,8 +247,20 @@ target = "http+unix:@egress.sock"`
 			err:    `socket datadog: has policy "mirror", which is none of forward, discard, or pair`,
 		},
 		"OneAddressTwice": {
-			config: "[socket.launchdarkly]\n" + forward + "\n[socket.flags]\npolicy = \"discard\"\ncandidate = \"unix:@flags.sock\"",
-			err:    "sockets flags and launchdarkly both listen on unix:@flags.sock",
+			config: "[socket.launchdarkly]\n" + forward + "\n[socket.flags]\npolicy = \"discard\"\nprotocol = \"alpha\"\ncandidate = \"unix:@flags.sock\"",
+			err:    "socket/flags/candidate and socket/launchdarkly/candidate both listen on unix:@flags.sock",
+		},
+		"IngressOnASocketAddress": {
+			config: "[socket.launchdarkly]\n" + forward + "\n[ingress.api]\nprotocol = \"alpha\"\nlisten = \"unix:@flags.sock\"\nreference = \"http://a\"\ncandidate = \"http://b\"",
+			err:    "ingress/api and socket/launchdarkly/candidate both listen on unix:@flags.sock",
+		},
+		"IngressWithoutCandidate": {
+			config: "[ingress.api]\nprotocol = \"alpha\"\nlisten = \"127.0.0.1:1\"\nreference = \"http://a\"",
+			err:    "ingress api: needs a candidate",
+		},
+		"IngressOfAProtocolWithout": {
+			config: "[ingress.api]\nprotocol = \"beta\"\nlisten = \"127.0.0.1:1\"\nreference = \"http://a\"\ncandidate = \"http://b\"",
+			err:    "ingress api has protocol beta, which serves no ingress",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -251,9 +279,9 @@ target = "http+unix:@egress.sock"`
 func TestValidateRejectsASocketPolicyNoProtocolServes(t *testing.T) {
 	registry := protocols.NewRegistry()
 	assert.NoError(t, registry.Register(newFakeProvider("alpha")))
-	protocolstest.ConfigureFile(t, registry.Plugins(), "[socket.datadog]\npolicy = \"discard\"\ncandidate = \"unix:@traces.sock\"")
+	protocolstest.ConfigureFile(t, registry.Plugins(), "[socket.datadog]\npolicy = \"discard\"\nprotocol = \"alpha\"\ncandidate = \"unix:@traces.sock\"")
 
-	assert.EqualError(t, registry.Validate(), "socket datadog: has policy discard, which no registered protocol serves")
+	assert.EqualError(t, registry.Validate(), "socket datadog: has policy discard with protocol alpha, which no registered protocol serves")
 }
 
 func socketNames(sockets map[string]protocols.Socket) []string {

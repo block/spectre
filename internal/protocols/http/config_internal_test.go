@@ -66,9 +66,6 @@ func TestEgressConfig(t *testing.T) {
 
 func TestIngressConfig(t *testing.T) {
 	config := NewConfig()
-	config.Listen = "127.0.0.1:50050"
-	config.ReferenceURL = "h2c+unix:/sockets/reference.sock"
-	config.CandidateURL = "http+unix:/sockets/candidate.sock"
 	config.Reflection = false
 	config.CandidateStartupTimeout = time.Minute
 	config.Descriptors.DescriptorsDir = "descriptors"
@@ -79,5 +76,11 @@ func TestIngressConfig(t *testing.T) {
 	expected.Reflection = false
 	expected.CandidateStartupTimeout = time.Minute
 	expected.Descriptors = config.Descriptors
-	assert.Equal(t, expected, config.ingressConfig())
+	ingress := protocols.Ingress{
+		Protocol:  "http",
+		Listen:    "127.0.0.1:50050",
+		Reference: "h2c+unix:/sockets/reference.sock",
+		Candidate: "http+unix:/sockets/candidate.sock",
+	}
+	assert.Equal(t, expected, config.ingressConfig(ingress))
 }

@@ -49,6 +49,12 @@ func TestProxyMirrorsServicesThatRunElsewhere(t *testing.T) {
 	assert.NoError(t, registry.Register(httpprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(statsdprotocol.NewProvider()))
 	configFile := fmt.Sprintf(`
+[ingress.api]
+protocol = "http"
+listen = %q
+reference = %q
+candidate = %q
+
 [socket.egress]
 policy = "pair"
 protocol = "http"
@@ -62,14 +68,10 @@ protocol = "statsd"
 reference = %q
 candidate = %q
 target = %q
-`, "unix:"+socket("egress-reference.sock"), "unix:"+socket("egress-candidate.sock"),
+`, "unix:"+socket("ingress.sock"), reference.URL, candidate.URL,
+		"unix:"+socket("egress-reference.sock"), "unix:"+socket("egress-candidate.sock"),
 		"unix:"+socket("statsd-reference.sock"), "unix:"+socket("statsd-candidate.sock"), "unix:"+socket("agent.sock"))
-	protocolstest.ConfigureFile(t, registry.Plugins(), configFile,
-		"--listen=unix:"+socket("ingress.sock"),
-		"--reference-url="+reference.URL,
-		"--candidate-url="+candidate.URL,
-		"--no-reflection",
-	)
+	protocolstest.ConfigureFile(t, registry.Plugins(), configFile, "--no-reflection")
 	proxy, err := proxies.New(t.Context(), config, registry)
 	assert.NoError(t, err)
 

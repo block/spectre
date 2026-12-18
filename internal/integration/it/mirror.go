@@ -72,6 +72,9 @@ const (
 	eventSocket  = "events"
 )
 
+// ingressName names the ingress that the test sends client requests to.
+const ingressName = "api"
+
 // Egress is where a service sends its dependency calls, with the transport to
 // send them on.
 type Egress struct {
@@ -305,16 +308,17 @@ func (s *setup) writeSchema(t *testing.T) string {
 }
 
 // proxyConfig configures the mirror shared by the protocols, and returns the flags of the HTTP
-// protocol in front of the services on listeners, with its paired egress socket.
+// protocol, with its ingress in front of the services on listeners and its paired egress socket.
 func (s *setup) proxyConfig(listeners proxies.Listeners, reference, candidate net.Listener,
 	destinations map[string]string, scriptsDir, schemaDir, serverURL string,
 ) (config proxies.Config, httpFlags proxyFlags) {
 	bound := listeners.Providers[httpProtocol].Streams
-	httpFlags.args = []string{
-		"--listen=" + bound[httpprotocol.IngressListener].Addr().String(),
-		"--reference-url=h2c://" + reference.Addr().String(),
-		"--candidate-url=h2c://" + candidate.Addr().String(),
-	}
+	httpFlags.ingresses = map[string]protocols.Ingress{ingressName: {
+		Protocol:  httpProtocol,
+		Listen:    bound[protocols.IngressListener(ingressName)].Addr().String(),
+		Reference: "h2c://" + reference.Addr().String(),
+		Candidate: "h2c://" + candidate.Addr().String(),
+	}}
 	httpFlags.sockets = map[string]protocols.Socket{egressSocket: {
 		Policy:    protocols.Pair,
 		Protocol:  httpProtocol,
@@ -383,7 +387,7 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	})
 
 	bound := map[string]net.Listener{
-		httpprotocol.IngressListener:              listen(t),
+		protocols.IngressListener(ingressName):    listen(t),
 		protocols.ReferenceListener(egressSocket): listen(t),
 		protocols.CandidateListener(egressSocket): listen(t),
 	}
@@ -392,7 +396,7 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 		EgressHealth: listen(t),
 		Health:       listen(t),
 	}
-	m.Ingress = newIngressEndpoint(t, httpClient, baseURL(bound[httpprotocol.IngressListener]))
+	m.Ingress = newIngressEndpoint(t, httpClient, baseURL(bound[protocols.IngressListener(ingressName)]))
 	m.ReferenceEgress = newEgressEndpoint(t, httpClient, baseURL(bound[protocols.ReferenceListener(egressSocket)]))
 	m.CandidateEgress = newEgressEndpoint(t, httpClient, baseURL(bound[protocols.CandidateListener(egressSocket)]))
 	mysqlFlags, database := setup.createDatabase(t, m.watch, listeners)

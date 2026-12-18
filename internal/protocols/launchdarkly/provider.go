@@ -53,9 +53,9 @@ func (p *Provider) SocketPolicies() []protocols.SocketPolicy {
 	}}
 }
 
-// Listens is empty, as the registry names the socket's listener.
-func (p *Provider) Listens(Config) []protocols.Listen {
-	return nil
+// ServesIngress is false: clients reach no LaunchDarkly ingress.
+func (p *Provider) ServesIngress() (serves bool) {
+	return false
 }
 
 // New builds the relay of the forwarded socket. Without one, the server only waits.

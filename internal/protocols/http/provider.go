@@ -2,6 +2,8 @@ package http
 
 import (
 	"context"
+	"maps"
+	"slices"
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
@@ -62,8 +64,8 @@ func (p *Provider) Scripts() javascript.Binding {
 	return p.binding
 }
 
-// SocketPolicies is pair: egress pairs the candidate's calls on the socket with the reference's,
-// and sends the reference's to the target, which may route by request host.
+// SocketPolicies is pair, where egress sends the reference's calls on to the target, which may
+// route by request host, and discard, which answers the candidate's requests and drops them.
 func (p *Provider) SocketPolicies() []protocols.SocketPolicy {
 	return []protocols.SocketPolicy{{
 		Policy:      protocols.Pair,
@@ -71,39 +73,76 @@ func (p *Provider) SocketPolicies() []protocols.SocketPolicy {
 		Optional:    []protocols.Field{protocols.TargetField},
 		TargetHosts: true,
 		Transport:   protocols.Stream,
+	}, {
+		Policy:    protocols.Discard,
+		Transport: protocols.Stream,
 	}}
 }
 
-// Listens names the ingress listener. The registry names those of the paired socket.
-func (p *Provider) Listens(config Config) []protocols.Listen { //nolint:narrowdeps // Provider's signature.
-	return []protocols.Listen{{Name: IngressListener, Address: config.Listen, Transport: protocols.Stream}}
+// ServesIngress is true: ingress mirrors the clients' requests to both services.
+func (p *Provider) ServesIngress() (serves bool) {
+	return true
 }
 
-// New builds ingress, and egress on the paired socket, on the shared sides. Each has a
-// backend transport of its own.
+// New builds ingress, egress on the paired socket, and the discarded sockets, on the shared
+// sides. Ingress and egress each have a backend transport of their own.
 //
 //nolint:narrowdeps // Provider[Config] fixes the signature.
 func (p *Provider) New(ctx context.Context, config Config, runtime protocols.Runtime) (protocols.Server, error) {
-	ingressSide, hasIngress := runtime.Ingress.Get()
-	if !hasIngress || !runtime.Egress.Ok() {
-		return nil, errors.New("HTTP needs an ingress side and an egress side")
-	}
+	paired, discarded := splitSockets(runtime.Sockets)
+	runtime.Sockets = paired
 	egress, err := p.newEgress(ctx, config, runtime)
 	if err != nil {
 		return nil, err
 	}
-	ingressConfig := config.ingressConfig()
-	ingressTransport := httpservice.NewTransport(ingressConfig.TransportConfig)
-	loader := Some[DescriptorLoader](descriptors.NewReflectionLoader())
-	ingress, err := NewIngress(logger.WithSubsystem(ctx, ingressSubsystem), ingressConfig, p.handle, runtime.Scripts, ingressSide, ingressTransport, loader)
+	ingress, err := p.newIngress(ctx, config, runtime)
 	if err != nil {
-		ingressTransport.CloseIdleConnections()
-		if paired, ok := egress.Get(); ok {
-			paired.transport.CloseIdleConnections()
+		if built, ok := egress.Get(); ok {
+			built.transport.CloseIdleConnections()
 		}
-		return nil, errors.Wrap(err, "configure ingress")
+		return nil, err
 	}
-	return newServer(ingress, ingressTransport, egress), nil
+	return newServer(ingress, egress, discarded), nil
+}
+
+// splitSockets splits the sockets into the paired ones and the names of the discarded ones.
+func splitSockets(sockets map[string]protocols.Socket) (paired map[string]protocols.Socket, discarded []string) {
+	paired = map[string]protocols.Socket{}
+	for _, name := range slices.Sorted(maps.Keys(sockets)) {
+		if sockets[name].Policy == protocols.Discard {
+			discarded = append(discarded, name)
+			continue
+		}
+		paired[name] = sockets[name]
+	}
+	return paired, discarded
+}
+
+// newIngress builds the ingress of the [ingress.<name>] table. Without one, clients reach
+// the services some other way, so ingress is ready at once.
+func (p *Provider) newIngress(ctx context.Context, config Config, runtime protocols.Runtime) (Option[namedIngress], error) {
+	side, hasIngress := runtime.Ingress.Get()
+	if !hasIngress {
+		return None[namedIngress](), errors.New("HTTP needs an ingress side")
+	}
+	only, err := protocols.OnlyIngress(runtime.Ingresses)
+	if err != nil {
+		return None[namedIngress](), errors.WithStack(err)
+	}
+	named, ok := only.Get()
+	if !ok {
+		side.Health.SetReady(true)
+		return None[namedIngress](), nil
+	}
+	ingressConfig := config.ingressConfig(named.Ingress)
+	transport := httpservice.NewTransport(ingressConfig.TransportConfig)
+	loader := Some[DescriptorLoader](descriptors.NewReflectionLoader())
+	ingress, err := NewIngress(logger.WithSubsystem(ctx, ingressSubsystem), ingressConfig, p.handle, runtime.Scripts, side, transport, loader)
+	if err != nil {
+		transport.CloseIdleConnections()
+		return None[namedIngress](), errors.Wrapf(err, "configure ingress %s", named.Name)
+	}
+	return Some(namedIngress{ingress: ingress, name: named.Name, transport: transport}), nil
 }
 
 // newEgress builds egress on the paired socket. Without one the services call no HTTP

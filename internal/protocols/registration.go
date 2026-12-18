@@ -17,13 +17,13 @@ type registered interface {
 	kinds() []state.Kind
 	scripts() javascript.Binding
 	socketPolicies() []SocketPolicy
+	servesIngress() bool
 	validate() error
-	listens() []Listen
 	newServer(ctx context.Context, runtime Runtime) (Server, error)
 }
 
 // registration is a Kong plugin: Kong parses the provider's flags into Config,
-// so call validate, listens and newServer only after it has parsed.
+// so call validate and newServer only after it has parsed.
 type registration[C Config] struct {
 	Config   C `embed:""`
 	provider Provider[C]
@@ -38,7 +38,7 @@ func (r *registration[C]) protocol() model.Protocol       { return r.provider.Pr
 func (r *registration[C]) kinds() []state.Kind            { return r.provider.Kinds() }
 func (r *registration[C]) scripts() javascript.Binding    { return r.provider.Scripts() }
 func (r *registration[C]) socketPolicies() []SocketPolicy { return r.provider.SocketPolicies() }
-func (r *registration[C]) listens() []Listen              { return r.provider.Listens(r.Config) }
+func (r *registration[C]) servesIngress() bool            { return r.provider.ServesIngress() }
 
 func (r *registration[C]) validate() error {
 	return errors.WithStack(r.Config.Validate())

@@ -68,9 +68,9 @@ func (p *Provider) SocketPolicies() []protocols.SocketPolicy {
 	return []protocols.SocketPolicy{{Policy: protocols.Pair, Required: []protocols.Field{protocols.Reference}, Transport: protocols.Stream}}
 }
 
-// Listens is empty, as the registry names the listeners of the paired socket.
-func (p *Provider) Listens(Config) []protocols.Listen {
-	return nil
+// ServesIngress is false: clients reach no event ingress.
+func (p *Provider) ServesIngress() (serves bool) {
+	return false
 }
 
 // New builds the event server. Without a paired socket, events are not served, and the

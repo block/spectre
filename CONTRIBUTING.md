@@ -97,8 +97,9 @@ declarations. Generated declarations are checked in alongside the Go bindings.
 ## Example migration
 
 [`examples/weather`](examples/weather) is a service part way through a migration
-from Python to Go. To run it as a whole mirror on unix sockets under
-`dist/sockets/`, with reloads on change, run `proctor`. Like the containers of a
+from Python to Go. To run it as a whole mirror, with reloads on change, run
+`proctor`. The reference and candidate serve on `127.0.0.1:50054` and
+`127.0.0.1:50055`, and the other sockets are under `dist/sockets/`. Like the containers of a
 mirror pod, the [`Procfile`](Procfile) runs each of these as a process of its
 own: the sample forecast provider, a SPECTRE server, a MySQL server, the Python
 reference, the Go candidate, and `spectre proxy` in front of them.

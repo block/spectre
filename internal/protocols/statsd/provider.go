@@ -58,9 +58,9 @@ func (p *Provider) SocketPolicies() []protocols.SocketPolicy {
 	}}
 }
 
-// Listens is empty, as the registry names the listeners of the paired socket.
-func (p *Provider) Listens(Config) []protocols.Listen {
-	return nil
+// ServesIngress is false: clients reach no StatsD ingress.
+func (p *Provider) ServesIngress() (serves bool) {
+	return false
 }
 
 // New builds the relay on the egress side, comparing the sides' metrics when scripts declare StatsD rules.

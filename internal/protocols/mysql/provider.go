@@ -54,9 +54,9 @@ func (p *Provider) SocketPolicies() []protocols.SocketPolicy {
 	}}
 }
 
-// Listens is empty, as the registry names the listeners of the paired socket.
-func (p *Provider) Listens(Config) []protocols.Listen {
-	return nil
+// ServesIngress is false: clients reach no MySQL ingress.
+func (p *Provider) ServesIngress() (serves bool) {
+	return false
 }
 
 // New builds the MySQL proxy on the egress side. Without a paired socket, MySQL is not

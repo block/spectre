@@ -46,8 +46,8 @@ Releases are published for Linux AMD64 and ARM64 as container images:
 
 The image contains the single `spectre` binary, with the proxies embedded, and
 its entry point is `spectre`, so the same image runs any command. Commands
-listen on localhost by default, so pass `--listen` with `0.0.0.0` inside a
-container.
+listen on localhost by default, so give their listen addresses `0.0.0.0` inside
+a container.
 
 `spectre --version` prints the version.
 
@@ -132,10 +132,12 @@ target = "http+unix:@launchdarkly.sock"
 
 [socket.datadog]
 policy = "discard"
+protocol = "http"
 candidate = "unix:/spectre/candidate/datadog.sock"
 ```
 
-`candidate` is the address the candidate connects to. A socket's `policy` is one of:
+`candidate` is the address the candidate connects to, and `protocol` is the
+protocol of the socket's traffic. A socket's `policy` is one of:
 
 - `pair`, which compares the candidate's traffic with the reference's, as
   its `protocol` does. The reference connects to `reference`, and only the
@@ -155,11 +157,12 @@ candidate = "unix:/spectre/candidate/datadog.sock"
   `target`, including the long-lived flag stream. Its analytics events, any
   `POST`, are answered with 202 and dropped, so its flag evaluations are never
   reported as the service's. Any other method gets a 405.
-- `discard`, which answers every HTTP request with 200 and an empty JSON
-  object, and drops it, for sidecars such as a tracing agent.
+- `discard`, which answers the candidate's traffic as its `protocol` does, and
+  drops it. Only `http` discards: it answers every request with 200 and an
+  empty JSON object, for sidecars such as a tracing agent.
 
-A policy rejects the keys it does not take, only `pair` and `forward` take a
-`protocol`, and only `http` takes a table of hosts as its `target`. Point the candidate at its sockets
+A policy rejects the keys it does not take, and only `http` takes a table of
+hosts as its `target`. Point the candidate at its sockets
 through the environment variables that name its dependencies' and sidecars'
 sockets, since a candidate that reaches a sidecar uses it as the service.
 Addresses take the forms in [Addresses](#addresses). The proxy compares none
@@ -208,33 +211,41 @@ error.
 
 `spectre proxy` runs the ingress and egress proxies and reports the mirror to the
 SPECTRE server. It never starts the services, so the candidate and reference run
-on their own, such as in other containers of the same pod. Pass where ingress reaches each service with
-`--reference-url` and `--candidate-url`, and give each service the matching
-address of a paired [socket](#sockets) as its dependency proxy. Any address may
-be a unix socket in a shared volume:
+on their own, such as in other containers of the same pod. Set where clients
+reach the services as an `[ingress.<name>]` table in the `--config` file, with
+the `listen` address and the `reference` and `candidate` URLs that ingress sends
+their requests on to. Give each service the matching address of a paired
+[socket](#sockets) as its dependency proxy. Any address may be a unix socket in
+a shared volume:
 
 ```sh
 spectre proxy \
   --config=spectre.toml \
-  --listen=0.0.0.0:8080 \
-  --reference-url=h2c+unix:/sockets/reference.sock \
-  --candidate-url=h2c+unix:/sockets/candidate.sock \
   --health-listen=0.0.0.0:8081 \
   --server-url=... --service=... --environment=... --revision=...
 ```
 
 ```toml
+[ingress.api]
+protocol = "http"
+listen = "0.0.0.0:8080"
+reference = "h2c+unix:/sockets/reference.sock"
+candidate = "h2c+unix:/sockets/candidate.sock"
+
 [socket.egress]
 policy = "pair"
+protocol = "http"
 reference = "unix:/sockets/egress-reference.sock"
 candidate = "unix:/sockets/egress-candidate.sock"
 ```
 
-The candidate's URL and egress address must be a loopback IP or a unix socket.
-Without a paired socket, the services call no HTTP dependencies through the proxy.
+Only `http` serves an ingress, and at most one. The candidate's URL and egress
+address must be a loopback IP or a unix socket. Without an ingress, clients
+reach the services some other way, and without a paired socket, the services
+call no HTTP dependencies through the proxy. No two of the proxy's ingresses
+and sockets may listen on the same address.
 
-Ingress listens on `--listen`, `127.0.0.1:50050` by default, and accepts HTTP/1
-and unencrypted HTTP/2.
+Ingress accepts HTTP/1 and unencrypted HTTP/2.
 
 `--health-listen` serves `/livez`, and `/readyz` once both proxies are ready,
 over TCP so a kubelet's HTTP probes can reach them. `--egress-health-listen` serves

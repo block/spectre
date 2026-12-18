@@ -46,11 +46,6 @@ func expectedReporting() reporter.Config {
 	}
 }
 
-// serviceFlags are the service addresses every proxy command requires.
-func serviceFlags() []string {
-	return []string{"--reference-url=h2c+unix:/sockets/reference.sock", "--candidate-url=h2c+unix:/sockets/candidate.sock"}
-}
-
 // newCommandLine returns the built-in command line, as Main builds it.
 func newCommandLine(t *testing.T) *cli.CommandLine {
 	t.Helper()
@@ -92,21 +87,10 @@ func expectedMirror() proxies.Config {
 	return expected
 }
 
-// expectedHTTP is the HTTP config that serviceFlags parse to.
-func expectedHTTP() httpprotocol.Config {
-	expected := httpprotocol.NewConfig()
-	expected.ReferenceURL = "h2c+unix:/sockets/reference.sock"
-	expected.CandidateURL = "h2c+unix:/sockets/candidate.sock"
-	return expected
-}
-
 func TestProxyCommandReadsFlagsFromEnvironment(t *testing.T) {
 	scripts := t.TempDir()
 	schema := writeSchemaDir(t)
 	for name, value := range map[string]string{
-		"SPECTRE_LISTEN":                       "0.0.0.0:8080",
-		"SPECTRE_REFERENCE_URL":                "h2c+unix:/sockets/reference.sock",
-		"SPECTRE_CANDIDATE_URL":                "h2c+unix:/sockets/candidate.sock",
 		"SPECTRE_HEALTH_LISTEN":                "0.0.0.0:8081",
 		"SPECTRE_CANDIDATE_STARTUP_TIMEOUT":    "10m",
 		"SPECTRE_SCRIPTS_DIR":                  scripts,
@@ -126,8 +110,7 @@ func TestProxyCommandReadsFlagsFromEnvironment(t *testing.T) {
 	assert.NoError(t, err)
 	_, err = parser.Parse([]string{"proxy"})
 	assert.NoError(t, err)
-	expectedHTTPConfig := expectedHTTP()
-	expectedHTTPConfig.Listen = "0.0.0.0:8080"
+	expectedHTTPConfig := httpprotocol.NewConfig()
 	expectedHTTPConfig.CandidateStartupTimeout = 10 * time.Minute
 	expectedMySQL := mysqlprotocol.NewConfig()
 	expectedMySQL.UpstreamUser = "spectre"
@@ -221,13 +204,11 @@ func TestServeCommandEmbedsConfig(t *testing.T) {
 }
 
 func TestProxyCommandRequiresFlags(t *testing.T) {
-	complete := append(serviceFlags(), reportingFlags()...)
+	complete := reportingFlags()
 	tests := []struct {
 		name    string
 		missing string
 	}{
-		{name: "ReferenceURL", missing: "--reference-url="},
-		{name: "CandidateURL", missing: "--candidate-url="},
 		{name: "ServerURL", missing: "--server-url="},
 		{name: "Service", missing: "--service="},
 		{name: "Environment", missing: "--environment="},
@@ -253,14 +234,18 @@ func TestProxyCommandLoadsConfigFile(t *testing.T) {
 	descriptors := t.TempDir()
 	path := filepath.Join(t.TempDir(), "spectre.toml")
 	err := os.WriteFile(path, []byte(fmt.Sprintf(`
-reference-url = "h2c+unix:/sockets/reference.sock"
-candidate-url = "h2c+unix:/sockets/candidate.sock"
 match-window = "2s"
 scripts-dir = %q
 schema-dir = %q
 descriptors-dir = %q
 mysql-upstream-user = "spectre"
 mysql-upstream-password-file = "/secrets/password"
+
+[ingress.api]
+protocol = "http"
+listen = "0.0.0.0:8080"
+reference = "h2c+unix:/sockets/reference.sock"
+candidate = "h2c+unix:/sockets/candidate.sock"
 
 [socket.egress]
 policy = "pair"
@@ -284,7 +269,7 @@ target = "db.example:3306"
 	assert.NoError(t, err)
 	_, err = parser.Parse(append([]string{"proxy", "--config=" + path, "--match-window=3s"}, reportingFlags()...))
 	assert.NoError(t, err)
-	expectedHTTPConfig := expectedHTTP()
+	expectedHTTPConfig := httpprotocol.NewConfig()
 	expectedHTTPConfig.Descriptors.DescriptorsDir = descriptors
 	expectedMySQL := mysqlprotocol.NewConfig()
 	expectedMySQL.UpstreamUser = "spectre"
@@ -312,6 +297,9 @@ target = "db.example:3306"
 			Target:    protocols.Target{Address: "db.example:3306"},
 		},
 	}, parsedPluginField[map[string]protocols.Socket](t, command, "Sockets"))
+	assert.Equal(t, map[string]protocols.Ingress{
+		"api": {Protocol: "http", Listen: "0.0.0.0:8080", Reference: "h2c+unix:/sockets/reference.sock", Candidate: "h2c+unix:/sockets/candidate.sock"},
+	}, parsedPluginField[map[string]protocols.Ingress](t, command, "Ingresses"))
 }
 
 func TestProxyCommandRejectsUnknownConfigKeys(t *testing.T) {
@@ -320,12 +308,12 @@ func TestProxyCommandRejectsUnknownConfigKeys(t *testing.T) {
 	parser, err := newParser(newCommandLine(t))
 	assert.NoError(t, err)
 
-	_, err = parser.Parse(append(append([]string{
+	_, err = parser.Parse(append([]string{
 		"proxy",
 		"--config=" + path,
 		"--scripts-dir=" + t.TempDir(),
 		"--schema-dir=" + writeSchemaDir(t),
-	}, serviceFlags()...), reportingFlags()...))
+	}, reportingFlags()...))
 
 	assert.EqualError(t, err, path+": unknown configuration keys: refrence-url")
 }

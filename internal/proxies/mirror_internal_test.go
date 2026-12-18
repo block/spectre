@@ -22,7 +22,7 @@ import (
 
 func testMirror(t *testing.T, config Config) *Mirror {
 	t.Helper()
-	m, err := New(t.Context(), config, fakeRegistry(t, newFakeProvider()))
+	m, err := New(t.Context(), config, fakeRegistry(t, newFakeProvider("")))
 	assert.NoError(t, err)
 	return m
 }
@@ -49,7 +49,7 @@ func TestLoadsMigrationState(t *testing.T) {
 				config.StateFile = filepath.Join(t.TempDir(), "state.toml")
 				assert.NoError(t, os.WriteFile(config.StateFile, []byte(test.state), 0o600))
 			}
-			m, err := New(t.Context(), config, fakeRegistry(t, newFakeProvider()))
+			m, err := New(t.Context(), config, fakeRegistry(t, newFakeProvider("")))
 			if test.err != "" {
 				assert.EqualError(t, err, "load migration state "+config.StateFile+": "+test.err)
 				return
@@ -130,14 +130,14 @@ func TestStartListenersServesEachProviderOnItsListenersAndCombinesHealth(t *test
 	defer cancel()
 
 	assert.NoError(t, m.StartListeners(ctx, Listeners{
-		Providers:    map[model.Protocol]protocols.Listeners{javascripttest.Protocol: {Streams: map[string]net.Listener{"main": main}}},
+		Providers:    map[model.Protocol]protocols.Listeners{javascripttest.Protocol: {Streams: map[string]net.Listener{"ingress/main": main}}},
 		EgressHealth: egressHealth,
 		Health:       healthListener,
 	}))
 	stopped := make(chan error, 1)
 	go func() { stopped <- m.Wait(ctx) }()
 
-	assert.Equal(t, protocols.Listeners{Streams: map[string]net.Listener{"main": main}}, <-provider.served)
+	assert.Equal(t, protocols.Listeners{Streams: map[string]net.Listener{"ingress/main": main}}, <-provider.served)
 	runtime := <-provider.built
 	_, hasIngress := runtime.Ingress.Get()
 	_, hasEgress := runtime.Egress.Get()
@@ -162,7 +162,7 @@ func TestStartListenersFailsWhenAProviderListenerIsNotOpen(t *testing.T) {
 	m, err := New(t.Context(), loopbackConfig(t), fakeRegistry(t, newFakeProvider("unused")))
 	assert.NoError(t, err)
 	err = m.StartListeners(t.Context(), Listeners{Providers: map[model.Protocol]protocols.Listeners{}, EgressHealth: loopback(t), Health: loopback(t)})
-	assert.EqualError(t, err, "fake stream listener main is not open")
+	assert.EqualError(t, err, "fake stream listener ingress/main is not open")
 }
 
 // Candidate work and readiness stop before the servers are cancelled, so waiting

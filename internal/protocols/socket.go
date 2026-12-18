@@ -18,7 +18,7 @@ const (
 	// Forward relays the candidate's traffic to the socket's target, as much of it as the
 	// socket's protocol allows. Only LaunchDarkly forwards, and nothing is compared.
 	Forward Policy = "forward"
-	// Discard answers each of the candidate's HTTP requests with 200 and an empty JSON object.
+	// Discard answers the candidate's traffic as the socket's protocol does, and drops it.
 	Discard Policy = "discard"
 	// Pair compares the candidate's traffic with the reference's, as the socket's protocol does.
 	// Only the reference's traffic leaves the proxy.
@@ -81,8 +81,8 @@ func (t Target) IsZero() bool {
 type Socket struct {
 	// Policy is what SPECTRE does with the socket's traffic.
 	Policy Policy `json:"policy"`
-	// Protocol compares the traffic of a paired socket.
-	Protocol model.Protocol `json:"protocol,omitzero"`
+	// Protocol is the protocol of the socket's traffic, whose provider serves the socket.
+	Protocol model.Protocol `json:"protocol"`
 	// Candidate is the address the candidate connects to: host:port or unix:<path|@abstract>.
 	Candidate string `json:"candidate"`
 	// Reference is the address the reference connects to, for a paired socket.
@@ -104,19 +104,13 @@ func (s *Socket) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// key is the socket policy that serves the socket: the protocol of a paired or forwarded socket serves it.
+// key is the socket policy that serves the socket: its protocol's.
 func (s Socket) key() (socketKey, error) {
-	switch s.Policy {
-	case Pair, Forward:
-		if s.Protocol == "" {
-			return socketKey{}, errors.Errorf("has policy %s, so it needs a protocol", s.Policy)
-		}
-	case Discard:
-		if s.Protocol != "" {
-			return socketKey{}, errors.Errorf("has policy %s, so it takes no protocol", s.Policy)
-		}
-	default:
+	if !slices.Contains([]Policy{Forward, Discard, Pair}, s.Policy) {
 		return socketKey{}, errors.Errorf("has policy %q, which is none of %s, %s, or %s", s.Policy, Forward, Discard, Pair)
+	}
+	if s.Protocol == "" {
+		return socketKey{}, errors.Errorf("has policy %s, so it needs a protocol", s.Policy)
 	}
 	return socketKey{policy: s.Policy, protocol: s.Protocol}, nil
 }
@@ -164,99 +158,70 @@ type NamedSocket struct {
 	Socket Socket
 }
 
-// socketKey identifies a socket policy that one provider serves. The key of a paired or
-// forwarded socket has its protocol, and only that protocol's provider serves it.
+// socketKey identifies a socket policy that the provider of protocol serves.
 type socketKey struct {
 	policy   Policy
 	protocol model.Protocol
 }
 
-// servedPolicy is a socket policy with the provider that serves it.
-type servedPolicy struct {
-	provider model.Protocol
-	policy   SocketPolicy
-}
-
 // sockets is a Kong plugin that parses the [socket.<name>] tables of the config file.
 type sockets struct {
-	Sockets map[string]Socket `name:"socket" placeholder:"NAME" help:"Socket a service is pointed at, by name. Set each as a [socket.<name>] table in the --config file, with policy forward, discard, or pair, and the fields the policy takes."`
+	Sockets map[string]Socket `name:"socket" placeholder:"NAME" help:"Socket a service is pointed at, by name. Set each as a [socket.<name>] table in the --config file, with policy forward, discard, or pair, its protocol, and the fields the policy takes."`
 }
 
-// validate checks each socket against the policy that serves it, and that no address is listened on twice.
-func (s sockets) validate(served map[socketKey]servedPolicy) error {
-	listened := map[string]string{}
+// validate checks each socket against the policy that serves it.
+func (s sockets) validate(served map[socketKey]SocketPolicy) error {
 	for _, name := range slices.Sorted(maps.Keys(s.Sockets)) {
-		socket := s.Sockets[name]
-		policy, err := s.policy(socket, served)
-		if err != nil {
+		if _, err := s.policy(s.Sockets[name], served); err != nil {
 			return errors.Wrapf(err, "socket %s", name)
-		}
-		for _, listen := range socket.listens(name, policy.policy.Transport) {
-			if other, taken := listened[listen.Address]; taken {
-				return errors.Errorf("sockets %s and %s both listen on %s", other, name, listen.Address)
-			}
-			listened[listen.Address] = name
 		}
 	}
 	return nil
 }
 
 // policy returns the served policy of socket, once the socket has what it needs and takes.
-func (s sockets) policy(socket Socket, served map[socketKey]servedPolicy) (servedPolicy, error) {
+func (s sockets) policy(socket Socket, served map[socketKey]SocketPolicy) (SocketPolicy, error) {
 	if socket.Candidate == "" {
-		return servedPolicy{}, errors.New("needs a candidate address")
+		return SocketPolicy{}, errors.New("needs a candidate address")
 	}
 	key, err := socket.key()
 	if err != nil {
-		return servedPolicy{}, err
+		return SocketPolicy{}, err
 	}
 	policy, ok := served[key]
 	if !ok {
-		return servedPolicy{}, errors.Errorf("has policy %s, which no registered protocol serves", socketPolicyName(key))
+		return SocketPolicy{}, errors.Errorf("has policy %s, which no registered protocol serves", socketPolicyName(key))
 	}
-	if err := socket.check(policy.policy); err != nil {
-		return servedPolicy{}, errors.Errorf("has policy %s, %s", socketPolicyName(key), err)
+	if err := socket.check(policy); err != nil {
+		return SocketPolicy{}, errors.Errorf("has policy %s, %s", socketPolicyName(key), err)
 	}
 	return policy, nil
 }
 
-// served returns provider's sockets by name.
-func (s sockets) served(provider model.Protocol, served map[socketKey]servedPolicy) map[string]Socket {
+// served returns protocol's sockets by name.
+func (s sockets) served(protocol model.Protocol) map[string]Socket {
 	sockets := map[string]Socket{}
 	for name, socket := range s.Sockets {
-		if _, ok := socket.servedBy(provider, served); ok {
+		if socket.Protocol == protocol {
 			sockets[name] = socket
 		}
 	}
 	return sockets
 }
 
-// listens names the listeners of provider's sockets, in socket name order.
-func (s sockets) listens(provider model.Protocol, served map[socketKey]servedPolicy) []Listen {
+// listens names the listeners of protocol's sockets, in socket name order.
+func (s sockets) listens(protocol model.Protocol, served map[socketKey]SocketPolicy) []Listen {
 	listens := []Listen{}
 	for _, name := range slices.Sorted(maps.Keys(s.Sockets)) {
 		socket := s.Sockets[name]
-		if policy, ok := socket.servedBy(provider, served); ok {
+		if policy, ok := served[socketKey{policy: socket.Policy, protocol: protocol}]; ok && socket.Protocol == protocol {
 			listens = append(listens, socket.listens(name, policy.Transport)...)
 		}
 	}
 	return listens
 }
 
-// servedBy returns the policy of the socket when provider serves it.
-func (s Socket) servedBy(provider model.Protocol, served map[socketKey]servedPolicy) (SocketPolicy, bool) {
-	key, err := s.key()
-	if err != nil {
-		return SocketPolicy{}, false
-	}
-	policy, ok := served[key]
-	return policy.policy, ok && policy.provider == provider
-}
-
-// socketPolicyName names the policy of key, with its protocol for a paired or forwarded socket.
+// socketPolicyName names the policy of key, with its protocol.
 func socketPolicyName(key socketKey) string {
-	if key.protocol == "" {
-		return string(key.policy)
-	}
 	return string(key.policy) + " with protocol " + string(key.protocol)
 }

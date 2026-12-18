@@ -12,18 +12,9 @@ import (
 	"github.com/block/spectre/internal/protocols"
 )
 
-// requiredPlaceholder fills a required field while Kong applies the defaults, which fails on one left empty.
-const requiredPlaceholder = "placeholder"
-
-// Config contains the command-line configuration of the HTTP proxies. The limits
-// that the flags leave out are the defaults of IngressConfig and EgressConfig.
+// Config contains the command-line configuration of the HTTP proxies. The ingress and sockets
+// are tables of the config file, and the limits the flags leave out are the proxies' defaults.
 type Config struct {
-	// Listen is the public ingress address that clients send traffic to.
-	Listen string `default:"127.0.0.1:50050" help:"Public ingress address: host:port, or unix:<path|@abstract> for a unix socket."`
-	// ReferenceURL is where ingress reaches the reference service.
-	ReferenceURL string `name:"reference-url" required:"" help:"Reference service URL: http, https, h2c, or http+unix:<socket> / h2c+unix:<socket>."`
-	// CandidateURL is where ingress reaches the candidate service.
-	CandidateURL string `name:"candidate-url" required:"" help:"Candidate service URL on a loopback IP or unix socket: http, https, h2c, http+unix, or h2c+unix."`
 	// Reflection loads and compares both backends' descriptors via gRPC reflection.
 	Reflection bool `name:"reflection" negatable:"" default:"true" help:"Load backend descriptors with gRPC reflection and require them to match; disable to compare using only the static descriptors. Ingress is ready only once both backends accept."`
 	// CandidateStartupTimeout bounds how long the candidate has to accept a first connection.
@@ -32,15 +23,12 @@ type Config struct {
 	Descriptors descriptors.Config `embed:""`
 }
 
-// NewConfig returns the default HTTP configuration, without the backends it requires.
+// NewConfig returns the default HTTP configuration.
 func NewConfig() Config {
-	// ApplyDefaults validates required fields, so seed them while applying tag defaults.
-	config := Config{ReferenceURL: requiredPlaceholder, CandidateURL: requiredPlaceholder}
+	config := Config{}
 	if err := kong.ApplyDefaults(&config); err != nil {
 		panic(errors.Wrap(err, "apply HTTP defaults"))
 	}
-	config.ReferenceURL = ""
-	config.CandidateURL = ""
 	return config
 }
 
@@ -52,12 +40,12 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// ingressConfig builds the ingress proxy configuration.
-func (c Config) ingressConfig() IngressConfig {
+// ingressConfig builds the configuration of the ingress proxy of an [ingress.<name>] table.
+func (c Config) ingressConfig(ingress protocols.Ingress) IngressConfig {
 	config := NewIngressConfig()
-	config.Listen = c.Listen
-	config.Reference = c.ReferenceURL
-	config.Candidate = c.CandidateURL
+	config.Listen = ingress.Listen
+	config.Reference = ingress.Reference
+	config.Candidate = ingress.Candidate
 	config.Reflection = c.Reflection
 	config.CandidateStartupTimeout = c.CandidateStartupTimeout
 	config.Descriptors = c.Descriptors

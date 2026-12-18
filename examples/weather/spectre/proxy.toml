@@ -1,4 +1,10 @@
-# Sockets of the local weather example. Paths are relative to the repository root.
+# Ingress and sockets of the local weather example. Paths are relative to the repository root.
+
+[ingress.weather]
+protocol = "http"
+listen = "unix:dist/sockets/ingress.sock"
+reference = "http://127.0.0.1:50054"
+candidate = "http://127.0.0.1:50055"
 
 [socket.egress]
 policy = "pair"
