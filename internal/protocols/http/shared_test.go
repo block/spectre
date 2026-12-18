@@ -165,7 +165,7 @@ func newIngressOn(
 ) (*testIngress, error) {
 	t.Helper()
 	runtime := built.runtime(nodesOf(migration))
-	ingress, err := httpprotocol.NewIngress(t.Context(), config, built.HTTP, runtime, runtime.Ingress.MustGet(), transport, loader)
+	ingress, err := httpprotocol.NewIngress(t.Context(), config, built.HTTP, runtime.Scripts, runtime.Ingress.MustGet(), transport, loader)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}

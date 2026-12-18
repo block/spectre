@@ -1,0 +1,23 @@
+# Ingress and sockets of the local weather example. Paths are relative to the repository root.
+
+[ingress.weather]
+protocol = "http"
+listen = "unix:dist/sockets/ingress.sock"
+reference = "http://127.0.0.1:50054"
+candidate = "http://127.0.0.1:50055"
+
+[socket.egress]
+policy = "pair"
+protocol = "http"
+reference = "unix:dist/sockets/egress-reference.sock"
+candidate = "unix:dist/sockets/egress-candidate.sock"
+
+[socket.egress.target]
+"forecasts.example" = "http://127.0.0.1:50053"
+
+[socket.db]
+policy = "pair"
+protocol = "mysql"
+reference = "unix:dist/sockets/mysql-reference.sock"
+candidate = "unix:dist/sockets/mysql-candidate.sock"
+target = "127.0.0.1:53306"

@@ -47,6 +47,8 @@ const fallbackVersion = "8.0.0"
 // Server serves reference and candidate MySQL connections on separate listeners.
 // Candidate statements never reach a database under any condition.
 type Server struct {
+	// socket names the listeners of the paired socket.
+	socket string
 	// upstream is the database that reference connections reach.
 	upstream string
 	// user and passwordFile are the proxy's credentials for the database.
@@ -69,18 +71,22 @@ type Server struct {
 	facts   Option[upstreamFacts]
 }
 
-// New returns a MySQL proxy that pairs the units of statements on the egress side, as the replacements
+// New returns a MySQL proxy that pairs statements on the socket's egress side, as the replacements
 // that scripts declared through the handle say. The mirror owns the side's candidates and engine.
-func New(config Config, handle scripted.Handle, runtime protocols.Runtime, side protocols.Side) (*Server, error) {
+func New(config Config, handle scripted.Handle, runtime protocols.Runtime, socket protocols.NamedSocket) (*Server, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	if !config.Enabled() {
-		return nil, errors.New("MySQL upstream is required")
+	if err := config.validateListens(socket.Socket.Reference, socket.Socket.Candidate); err != nil {
+		return nil, err
 	}
 	upstreamTLS, err := upstreamTLS(config.UpstreamCA)
 	if err != nil {
 		return nil, err
+	}
+	side, hasEgress := runtime.Egress.Get()
+	if !hasEgress {
+		return nil, errors.New("MySQL needs an egress side")
 	}
 	if runtime.Scripts == nil || runtime.Schema == nil || side.Candidates == nil || side.Health == nil {
 		return nil, errors.New("scripts, schema, candidates and health are required")
@@ -91,7 +97,8 @@ func New(config Config, handle scripted.Handle, runtime protocols.Runtime, side 
 	}
 	parser := normaliser.NewParser()
 	return &Server{
-		upstream:     config.Upstream,
+		socket:       socket.Name,
+		upstream:     socket.Socket.Target.Address,
 		user:         config.UpstreamUser,
 		passwordFile: config.UpstreamPasswordFile,
 		upstreamTLS:  upstreamTLS,
@@ -110,7 +117,7 @@ func New(config Config, handle scripted.Handle, runtime protocols.Runtime, side 
 // Serve accepts reference and candidate connections until the context is cancelled,
 // then closes them and waits for their handlers. Egress is ready once it serves.
 func (s *Server) Serve(ctx context.Context, listeners protocols.Listeners) error {
-	reference, candidate := listeners.Streams[ReferenceListener], listeners.Streams[CandidateListener]
+	reference, candidate := listeners.Streams[protocols.ReferenceListener(s.socket)], listeners.Streams[protocols.CandidateListener(s.socket)]
 	if reference == nil || candidate == nil {
 		return errors.New("MySQL listeners are not open")
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/gobwas/glob"
 
 	"github.com/block/spectre/internal/baggage"
+	"github.com/block/spectre/internal/comparison"
 	"github.com/block/spectre/internal/descriptors"
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/httpservice"
@@ -61,7 +62,7 @@ func NewEgress(
 	ctx context.Context,
 	config EgressConfig,
 	handle script.Handle,
-	runtime protocols.Runtime,
+	scripts *comparison.Scripts,
 	side protocols.Side,
 	transport nethttp.RoundTripper,
 ) (*Egress, error) {
@@ -71,7 +72,7 @@ func NewEgress(
 	if transport == nil {
 		return nil, errors.New("transport is required")
 	}
-	if runtime.Scripts == nil || side.Spools == nil || side.Candidates == nil || side.Health == nil || side.SourceResponse == nil {
+	if scripts == nil || side.Spools == nil || side.Candidates == nil || side.Health == nil || side.SourceResponse == nil {
 		return nil, errors.New("scripts, spools, candidates, health and source responses are required")
 	}
 	candidateListen := netaddr.ParseListen(config.CandidateListen)
@@ -87,11 +88,11 @@ func NewEgress(
 	if err != nil {
 		return nil, errors.Wrap(err, "load static descriptors")
 	}
-	routes, err := route.NewMatcher(runtime.Scripts.Endpoints(), handle.Declared(runtime.Scripts.Program()).Rules)
+	routes, err := route.NewMatcher(scripts.Endpoints(), handle.Declared(scripts.Program()).Rules)
 	if err != nil {
 		return nil, errors.Wrap(err, "configure request hashing")
 	}
-	decoder, err := message.New(runtime.Scripts, handle, static, routes, config.ComparisonMaxBodyBytes)
+	decoder, err := message.New(scripts, handle, static, routes, config.ComparisonMaxBodyBytes)
 	if err != nil {
 		return nil, errors.Wrap(err, "configure request decoding")
 	}

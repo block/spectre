@@ -19,23 +19,24 @@ import (
 // Server serves events on the reference's and the candidate's listeners. Each shadowed run is
 // an ingress request, and each trigger an egress call.
 type Server struct {
+	// socket names the listeners of the paired socket.
+	socket    string
 	reference http.Handler
 	candidate *candidateService
 	runs      *runs
 	healths   []*health.Handler
 }
 
-// New builds the event server from what scripts declared through the handle.
+// New builds the event server on the paired socket from what scripts declared through the handle.
 //
 //nolint:narrowdeps // Package constructors take the whole parsed config.
-func New(config Config, handle script.Handle, runtime protocols.Runtime, ingress, egress protocols.Side) (*Server, error) {
-	if runtime.Scripts == nil || runtime.Schema == nil {
-		return nil, errors.New("events need scripts and a schema")
+func New(config Config, handle script.Handle, runtime protocols.Runtime, socket protocols.NamedSocket) (*Server, error) {
+	if err := validateListens(socket.Socket.Reference, socket.Socket.Candidate); err != nil {
+		return nil, err
 	}
-	for _, side := range []protocols.Side{ingress, egress} {
-		if side.Candidates == nil || side.Quarantiner == nil || side.Health == nil {
-			return nil, errors.New("events need candidates, a quarantiner and health on both sides")
-		}
+	ingress, egress, err := sides(runtime)
+	if err != nil {
+		return nil, err
 	}
 	declared := handle.Declared(runtime.Scripts.Program())
 	if err := checkMappings(runtime.Schema, declared); err != nil {
@@ -45,12 +46,39 @@ func New(config Config, handle script.Handle, runtime protocols.Runtime, ingress
 	declaredRules := newRules(declared)
 	shadowed := newRuns(mapper, ingress, config.RunTimeout, config.RunQueue)
 	return &Server{
+		socket: socket.Name,
 		reference: newReferenceService(mapper, declaredRules, stateTypes(ingress.Nodes), ingress.Quarantiner,
 			egress.Reference, ingress.Bypassed, egress.Bypassed, ingress.Candidates.QuarantineStatus, shadowed).handler(),
 		candidate: newCandidateService(mapper, declaredRules, ingress.Candidates, ingress.Quarantiner, egress, shadowed),
 		runs:      shadowed,
 		healths:   []*health.Handler{ingress.Health, egress.Health},
 	}, nil
+}
+
+// sides returns the runtime's ingress and egress sides, once it has everything events need.
+func sides(runtime protocols.Runtime) (ingress, egress protocols.Side, err error) {
+	ingress, hasIngress := runtime.Ingress.Get()
+	egress, hasEgress := runtime.Egress.Get()
+	if !hasIngress || !hasEgress {
+		return ingress, egress, errors.New("events need an ingress and an egress side, scripts and a schema")
+	}
+	if runtime.Scripts == nil || runtime.Schema == nil {
+		return ingress, egress, errors.New("events need an ingress and an egress side, scripts and a schema")
+	}
+	for _, side := range []protocols.Side{ingress, egress} {
+		if err := checkSide(side); err != nil {
+			return ingress, egress, err
+		}
+	}
+	return ingress, egress, nil
+}
+
+// checkSide checks that side has the candidates, quarantiner and health that events use.
+func checkSide(side protocols.Side) error {
+	if side.Candidates == nil || side.Quarantiner == nil || side.Health == nil {
+		return errors.New("events need candidates, a quarantiner and health on both sides")
+	}
+	return nil
 }
 
 // checkMappings fails startup for a mapping whose types the schema lacks.
@@ -82,7 +110,7 @@ func checkMappings(loaded *schema.Schema, declared script.Declarations) error {
 // Serve serves both listeners until the context is cancelled, then ends the runs and triggers
 // still pairing. The mirror stops candidate work first, which ends the candidate's run streams.
 func (s *Server) Serve(ctx context.Context, listeners protocols.Listeners) error {
-	reference, candidate := listeners.Streams[ReferenceListener], listeners.Streams[CandidateListener]
+	reference, candidate := listeners.Streams[protocols.ReferenceListener(s.socket)], listeners.Streams[protocols.CandidateListener(s.socket)]
 	if reference == nil || candidate == nil {
 		return errors.New("event listeners are not open")
 	}

@@ -13,11 +13,14 @@ import (
 var moduleDeclaration string
 
 // ModuleDeclaration returns the TypeScript declaration of the spectre module: its shared
-// declarations, then each binding's members and payloads.
+// declarations, then each binding's members and payloads. Empty bindings add nothing.
 func ModuleDeclaration(bindings []Binding) string {
 	var declaration strings.Builder
 	declaration.WriteString(moduleDeclaration)
 	for _, binding := range bindings {
+		if binding.Members() == "" && binding.Payloads() == "" {
+			continue
+		}
 		declaration.WriteString("\n")
 		declaration.WriteString(binding.Members())
 		declaration.WriteString("\n")

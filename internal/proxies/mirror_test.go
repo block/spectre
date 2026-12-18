@@ -2,6 +2,7 @@ package proxies_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -47,17 +48,30 @@ func TestProxyMirrorsServicesThatRunElsewhere(t *testing.T) {
 	registry := protocols.NewRegistry()
 	assert.NoError(t, registry.Register(httpprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(statsdprotocol.NewProvider()))
-	protocolstest.Configure(t, registry.Plugins(),
-		"--listen=unix:"+socket("ingress.sock"),
-		"--reference-url="+reference.URL,
-		"--candidate-url="+candidate.URL,
-		"--reference-egress-listen=unix:"+socket("egress-reference.sock"),
-		"--candidate-egress-listen=unix:"+socket("egress-candidate.sock"),
-		"--no-reflection",
-		"--statsd-reference-listen=unix:"+socket("statsd-reference.sock"),
-		"--statsd-candidate-listen=unix:"+socket("statsd-candidate.sock"),
-		"--statsd-forward=unix:"+socket("agent.sock"),
-	)
+	configFile := fmt.Sprintf(`
+[ingress.api]
+protocol = "http"
+listen = %q
+reference = %q
+candidate = %q
+
+[socket.egress]
+policy = "pair"
+protocol = "http"
+reference = %q
+candidate = %q
+target = "http://127.0.0.1:1"
+
+[socket.metrics]
+policy = "pair"
+protocol = "statsd"
+reference = %q
+candidate = %q
+target = %q
+`, "unix:"+socket("ingress.sock"), reference.URL, candidate.URL,
+		"unix:"+socket("egress-reference.sock"), "unix:"+socket("egress-candidate.sock"),
+		"unix:"+socket("statsd-reference.sock"), "unix:"+socket("statsd-candidate.sock"), "unix:"+socket("agent.sock"))
+	protocolstest.ConfigureFile(t, registry.Plugins(), configFile, "--no-reflection")
 	proxy, err := proxies.New(t.Context(), config, registry)
 	assert.NoError(t, err)
 
@@ -104,15 +118,12 @@ func TestEgressHealthIncludesMySQL(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := shortSocketDir(t)
 			socket := func(name string) string { return filepath.Join(dir, name) }
+			var configFile string
 			var args []string
 			if upstream != "" {
-				args = []string{
-					"--mysql-upstream=" + upstream,
-					"--mysql-upstream-user=spectre",
-					"--mysql-upstream-password-file=" + filepath.Join(dir, "password"),
-					"--mysql-reference-listen=unix:" + socket("mysql-reference.sock"),
-					"--mysql-candidate-listen=unix:" + socket("mysql-candidate.sock"),
-				}
+				configFile = fmt.Sprintf("[socket.db]\npolicy = \"pair\"\nprotocol = \"mysql\"\nreference = %q\ncandidate = %q\ntarget = %q\n",
+					"unix:"+socket("mysql-reference.sock"), "unix:"+socket("mysql-candidate.sock"), upstream)
+				args = []string{"--mysql-upstream-user=spectre", "--mysql-upstream-password-file=" + filepath.Join(dir, "password")}
 			}
 			config := proxies.NewConfig()
 			config.EgressHealthListen = "unix:" + socket("egress-health.sock")
@@ -121,7 +132,7 @@ func TestEgressHealthIncludesMySQL(t *testing.T) {
 			config.SchemaDir = t.TempDir()
 			registry := protocols.NewRegistry()
 			assert.NoError(t, registry.Register(mysqlprotocol.NewProvider()))
-			protocolstest.Configure(t, registry.Plugins(), args...)
+			protocolstest.ConfigureFile(t, registry.Plugins(), configFile, args...)
 			proxy, err := proxies.New(t.Context(), config, registry)
 			assert.NoError(t, err)
 			ctx, cancel := context.WithCancel(t.Context())

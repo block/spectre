@@ -15,7 +15,6 @@ import (
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/netaddr"
 	"github.com/block/spectre/internal/protocols"
-	statsdprotocol "github.com/block/spectre/internal/protocols/statsd"
 	"github.com/block/spectre/internal/protocols/statsd/scripted"
 )
 
@@ -57,23 +56,26 @@ func newStatsD(t *testing.T) (created *StatsD, listeners protocols.Listeners) {
 		agentPath: filepath.Join(dir, "agent.sock"),
 	}
 	return created, protocols.Listeners{Datagrams: map[string]net.PacketConn{
-		statsdprotocol.ReferenceListener: listenDatagrams(t, created.reference),
-		statsdprotocol.CandidateListener: listenDatagrams(t, created.candidate),
+		protocols.ReferenceListener(statsdSocket): listenDatagrams(t, created.reference),
+		protocols.CandidateListener(statsdSocket): listenDatagrams(t, created.candidate),
 	}}
 }
 
-// flags are the proxy's flags for the sockets, with a window short enough for tests.
-func (s *StatsD) flags() []string {
-	return []string{
-		"--statsd-reference-listen=unix:" + s.reference,
-		"--statsd-candidate-listen=unix:" + s.candidate,
-		"--statsd-forward=unix:" + s.agentPath,
+// flags are the proxy's socket and flags for StatsD, with a window short enough for tests.
+func (s *StatsD) flags() proxyFlags {
+	return proxyFlags{args: []string{
 		"--statsd-window=" + statsdWindow.String(),
 		"--statsd-settle=" + statsdSettle.String(),
 		"--statsd-failing-windows=1",
 		"--statsd-min-total=0",
 		"--statsd-candidate-startup-timeout=0",
-	}
+	}, sockets: map[string]protocols.Socket{statsdSocket: {
+		Policy:    protocols.Pair,
+		Protocol:  statsdProtocol,
+		Reference: "unix:" + s.reference,
+		Candidate: "unix:" + s.candidate,
+		Target:    protocols.Target{Address: "unix:" + s.agentPath},
+	}}}
 }
 
 // SendReference sends datagram to the socket the reference's metrics go to.

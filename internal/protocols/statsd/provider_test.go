@@ -21,26 +21,18 @@ import (
 	"github.com/block/spectre/internal/proxy"
 )
 
-func TestProviderListensOnTheConfiguredDatagramSockets(t *testing.T) {
-	forwarded := statsd.NewConfig()
-	forwarded.ReferenceListen, forwarded.CandidateListen, forwarded.Forward = "unix:@reference.sock", "unix:@candidate.sock", "unix:@veneur.sock"
-	candidateOnly := statsd.NewConfig()
-	candidateOnly.CandidateListen = "127.0.0.1:8125"
-	for name, test := range map[string]struct {
-		config   statsd.Config
-		expected []protocols.Listen
-	}{
-		"Disabled": {config: statsd.NewConfig(), expected: []protocols.Listen{}},
-		"CandidateOnly": {config: candidateOnly, expected: []protocols.Listen{
-			{Name: "candidate", Address: "127.0.0.1:8125", Transport: protocols.Datagram},
-		}},
-		"Forwarded": {config: forwarded, expected: []protocols.Listen{
-			{Name: "reference", Address: "unix:@reference.sock", Transport: protocols.Datagram},
-			{Name: "candidate", Address: "unix:@candidate.sock", Transport: protocols.Datagram},
-		}},
+// A relayed socket needs a reference and a target together, as the reference's metrics go to the target.
+func TestNewRejectsAReferenceWithoutATarget(t *testing.T) {
+	for name, socket := range map[string]protocols.Socket{
+		"ReferenceWithoutTarget": {Policy: protocols.Pair, Protocol: "statsd", Candidate: "unix:@candidate.sock", Reference: "unix:@reference.sock"},
+		"TargetWithoutReference": {Policy: protocols.Pair, Protocol: "statsd", Candidate: "unix:@candidate.sock", Target: protocols.Target{Address: "unix:@veneur.sock"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, test.expected, statsd.NewProvider().Listens(test.config))
+			provider := statsd.NewProvider()
+			runtime, _ := egressRuntime(t, provider, "")
+			runtime.Sockets = map[string]protocols.Socket{"metrics": socket}
+			_, err := provider.New(t.Context(), statsd.NewConfig(), runtime)
+			assert.EqualError(t, err, "StatsD socket metrics needs a target exactly when it has a reference")
 		})
 	}
 }
@@ -71,7 +63,8 @@ func TestServeForwardsTheReferenceAndDiscardsTheCandidate(t *testing.T) {
 	agent := listen(t, dir+"/agent.sock")
 	provider := statsd.NewProvider()
 	runtime, _ := egressRuntime(t, provider, "")
-	server, err := provider.New(t.Context(), relayConfig(dir), runtime)
+	runtime.Sockets = relaySockets(dir)
+	server, err := provider.New(t.Context(), statsd.NewConfig(), runtime)
 	assert.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	served := make(chan error, 1)
@@ -96,7 +89,8 @@ func TestServeQuarantinesACandidateThatLeavesOutAComparedMetric(t *testing.T) {
 		egress.statsd("framework.http.response_codes").compare({ total: { upper: 0.1, lower: 0.1 } });
 		egress.statsd("jvm.**").ignore();
 	`)
-	config := relayConfig(dir)
+	runtime.Sockets = relaySockets(dir)
+	config := statsd.NewConfig()
 	config.Window, config.Settle, config.CandidateStartupTimeout = 200*time.Millisecond, 50*time.Millisecond, 0
 	config.FailingWindows, config.MinTotal = 1, 0
 	server, err := provider.New(t.Context(), config, runtime)
@@ -123,19 +117,26 @@ func TestServeQuarantinesACandidateThatLeavesOutAComparedMetric(t *testing.T) {
 	assert.NoError(t, <-served)
 }
 
-// relayConfig configures the reference, candidate and agent sockets in dir.
-func relayConfig(dir string) statsd.Config {
-	config := statsd.NewConfig()
-	config.ReferenceListen, config.CandidateListen, config.Forward = "unix:"+dir+"/reference.sock", "unix:"+dir+"/candidate.sock", "unix:"+dir+"/agent.sock"
-	return config
+// relaySocket names the paired StatsD socket of the relay tests.
+const relaySocket = "metrics"
+
+// relaySockets pairs the reference and candidate sockets in dir, with the agent's as the target.
+func relaySockets(dir string) map[string]protocols.Socket {
+	return map[string]protocols.Socket{relaySocket: {
+		Policy:    protocols.Pair,
+		Protocol:  "statsd",
+		Candidate: "unix:" + dir + "/candidate.sock",
+		Reference: "unix:" + dir + "/reference.sock",
+		Target:    protocols.Target{Address: "unix:" + dir + "/agent.sock"},
+	}}
 }
 
 // relayListeners opens the reference and candidate sockets in dir.
 func relayListeners(t *testing.T, dir string) protocols.Listeners {
 	t.Helper()
 	return protocols.Listeners{Datagrams: map[string]net.PacketConn{
-		statsd.ReferenceListener: listen(t, dir+"/reference.sock"),
-		statsd.CandidateListener: listen(t, dir+"/candidate.sock"),
+		protocols.ReferenceListener(relaySocket): listen(t, dir+"/reference.sock"),
+		protocols.CandidateListener(relaySocket): listen(t, dir+"/candidate.sock"),
 	}}
 }
 

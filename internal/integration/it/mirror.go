@@ -34,7 +34,6 @@ import (
 	"github.com/block/spectre/internal/protocols/http/script"
 	mysqlprotocol "github.com/block/spectre/internal/protocols/mysql"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
-	"github.com/block/spectre/internal/protocols/protocolstest"
 	statsdprotocol "github.com/block/spectre/internal/protocols/statsd"
 	"github.com/block/spectre/internal/proxies"
 	spectreserver "github.com/block/spectre/internal/server"
@@ -63,6 +62,18 @@ const (
 	mysqlProtocol = scripted.Protocol
 	eventProtocol = eventscript.Protocol
 )
+
+// Names of the paired sockets that the services send their dependency calls, statements,
+// metrics and events to.
+const (
+	egressSocket = "egress"
+	mysqlSocket  = "db"
+	statsdSocket = "metrics"
+	eventSocket  = "events"
+)
+
+// ingressName names the ingress that the test sends client requests to.
+const ingressName = "api"
 
 // Egress is where a service sends its dependency calls, with the transport to
 // send them on.
@@ -203,50 +214,51 @@ func (s *setup) serveDependencies(t *testing.T) (received map[string]*Counter, d
 }
 
 // createDatabase creates the mirror's MySQL database, if it has one, and returns how
-// the proxy reaches it, as flags. It opens the MySQL provider's listeners in listeners.
-func (s *setup) createDatabase(t *testing.T, w *watch, listeners proxies.Listeners) (args []string, database Option[*Database]) {
+// the proxy reaches it. It opens the MySQL provider's listeners in listeners.
+func (s *setup) createDatabase(t *testing.T, w *watch, listeners proxies.Listeners) (flags proxyFlags, database Option[*Database]) {
 	t.Helper()
 	statements, ok := s.mysql.Get()
 	if !ok {
-		return nil, None[*Database]()
+		return proxyFlags{}, None[*Database]()
 	}
 	created := newDatabase(t, w, statements)
 	reference, candidate := listen(t), listen(t)
-	listeners.Providers[mysqlProtocol] = protocols.Listeners{Streams: map[string]net.Listener{mysqlprotocol.ReferenceListener: reference, mysqlprotocol.CandidateListener: candidate}}
-	args = created.connect(reference, candidate)
+	listeners.Providers[mysqlProtocol] = protocols.Listeners{Streams: map[string]net.Listener{
+		protocols.ReferenceListener(mysqlSocket): reference, protocols.CandidateListener(mysqlSocket): candidate,
+	}}
+	flags = created.connect(reference, candidate)
 	if size, found := s.mysqlSavedRepliesSize.Get(); found {
-		args = append(args, "--mysql-saved-replies-bytes="+strconv.Itoa(size))
+		flags.args = append(flags.args, "--mysql-saved-replies-bytes="+strconv.Itoa(size))
 	}
-	return args, Some(created)
+	return flags, Some(created)
 }
 
 // createStatsD opens the StatsD sockets, if the mirror has them, and returns the proxy's
 // flags for them. It opens the StatsD provider's listeners in listeners.
-func (s *setup) createStatsD(t *testing.T, listeners proxies.Listeners) (args []string, statsd Option[*StatsD]) {
+func (s *setup) createStatsD(t *testing.T, listeners proxies.Listeners) (flags proxyFlags, statsd Option[*StatsD]) {
 	t.Helper()
 	if !s.statsd {
-		return nil, None[*StatsD]()
+		return proxyFlags{}, None[*StatsD]()
 	}
 	created, opened := newStatsD(t)
 	listeners.Providers[statsdProtocol] = opened
 	return created.flags(), Some(created)
 }
 
-// serveEvents opens the event listeners, if the mirror serves events, and returns the proxy's flags for them.
-func (s *setup) serveEvents(t *testing.T, listeners proxies.Listeners) (args []string, events Option[*EventServices]) {
+// serveEvents opens the event listeners, if the mirror serves events, and returns the proxy's socket for them.
+func (s *setup) serveEvents(t *testing.T, listeners proxies.Listeners) (flags proxyFlags, events Option[*EventServices]) {
 	t.Helper()
 	if !s.events {
-		return nil, None[*EventServices]()
+		return proxyFlags{}, None[*EventServices]()
 	}
 	reference, candidate := listen(t), listen(t)
 	listeners.Providers[eventProtocol] = protocols.Listeners{Streams: map[string]net.Listener{
-		eventprotocol.ReferenceListener: reference, eventprotocol.CandidateListener: candidate,
+		protocols.ReferenceListener(eventSocket): reference, protocols.CandidateListener(eventSocket): candidate,
 	}}
-	args = []string{
-		"--event-reference-listen=" + reference.Addr().String(),
-		"--event-candidate-listen=" + candidate.Addr().String(),
-	}
-	return args, Some(newEventServices(t, reference, candidate))
+	flags.sockets = map[string]protocols.Socket{eventSocket: {
+		Policy: protocols.Pair, Protocol: eventProtocol, Reference: reference.Addr().String(), Candidate: candidate.Addr().String(),
+	}}
+	return flags, Some(newEventServices(t, reference, candidate))
 }
 
 // writeScripts returns the directory of the comparison scripts, writing those
@@ -296,23 +308,26 @@ func (s *setup) writeSchema(t *testing.T) string {
 }
 
 // proxyConfig configures the mirror shared by the protocols, and returns the flags of the HTTP
-// protocol in front of the services on listeners.
+// protocol, with its ingress in front of the services on listeners and its paired egress socket.
 func (s *setup) proxyConfig(listeners proxies.Listeners, reference, candidate net.Listener,
 	destinations map[string]string, scriptsDir, schemaDir, serverURL string,
-) (config proxies.Config, httpArgs []string) {
+) (config proxies.Config, httpFlags proxyFlags) {
 	bound := listeners.Providers[httpProtocol].Streams
-	httpArgs = []string{
-		"--listen=" + bound[httpprotocol.IngressListener].Addr().String(),
-		"--reference-url=h2c://" + reference.Addr().String(),
-		"--candidate-url=h2c://" + candidate.Addr().String(),
-		"--reference-egress-listen=" + bound[httpprotocol.ReferenceEgressListener].Addr().String(),
-		"--candidate-egress-listen=" + bound[httpprotocol.CandidateEgressListener].Addr().String(),
-	}
-	for host, url := range destinations {
-		httpArgs = append(httpArgs, "--destination="+host+"="+url)
-	}
+	httpFlags.ingresses = map[string]protocols.Ingress{ingressName: {
+		Protocol:  httpProtocol,
+		Listen:    bound[protocols.IngressListener(ingressName)].Addr().String(),
+		Reference: "h2c://" + reference.Addr().String(),
+		Candidate: "h2c://" + candidate.Addr().String(),
+	}}
+	httpFlags.sockets = map[string]protocols.Socket{egressSocket: {
+		Policy:    protocols.Pair,
+		Protocol:  httpProtocol,
+		Reference: bound[protocols.ReferenceListener(egressSocket)].Addr().String(),
+		Candidate: bound[protocols.CandidateListener(egressSocket)].Addr().String(),
+		Target:    protocols.Target{Hosts: destinations},
+	}}
 	if s.descriptorsDir != "" {
-		httpArgs = append(httpArgs, "--descriptors-dir="+s.descriptorsDir)
+		httpFlags.args = append(httpFlags.args, "--descriptors-dir="+s.descriptorsDir)
 	}
 	config = proxies.NewConfig()
 	config.EgressHealthListen = listeners.EgressHealth.Addr().String()
@@ -323,7 +338,7 @@ func (s *setup) proxyConfig(listeners proxies.Listeners, reference, candidate ne
 	config.Server.Client.URL = serverURL
 	config.Server.KeepaliveInterval = keepaliveInterval
 	config.Server.Service, config.Server.Environment, config.Server.Revision = "integration", "integration", "candidate"
-	return config, httpArgs
+	return config, httpFlags
 }
 
 // Mirror is a running mirror, which stops when its test ends.
@@ -372,23 +387,23 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	})
 
 	bound := map[string]net.Listener{
-		httpprotocol.IngressListener:         listen(t),
-		httpprotocol.ReferenceEgressListener: listen(t),
-		httpprotocol.CandidateEgressListener: listen(t),
+		protocols.IngressListener(ingressName):    listen(t),
+		protocols.ReferenceListener(egressSocket): listen(t),
+		protocols.CandidateListener(egressSocket): listen(t),
 	}
 	listeners := proxies.Listeners{
 		Providers:    map[model.Protocol]protocols.Listeners{httpProtocol: {Streams: bound}},
 		EgressHealth: listen(t),
 		Health:       listen(t),
 	}
-	m.Ingress = newIngressEndpoint(t, httpClient, baseURL(bound[httpprotocol.IngressListener]))
-	m.ReferenceEgress = newEgressEndpoint(t, httpClient, baseURL(bound[httpprotocol.ReferenceEgressListener]))
-	m.CandidateEgress = newEgressEndpoint(t, httpClient, baseURL(bound[httpprotocol.CandidateEgressListener]))
-	mysqlArgs, database := setup.createDatabase(t, m.watch, listeners)
+	m.Ingress = newIngressEndpoint(t, httpClient, baseURL(bound[protocols.IngressListener(ingressName)]))
+	m.ReferenceEgress = newEgressEndpoint(t, httpClient, baseURL(bound[protocols.ReferenceListener(egressSocket)]))
+	m.CandidateEgress = newEgressEndpoint(t, httpClient, baseURL(bound[protocols.CandidateListener(egressSocket)]))
+	mysqlFlags, database := setup.createDatabase(t, m.watch, listeners)
 	m.mysql = database
-	statsdArgs, statsd := setup.createStatsD(t, listeners)
+	statsdFlags, statsd := setup.createStatsD(t, listeners)
 	m.statsd = statsd
-	eventArgs, events := setup.serveEvents(t, listeners)
+	eventFlags, events := setup.serveEvents(t, listeners)
 	m.events = events
 	referenceListener, candidateListener := listen(t), listen(t)
 	m.Reference = serveService(t, referenceListener, referenceService, m.ReferenceEgress.url(), m.mysqlHandle(false))
@@ -396,14 +411,14 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	dependencies, destinations := setup.serveDependencies(t)
 	m.dependencies = dependencies
 
-	proxyConfig, httpArgs := setup.proxyConfig(listeners, referenceListener, candidateListener, destinations, scriptsDir, schemaDir, serverURL)
+	proxyConfig, httpFlags := setup.proxyConfig(listeners, referenceListener, candidateListener, destinations, scriptsDir, schemaDir, serverURL)
 	proxyConfig.StateFile = setup.writeMigrationState(t)
 	registry := protocols.NewRegistry()
 	assert.NoError(t, registry.Register(httpprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(mysqlprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(statsdprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(eventprotocol.NewProvider()))
-	protocolstest.Configure(t, registry.Plugins(), slices.Concat(httpArgs, mysqlArgs, statsdArgs, eventArgs)...)
+	configure(t, registry.Plugins(), httpFlags, mysqlFlags, statsdFlags, eventFlags)
 	proxy, err := proxies.New(ctx, proxyConfig, registry)
 	assert.NoError(t, err)
 	assert.NoError(t, proxy.StartListeners(ctx, listeners))

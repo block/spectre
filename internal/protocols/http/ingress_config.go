@@ -32,6 +32,9 @@ type IngressConfig struct {
 	ServerConfig `embed:""`
 }
 
+// requiredPlaceholder fills a required field while Kong applies the defaults, which fails on one left empty.
+const requiredPlaceholder = "placeholder"
+
 // NewIngressConfig returns the default ingress configuration.
 func NewIngressConfig() IngressConfig {
 	// ApplyDefaults validates required fields, so seed them while applying tag defaults.

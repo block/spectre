@@ -601,7 +601,7 @@ func (h *harness) Start(t *testing.T) (stop func() error) {
 	ctx, cancel := context.WithCancel(withLogs(t, h.Logs))
 	built := newShared(ctx, t, h.Engine, proxy.NewCandidatesConfig(), h.Spool)
 	runtime := built.runtime(None[[]state.KindNode]())
-	egressProxy, err := httpprotocol.NewEgress(ctx, h.Config, built.HTTP, runtime, runtime.Egress.MustGet(), http.DefaultTransport)
+	egressProxy, err := httpprotocol.NewEgress(ctx, h.Config, built.HTTP, runtime.Scripts, runtime.Egress.MustGet(), http.DefaultTransport)
 	assert.NoError(t, err)
 	// The mirror serves the egress health endpoints, so the harness does too.
 	probes := &http.Server{Handler: health.NewAll(egressProxy.Health()), ReadHeaderTimeout: 5 * time.Second}
@@ -666,7 +666,7 @@ func newEgress(t *testing.T, config httpprotocol.EgressConfig, engineConfig engi
 	t.Helper()
 	built := newShared(t.Context(), t, engineConfig, proxy.NewCandidatesConfig(), newSpoolConfig(t))
 	runtime := built.runtime(None[[]state.KindNode]())
-	return errors.WithStack2(httpprotocol.NewEgress(t.Context(), config, built.HTTP, runtime, runtime.Egress.MustGet(), http.DefaultTransport))
+	return errors.WithStack2(httpprotocol.NewEgress(t.Context(), config, built.HTTP, runtime.Scripts, runtime.Egress.MustGet(), http.DefaultTransport))
 }
 
 // quarantineRecord is a "Candidate quarantined" log record.

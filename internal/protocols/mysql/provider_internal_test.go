@@ -23,23 +23,27 @@ func TestProviderKindsAreEgressOnly(t *testing.T) {
 	}}, NewProvider().Kinds())
 }
 
-func TestProviderListens(t *testing.T) {
-	enabled := NewConfig()
-	enabled.Upstream = "db.example:3306"
-	enabled.ReferenceListen = "unix:/sockets/reference.sock"
-	enabled.CandidateListen = "unix:/sockets/candidate.sock"
+func TestConfigValidateSocket(t *testing.T) {
+	credentials := NewConfig()
+	credentials.UpstreamUser, credentials.UpstreamPasswordFile = "spectre", "/secrets/password"
+	local := protocols.Socket{Reference: "unix:/sockets/reference.sock", Candidate: "127.0.0.1:50071"}
 	for name, test := range map[string]struct {
-		config   Config
-		expected []protocols.Listen
+		config Config
+		socket protocols.Socket
+		err    string
 	}{
-		"Disabled": {config: NewConfig()},
-		"Enabled": {config: enabled, expected: []protocols.Listen{
-			{Name: "reference", Address: "unix:/sockets/reference.sock", Transport: protocols.Stream},
-			{Name: "candidate", Address: "unix:/sockets/candidate.sock", Transport: protocols.Stream},
-		}},
+		"Valid":           {config: credentials, socket: local},
+		"NoCredentials":   {config: NewConfig(), socket: local, err: "MySQL proxy needs an upstream user and upstream password file"},
+		"PublicReference": {config: credentials, socket: protocols.Socket{Reference: "0.0.0.0:50070", Candidate: local.Candidate}, err: "MySQL socket must listen on a loopback IP address or a unix socket"},
+		"PublicCandidate": {config: credentials, socket: protocols.Socket{Reference: local.Reference, Candidate: "0.0.0.0:50071"}, err: "MySQL socket must listen on a loopback IP address or a unix socket"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, test.expected, NewProvider().Listens(test.config))
+			err := test.config.validateListens(test.socket.Reference, test.socket.Candidate)
+			if test.err == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.EqualError(t, err, test.err)
 		})
 	}
 }

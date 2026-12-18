@@ -2,6 +2,7 @@ package proxies
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/alecthomas/assert/v2"
@@ -10,6 +11,7 @@ import (
 	"github.com/block/spectre/internal/comparison/javascript/javascripttest"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols"
+	"github.com/block/spectre/internal/protocols/protocolstest"
 	"github.com/block/spectre/internal/state"
 )
 
@@ -22,20 +24,20 @@ func (fakeConfig) Validate() error { return nil }
 // tested without a real protocol. Its servers report what the mirror gave them.
 type fakeProvider struct {
 	binding javascript.Binding
-	// addresses are the listeners it names, "main" for the first and so on.
-	addresses []string
+	// listen is the address of its ingress "main", if it has one.
+	listen string
 	// built receives the runtime of each server the mirror builds.
 	built chan protocols.Runtime
 	// served receives the listeners of each server the mirror runs.
 	served chan protocols.Listeners
 }
 
-func newFakeProvider(addresses ...string) *fakeProvider {
+func newFakeProvider(listen string) *fakeProvider {
 	return &fakeProvider{
-		binding:   javascripttest.Binding(),
-		addresses: addresses,
-		built:     make(chan protocols.Runtime, 1),
-		served:    make(chan protocols.Listeners, 1),
+		binding: javascripttest.Binding(),
+		listen:  listen,
+		built:   make(chan protocols.Runtime, 1),
+		served:  make(chan protocols.Listeners, 1),
 	}
 }
 
@@ -55,13 +57,13 @@ func (p *fakeProvider) Kinds() []state.Kind {
 
 func (p *fakeProvider) Scripts() javascript.Binding { return p.binding }
 
-func (p *fakeProvider) Listens(fakeConfig) []protocols.Listen {
-	listens := make([]protocols.Listen, 0, len(p.addresses))
-	for i, address := range p.addresses {
-		listens = append(listens, protocols.Listen{Name: []string{"main", "other"}[i], Address: address, Transport: protocols.Stream})
-	}
-	return listens
+// SocketPolicies is empty, as the provider serves no sockets.
+func (p *fakeProvider) SocketPolicies() []protocols.SocketPolicy {
+	return nil
 }
+
+// ServesIngress is true, so the mirror opens the listener of its ingress.
+func (p *fakeProvider) ServesIngress() bool { return true }
 
 func (p *fakeProvider) New(_ context.Context, _ fakeConfig, runtime protocols.Runtime) (protocols.Server, error) {
 	p.built <- runtime
@@ -83,10 +85,15 @@ func (s *fakeServer) Serve(ctx context.Context, listeners protocols.Listeners) e
 	return nil
 }
 
-// fakeRegistry registers provider alone.
+// fakeRegistry registers provider alone, with its ingress if it has one.
 func fakeRegistry(t *testing.T, provider *fakeProvider) *protocols.Registry {
 	t.Helper()
 	registry := protocols.NewRegistry()
 	assert.NoError(t, registry.Register(provider))
+	config := ""
+	if provider.listen != "" {
+		config = fmt.Sprintf("[ingress.main]\nprotocol = %q\nlisten = %q\nreference = \"http://127.0.0.1:1\"\ncandidate = \"http://127.0.0.1:2\"", javascripttest.Protocol, provider.listen)
+	}
+	protocolstest.ConfigureFile(t, registry.Plugins(), config)
 	return registry
 }

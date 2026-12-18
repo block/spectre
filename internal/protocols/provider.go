@@ -20,7 +20,7 @@ type Config interface {
 }
 
 // Provider is everything SPECTRE knows about one protocol, configured by C.
-// Kong parses C's flags and the registry passes the result to Listens and New.
+// Kong parses C's flags and the registry passes the result to New.
 type Provider[C Config] interface {
 	// Protocol names the protocol in scripts, the migration state and quarantine reasons.
 	Protocol() model.Protocol
@@ -29,8 +29,12 @@ type Provider[C Config] interface {
 	Kinds() []state.Kind
 	// Scripts is the protocol's part of the spectre script module.
 	Scripts() javascript.Binding
-	// Listens names the listeners the server serves, with their addresses from config.
-	Listens(config C) []Listen
+	// SocketPolicies are the policies of the sockets of its protocol that the provider serves.
+	// The registry opens their listeners and gives it them.
+	SocketPolicies() []SocketPolicy
+	// ServesIngress reports whether the provider serves ingresses of its protocol. The
+	// registry opens their listeners and gives it them.
+	ServesIngress() (serves bool)
 	// New builds the protocol's proxies. An error fails startup before anything serves.
 	New(ctx context.Context, config C, runtime Runtime) (Server, error)
 }
@@ -48,13 +52,13 @@ const (
 // Listen is one listener a provider serves. The mirror opens them all before
 // any provider starts, so a bad address fails startup.
 type Listen struct {
-	// Name is unique within the provider, such as "ingress" or "reference".
+	// Name is unique across providers, such as "ingress/api" or "socket/egress/reference".
 	Name      string
 	Address   string
 	Transport Transport
 }
 
-// Listeners are a provider's open listeners, by the names its Listens gives them.
+// Listeners are a provider's open listeners, by the names the registry gives them.
 type Listeners struct {
 	Streams   map[string]net.Listener
 	Datagrams map[string]net.PacketConn

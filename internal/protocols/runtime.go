@@ -1,6 +1,11 @@
 package protocols
 
 import (
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/comparison"
@@ -18,9 +23,36 @@ import (
 type Runtime struct {
 	Schema  *schema.Schema
 	Scripts *comparison.Scripts
+	// Sockets are the sockets whose policies the provider serves, by name.
+	Sockets map[string]Socket
+	// Ingresses are the ingresses of the provider's protocol, by name.
+	Ingresses map[string]Ingress
 	// Ingress and Egress are present for each direction that the provider's Kinds name.
 	Ingress Option[Side]
 	Egress  Option[Side]
+}
+
+// OnlySocket returns a provider's socket, for a provider that serves at most one.
+// More than one is an error.
+func OnlySocket(sockets map[string]Socket) (Option[NamedSocket], error) {
+	name, socket, found, err := only("socket", sockets)
+	if err != nil || !found {
+		return None[NamedSocket](), err
+	}
+	return Some(NamedSocket{Name: name, Socket: socket}), nil
+}
+
+// only returns the one table of tables, if there is one. More than one is an error.
+func only[T any](kind string, tables map[string]T) (name string, table T, found bool, err error) {
+	names := slices.Sorted(maps.Keys(tables))
+	switch len(names) {
+	case 0:
+		return "", table, false, nil
+	case 1:
+		return names[0], tables[names[0]], true, nil
+	default:
+		return "", table, false, errors.Errorf("serves one %s, but has %ss %s", kind, kind, strings.Join(names, ", "))
+	}
 }
 
 // QuarantineStatus reports the quarantine in effect, if any.

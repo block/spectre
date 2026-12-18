@@ -16,14 +16,6 @@ import (
 	"github.com/block/spectre/internal/state"
 )
 
-// The listener names, which Provider.Listens and Server.Serve agree on.
-const (
-	// ReferenceListener receives the reference's events.
-	ReferenceListener = "reference"
-	// CandidateListener receives the candidate's events and serves its runs.
-	CandidateListener = "candidate"
-)
-
 // Provider is the event protocol. The handle reads what scripts declared, so no package
 // state is needed.
 type Provider struct {
@@ -70,29 +62,34 @@ func (p *Provider) Scripts() javascript.Binding {
 	return p.binding
 }
 
-// Listens names the reference and candidate listeners, when events are served.
-func (p *Provider) Listens(config Config) []protocols.Listen {
-	if !config.Enabled() {
-		return nil
-	}
-	return []protocols.Listen{
-		{Name: ReferenceListener, Address: config.ReferenceListen, Transport: protocols.Stream},
-		{Name: CandidateListener, Address: config.CandidateListen, Transport: protocols.Stream},
-	}
+// SocketPolicies is pair: the reference reports its events and run results on the socket, and
+// the candidate receives its runs and reports its own. Nothing goes on, so it takes no target.
+func (p *Provider) SocketPolicies() []protocols.SocketPolicy {
+	return []protocols.SocketPolicy{{Policy: protocols.Pair, Required: []protocols.Field{protocols.Reference}, Transport: protocols.Stream}}
 }
 
-// New builds the event server. When events are not served, the server only marks both
-// directions ready and waits.
+// ServesIngress is false: clients reach no event ingress.
+func (p *Provider) ServesIngress() (serves bool) {
+	return false
+}
+
+// New builds the event server. Without a paired socket, events are not served, and the
+// server only marks both directions ready and waits.
 func (p *Provider) New(_ context.Context, config Config, runtime protocols.Runtime) (protocols.Server, error) {
 	ingress, hasIngress := runtime.Ingress.Get()
 	egress, hasEgress := runtime.Egress.Get()
 	if !hasIngress || !hasEgress {
 		return nil, errors.New("events need an ingress and an egress side")
 	}
-	if !config.Enabled() {
+	only, err := protocols.OnlySocket(runtime.Sockets)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	paired, ok := only.Get()
+	if !ok {
 		return newIdle(ingress.Health, egress.Health), nil
 	}
-	server, err := New(config, p.handle, runtime, ingress, egress)
+	server, err := New(config, p.handle, runtime, paired)
 	if err != nil {
 		return nil, errors.Wrap(err, "configure events")
 	}

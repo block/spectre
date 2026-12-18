@@ -124,9 +124,11 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 			Bypassed: pairing.Bypassed(model.Egress, script.Protocol), Candidates: egressCandidates, Quarantiner: egressCandidates,
 			Health: health.New(http.NotFoundHandler()), SourceResponse: noSource,
 		}),
+		Sockets: map[string]protocols.Socket{"events": {
+			Policy: protocols.Pair, Protocol: script.Protocol, Candidate: "127.0.0.1:0", Reference: "127.0.0.1:0",
+		}},
 	}
 	eventConfig := event.NewConfig()
-	eventConfig.ReferenceListen = "127.0.0.1:0"
 	eventConfig.RunTimeout = runTimeout
 	server, err := provider.New(ctx, eventConfig, runtime)
 	assert.NoError(t, err)
@@ -136,7 +138,7 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 	assert.NoError(t, err)
 	served := make(chan error, 1)
 	go func() {
-		served <- server.Serve(ctx, protocols.Listeners{Streams: map[string]net.Listener{event.ReferenceListener: referenceListener, event.CandidateListener: candidateListener}})
+		served <- server.Serve(ctx, protocols.Listeners{Streams: map[string]net.Listener{protocols.ReferenceListener("events"): referenceListener, protocols.CandidateListener("events"): candidateListener}})
 	}()
 	t.Cleanup(func() {
 		// Stop candidate work before the server, as the mirror does.

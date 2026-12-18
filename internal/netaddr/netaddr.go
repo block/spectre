@@ -152,6 +152,12 @@ func (e *Endpoint) DialContext(ctx context.Context, _ string, _ string) (net.Con
 	return conn, errors.Wrap(err, "dial unix socket")
 }
 
+// Dial connects to the endpoint's unix socket or TCP address.
+func (e *Endpoint) Dial(ctx context.Context) (net.Conn, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, e.network, e.address)
+	return conn, errors.Wrapf(err, "dial %s %s", e.network, e.address)
+}
+
 // AwaitAccepting dials the endpoint until it accepts a connection, returning the
 // last dial error once ctx ends first.
 func (e *Endpoint) AwaitAccepting(ctx context.Context) error {
