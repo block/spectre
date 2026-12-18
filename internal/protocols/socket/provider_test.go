@@ -23,7 +23,10 @@ const stopTimeout = 5 * time.Second
 
 func TestProviderServesForwardedAndDiscardedSockets(t *testing.T) {
 	provider := socket.NewProvider()
-	assert.Equal(t, []protocols.Policy{protocols.Forward, protocols.Discard}, provider.Policies())
+	assert.Equal(t, []protocols.SocketPolicy{
+		{Policy: protocols.Forward, Required: []protocols.Field{protocols.TargetField}, Transport: protocols.Stream},
+		{Policy: protocols.Discard, Transport: protocols.Stream},
+	}, provider.SocketPolicies())
 	assert.Equal(t, []protocols.Listen(nil), provider.Listens(socket.Config{}))
 }
 
@@ -32,7 +35,7 @@ func TestServeRelaysTheCandidateToTheTarget(t *testing.T) {
 	echo := listen(t, "unix:"+dir+"/target.sock")
 	go serveEcho(echo)
 	stop := serve(t, map[string]protocols.Socket{
-		"launchdarkly": {Policy: protocols.Forward, Candidate: "unix:" + dir + "/candidate.sock", Target: "unix:" + dir + "/target.sock"},
+		"launchdarkly": {Policy: protocols.Forward, Candidate: "unix:" + dir + "/candidate.sock", Target: protocols.Target{Address: "unix:" + dir + "/target.sock"}},
 	})
 
 	conn, err := net.Dial("unix", dir+"/candidate.sock")

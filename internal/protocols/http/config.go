@@ -69,7 +69,10 @@ func (c Config) egressConfig(socket protocols.Socket) EgressConfig {
 	config := NewEgressConfig()
 	config.ReferenceListen = socket.Reference
 	config.CandidateListen = socket.Candidate
-	config.Destinations = socket.Destination
+	config.Destinations = socket.Target.Hosts
+	if address := socket.Target.Address; address != "" {
+		config.Destinations = map[string]string{"*": address}
+	}
 	config.Descriptors = c.Descriptors
 	return config
 }

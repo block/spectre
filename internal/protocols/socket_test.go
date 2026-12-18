@@ -33,10 +33,11 @@ candidate = "unix:/spectre/candidate/datadog.sock"
 
 [socket.egress]
 policy = "pair"
+protocol = "beta"
 reference = "unix:/spectre/reference/egress.sock"
 candidate = "unix:/spectre/candidate/egress.sock"
 
-[socket.egress.destination]
+[socket.egress.target]
 "*.example" = "http+unix:@egress.sock"
 `
 
@@ -54,8 +55,17 @@ type pairingProvider struct {
 func (p *pairingProvider) Protocol() model.Protocol            { return "beta" }
 func (p *pairingProvider) Kinds() []state.Kind                 { return nil }
 func (p *pairingProvider) Scripts() javascript.Binding         { return javascripttest.Binding() }
-func (p *pairingProvider) Policies() []protocols.Policy        { return []protocols.Policy{protocols.Pair} }
 func (p *pairingProvider) Listens(noConfig) []protocols.Listen { return nil }
+
+// SocketPolicies is pair, with a reference and a target address or table of hosts.
+func (p *pairingProvider) SocketPolicies() []protocols.SocketPolicy {
+	return []protocols.SocketPolicy{{
+		Policy:      protocols.Pair,
+		Required:    []protocols.Field{protocols.Reference, protocols.TargetField},
+		TargetHosts: true,
+		Transport:   protocols.Stream,
+	}}
+}
 
 func (p *pairingProvider) New(_ context.Context, _ noConfig, runtime protocols.Runtime) (protocols.Server, error) {
 	p.runtimes = append(p.runtimes, runtime)
@@ -65,7 +75,10 @@ func (p *pairingProvider) New(_ context.Context, _ noConfig, runtime protocols.R
 // newSocketRegistry registers alpha, which serves forward and discard, and beta, which serves pair.
 func newSocketRegistry(t *testing.T) (registry *protocols.Registry, alpha *fakeProvider, beta *pairingProvider) {
 	t.Helper()
-	alpha = &fakeProvider{protocol: "alpha", policies: []protocols.Policy{protocols.Forward, protocols.Discard}}
+	alpha = &fakeProvider{protocol: "alpha", socketPolicies: []protocols.SocketPolicy{
+		{Policy: protocols.Forward, Required: []protocols.Field{protocols.TargetField}, Transport: protocols.Stream},
+		{Policy: protocols.Discard, Transport: protocols.Stream},
+	}}
 	beta = &pairingProvider{}
 	registry = protocols.NewRegistry()
 	assert.NoError(t, registry.Register(alpha))
@@ -79,13 +92,14 @@ func TestConfigFileSetsEachSocketAsATable(t *testing.T) {
 
 	assert.NoError(t, registry.Validate())
 	assert.Equal(t, map[string]protocols.Socket{
-		"launchdarkly": {Policy: protocols.Forward, Candidate: "unix:/spectre/candidate/launchdarkly.sock", Target: "unix:@launchdarkly.sock"},
+		"launchdarkly": {Policy: protocols.Forward, Candidate: "unix:/spectre/candidate/launchdarkly.sock", Target: protocols.Target{Address: "unix:@launchdarkly.sock"}},
 		"datadog":      {Policy: protocols.Discard, Candidate: "unix:/spectre/candidate/datadog.sock"},
 		"egress": {
-			Policy:      protocols.Pair,
-			Reference:   "unix:/spectre/reference/egress.sock",
-			Candidate:   "unix:/spectre/candidate/egress.sock",
-			Destination: map[string]string{"*.example": "http+unix:@egress.sock"},
+			Policy:    protocols.Pair,
+			Protocol:  "beta",
+			Reference: "unix:/spectre/reference/egress.sock",
+			Candidate: "unix:/spectre/candidate/egress.sock",
+			Target:    protocols.Target{Hosts: map[string]string{"*.example": "http+unix:@egress.sock"}},
 		},
 	}, registry.Sockets())
 }
@@ -142,6 +156,10 @@ func TestValidateChecksTheSockets(t *testing.T) {
 	forward := `policy = "forward"
 candidate = "unix:@flags.sock"
 target = "unix:@launchdarkly.sock"`
+	pair := `policy = "pair"
+reference = "unix:@egress-reference.sock"
+candidate = "unix:@egress-candidate.sock"
+target = "http+unix:@egress.sock"`
 	for name, test := range map[string]struct {
 		config string
 		err    string
@@ -160,13 +178,28 @@ target = "unix:@launchdarkly.sock"`
 			config: "[socket.datadog]\npolicy = \"discard\"\ncandidate = \"unix:@traces.sock\"\ntarget = \"unix:@datadog.sock\"",
 			err:    "socket datadog: has policy discard, so it takes no target",
 		},
-		"PairWithoutReference": {
-			config: "[socket.egress]\npolicy = \"pair\"\ncandidate = \"unix:@egress-candidate.sock\"",
-			err:    "socket egress: has policy pair, so it needs a reference",
+		"PairWithoutProtocol": {
+			config: "[socket.egress]\n" + pair,
+			err:    "socket egress: has policy pair, so it needs a protocol",
 		},
-		"ForwardWithDestination": {
-			config: "[socket.launchdarkly]\n" + forward + "\n[socket.launchdarkly.destination]\n\"*\" = \"http://a\"",
-			err:    "socket launchdarkly: has policy forward, so it takes no destination",
+		"PairWithoutReference": {
+			config: "[socket.egress]\nprotocol = \"beta\"\npolicy = \"pair\"\ncandidate = \"unix:@egress-candidate.sock\"\ntarget = \"http://a\"",
+			err:    "socket egress: has policy pair with protocol beta, so it needs a reference",
+		},
+		"PairWithTargetAddress": {
+			config: "[socket.egress]\nprotocol = \"beta\"\n" + pair,
+		},
+		"PairOfUnservedProtocol": {
+			config: "[socket.db]\nprotocol = \"gamma\"\n" + pair,
+			err:    "socket db: has policy pair with protocol gamma, which no registered protocol serves",
+		},
+		"ForwardWithProtocol": {
+			config: "[socket.launchdarkly]\nprotocol = \"beta\"\n" + forward,
+			err:    "socket launchdarkly: has policy forward, so it takes no protocol",
+		},
+		"ForwardWithHosts": {
+			config: "[socket.launchdarkly]\npolicy = \"forward\"\ncandidate = \"unix:@flags.sock\"\n[socket.launchdarkly.target]\n\"*\" = \"http://a\"",
+			err:    "socket launchdarkly: has policy forward, so it takes a target address, not a table of hosts",
 		},
 		"UnknownPolicy": {
 			config: "[socket.datadog]\npolicy = \"mirror\"\ncandidate = \"unix:@traces.sock\"",
@@ -195,9 +228,35 @@ func TestValidateRejectsASocketPolicyNoProtocolServes(t *testing.T) {
 	assert.NoError(t, registry.Register(newFakeProvider("alpha")))
 	protocolstest.ConfigureFile(t, registry.Plugins(), "[socket.datadog]\npolicy = \"discard\"\ncandidate = \"unix:@traces.sock\"")
 
-	assert.EqualError(t, registry.Validate(), "socket datadog has policy discard, which no registered protocol serves")
+	assert.EqualError(t, registry.Validate(), "socket datadog: has policy discard, which no registered protocol serves")
 }
 
 func socketNames(sockets map[string]protocols.Socket) []string {
 	return slices.Sorted(maps.Keys(sockets))
+}
+
+func TestOnlySocketRejectsMoreThanOneSocket(t *testing.T) {
+	for name, test := range map[string]struct {
+		sockets  map[string]protocols.Socket
+		expected []string
+		err      string
+	}{
+		"None": {},
+		"One":  {sockets: map[string]protocols.Socket{"users": {}}, expected: []string{"users"}},
+		"Two":  {sockets: map[string]protocols.Socket{"users": {}, "billing": {}}, err: "serves one socket, but has sockets billing, users"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			only, err := protocols.OnlySocket(test.sockets)
+			if test.err != "" {
+				assert.EqualError(t, err, test.err)
+				return
+			}
+			assert.NoError(t, err)
+			names := []string{}
+			if socket, ok := only.Get(); ok {
+				names = append(names, socket.Name)
+			}
+			assert.Equal(t, append([]string{}, test.expected...), names)
+		})
+	}
 }

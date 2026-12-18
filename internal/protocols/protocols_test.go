@@ -34,8 +34,8 @@ type fakeProvider struct {
 	directions []model.Direction
 	// kindProtocol is the protocol its kinds name, when it is not the provider's own.
 	kindProtocol model.Protocol
-	// policies are the socket policies it serves.
-	policies []protocols.Policy
+	// socketPolicies are the socket policies it serves.
+	socketPolicies []protocols.SocketPolicy
 	// built receives the config of each server that New builds, and runtimes its runtime.
 	built    []fakeConfig
 	runtimes []protocols.Runtime
@@ -61,7 +61,7 @@ func (p *fakeProvider) Kinds() []state.Kind {
 
 func (p *fakeProvider) Scripts() javascript.Binding { return javascripttest.Binding() }
 
-func (p *fakeProvider) Policies() []protocols.Policy { return p.policies }
+func (p *fakeProvider) SocketPolicies() []protocols.SocketPolicy { return p.socketPolicies }
 
 func (p *fakeProvider) Listens(config fakeConfig) []protocols.Listen {
 	return []protocols.Listen{{Name: "main", Address: config.Address, Transport: protocols.Stream}}
@@ -114,8 +114,8 @@ func TestRegister(t *testing.T) {
 		},
 		"PolicyServedTwice": {
 			providers: []*fakeProvider{
-				{protocol: "alpha", policies: []protocols.Policy{protocols.Forward}},
-				{protocol: "beta", policies: []protocols.Policy{protocols.Discard, protocols.Forward}},
+				{protocol: "alpha", socketPolicies: []protocols.SocketPolicy{{Policy: protocols.Forward}}},
+				{protocol: "beta", socketPolicies: []protocols.SocketPolicy{{Policy: protocols.Discard}, {Policy: protocols.Forward}}},
 			},
 			err: "socket policy forward is served by both alpha and beta",
 		},

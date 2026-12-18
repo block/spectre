@@ -37,7 +37,7 @@ func (s *server) Serve(ctx context.Context, listeners protocols.Listeners) error
 		listener := listeners.Streams[protocols.CandidateListener(name)]
 		switch socket.Policy {
 		case protocols.Forward:
-			group.Go(func() error { return forward(ctx, name, listener, netaddr.ParseListen(socket.Target)) })
+			group.Go(func() error { return forward(ctx, name, listener, netaddr.ParseListen(socket.Target.Address)) })
 		case protocols.Discard:
 			discarded = append(discarded, httpservice.NewBinding(listener, http.HandlerFunc(discard)))
 		case protocols.Pair:

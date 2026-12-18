@@ -115,13 +115,9 @@ func TestProxyCommandReadsFlagsFromEnvironment(t *testing.T) {
 		"SPECTRE_SERVICE":                      "invoices",
 		"SPECTRE_ENVIRONMENT":                  "production-us-west-2",
 		"SPECTRE_REVISION":                     "3f9c2a1",
-		"SPECTRE_MYSQL_UPSTREAM":               "db.example:3306",
 		"SPECTRE_MYSQL_UPSTREAM_USER":          "spectre",
 		"SPECTRE_MYSQL_UPSTREAM_PASSWORD_FILE": "/secrets/password",
-		"SPECTRE_MYSQL_CANDIDATE_LISTEN":       "unix:/sockets/mysql-candidate.sock",
-		"SPECTRE_STATSD_REFERENCE_LISTEN":      "unix:@statsd-reference.sock",
-		"SPECTRE_STATSD_CANDIDATE_LISTEN":      "unix:@statsd-candidate.sock",
-		"SPECTRE_STATSD_FORWARD":               "unix:@veneur.sock",
+		"SPECTRE_STATSD_WINDOW":                "30s",
 	} {
 		t.Setenv(name, value)
 	}
@@ -134,10 +130,8 @@ func TestProxyCommandReadsFlagsFromEnvironment(t *testing.T) {
 	expectedHTTPConfig.Listen = "0.0.0.0:8080"
 	expectedHTTPConfig.CandidateStartupTimeout = 10 * time.Minute
 	expectedMySQL := mysqlprotocol.NewConfig()
-	expectedMySQL.Upstream = "db.example:3306"
 	expectedMySQL.UpstreamUser = "spectre"
 	expectedMySQL.UpstreamPasswordFile = "/secrets/password"
-	expectedMySQL.CandidateListen = "unix:/sockets/mysql-candidate.sock"
 	expected := expectedMirror()
 	expected.HealthListen = "0.0.0.0:8081"
 	expected.ScriptsDir = scripts
@@ -150,9 +144,7 @@ func TestProxyCommandReadsFlagsFromEnvironment(t *testing.T) {
 	assert.Equal(t, expectedHTTPConfig, parsedProviderConfig[httpprotocol.Config](t, command))
 	assert.Equal(t, expectedMySQL, parsedProviderConfig[mysqlprotocol.Config](t, command))
 	expectedStatsd := statsdprotocol.NewConfig()
-	expectedStatsd.ReferenceListen = "unix:@statsd-reference.sock"
-	expectedStatsd.CandidateListen = "unix:@statsd-candidate.sock"
-	expectedStatsd.Forward = "unix:@veneur.sock"
+	expectedStatsd.Window = 30 * time.Second
 	assert.Equal(t, expectedStatsd, parsedProviderConfig[statsdprotocol.Config](t, command))
 }
 
@@ -267,17 +259,24 @@ match-window = "2s"
 scripts-dir = %q
 schema-dir = %q
 descriptors-dir = %q
-mysql-upstream = "db.example:3306"
 mysql-upstream-user = "spectre"
 mysql-upstream-password-file = "/secrets/password"
 
 [socket.egress]
 policy = "pair"
+protocol = "http"
 reference = "unix:/sockets/egress-reference.sock"
 candidate = "unix:/sockets/egress-candidate.sock"
 
-[socket.egress.destination]
+[socket.egress.target]
 "forecasts.example" = "http://127.0.0.1:50053"
+
+[socket.db]
+policy = "pair"
+protocol = "mysql"
+reference = "unix:/sockets/mysql-reference.sock"
+candidate = "unix:/sockets/mysql-candidate.sock"
+target = "db.example:3306"
 `, scripts, schema, descriptors)), 0o600)
 	assert.NoError(t, err)
 	command := newCommandLine(t)
@@ -288,7 +287,6 @@ candidate = "unix:/sockets/egress-candidate.sock"
 	expectedHTTPConfig := expectedHTTP()
 	expectedHTTPConfig.Descriptors.DescriptorsDir = descriptors
 	expectedMySQL := mysqlprotocol.NewConfig()
-	expectedMySQL.Upstream = "db.example:3306"
 	expectedMySQL.UpstreamUser = "spectre"
 	expectedMySQL.UpstreamPasswordFile = "/secrets/password"
 	expected := expectedMirror()
@@ -298,12 +296,22 @@ candidate = "unix:/sockets/egress-candidate.sock"
 	assert.Equal(t, expected, command.Proxy.Proxy)
 	assert.Equal(t, expectedHTTPConfig, parsedProviderConfig[httpprotocol.Config](t, command))
 	assert.Equal(t, expectedMySQL, parsedProviderConfig[mysqlprotocol.Config](t, command))
-	assert.Equal(t, map[string]protocols.Socket{"egress": {
-		Policy:      protocols.Pair,
-		Reference:   "unix:/sockets/egress-reference.sock",
-		Candidate:   "unix:/sockets/egress-candidate.sock",
-		Destination: map[string]string{"forecasts.example": "http://127.0.0.1:50053"},
-	}}, parsedPluginField[map[string]protocols.Socket](t, command, "Sockets"))
+	assert.Equal(t, map[string]protocols.Socket{
+		"egress": {
+			Policy:    protocols.Pair,
+			Protocol:  "http",
+			Reference: "unix:/sockets/egress-reference.sock",
+			Candidate: "unix:/sockets/egress-candidate.sock",
+			Target:    protocols.Target{Hosts: map[string]string{"forecasts.example": "http://127.0.0.1:50053"}},
+		},
+		"db": {
+			Policy:    protocols.Pair,
+			Protocol:  "mysql",
+			Reference: "unix:/sockets/mysql-reference.sock",
+			Candidate: "unix:/sockets/mysql-candidate.sock",
+			Target:    protocols.Target{Address: "db.example:3306"},
+		},
+	}, parsedPluginField[map[string]protocols.Socket](t, command, "Sockets"))
 }
 
 func TestProxyCommandRejectsUnknownConfigKeys(t *testing.T) {

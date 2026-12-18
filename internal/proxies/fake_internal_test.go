@@ -55,8 +55,8 @@ func (p *fakeProvider) Kinds() []state.Kind {
 
 func (p *fakeProvider) Scripts() javascript.Binding { return p.binding }
 
-// Policies is empty, as the provider serves no sockets.
-func (p *fakeProvider) Policies() []protocols.Policy {
+// SocketPolicies is empty, as the provider serves no sockets.
+func (p *fakeProvider) SocketPolicies() []protocols.SocketPolicy {
 	return nil
 }
 

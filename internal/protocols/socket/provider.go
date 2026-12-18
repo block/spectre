@@ -40,9 +40,12 @@ func (p *Provider) Scripts() javascript.Binding {
 	return p.binding
 }
 
-// Policies are forward and discard.
-func (p *Provider) Policies() []protocols.Policy {
-	return []protocols.Policy{protocols.Forward, protocols.Discard}
+// SocketPolicies are forward, to a target address, and discard.
+func (p *Provider) SocketPolicies() []protocols.SocketPolicy {
+	return []protocols.SocketPolicy{
+		{Policy: protocols.Forward, Required: []protocols.Field{protocols.TargetField}, Transport: protocols.Stream},
+		{Policy: protocols.Discard, Transport: protocols.Stream},
+	}
 }
 
 // Listens is empty, as the registry names the sockets' listeners.

@@ -2,9 +2,6 @@ package http
 
 import (
 	"context"
-	"maps"
-	"slices"
-	"strings"
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
@@ -65,9 +62,16 @@ func (p *Provider) Scripts() javascript.Binding {
 	return p.binding
 }
 
-// Policies is pair: HTTP egress pairs the candidate's calls on a socket with the reference's.
-func (p *Provider) Policies() []protocols.Policy {
-	return []protocols.Policy{protocols.Pair}
+// SocketPolicies is pair: egress pairs the candidate's calls on the socket with the reference's,
+// and sends the reference's to the target, which may route by request host.
+func (p *Provider) SocketPolicies() []protocols.SocketPolicy {
+	return []protocols.SocketPolicy{{
+		Policy:      protocols.Pair,
+		Required:    []protocols.Field{protocols.Reference},
+		Optional:    []protocols.Field{protocols.TargetField},
+		TargetHosts: true,
+		Transport:   protocols.Stream,
+	}}
 }
 
 // Listens names the ingress listener. The registry names those of the paired socket.
@@ -109,16 +113,17 @@ func (p *Provider) newEgress(ctx context.Context, config Config, runtime protoco
 	if !hasEgress {
 		return None[pairedEgress](), errors.New("HTTP needs an egress side")
 	}
-	names := slices.Sorted(maps.Keys(runtime.Sockets))
-	if len(names) == 0 {
+	only, err := protocols.OnlySocket(runtime.Sockets)
+	if err != nil {
+		return None[pairedEgress](), errors.WithStack(err)
+	}
+	paired, ok := only.Get()
+	if !ok {
 		side.Health.SetReady(true)
 		return None[pairedEgress](), nil
 	}
-	if len(names) > 1 {
-		return None[pairedEgress](), errors.Errorf("HTTP pairs one socket, but sockets %s have policy pair", strings.Join(names, ", "))
-	}
-	name := names[0]
-	egressConfig := config.egressConfig(runtime.Sockets[name])
+	name := paired.Name
+	egressConfig := config.egressConfig(paired.Socket)
 	transport := httpservice.NewTransport(egressConfig.TransportConfig)
 	egress, err := NewEgress(logger.WithSubsystem(ctx, egressSubsystem), egressConfig, p.handle, runtime.Scripts, side, transport)
 	if err != nil {

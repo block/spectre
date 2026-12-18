@@ -16,7 +16,7 @@ type registered interface {
 	protocol() model.Protocol
 	kinds() []state.Kind
 	scripts() javascript.Binding
-	policies() []Policy
+	socketPolicies() []SocketPolicy
 	validate() error
 	listens() []Listen
 	newServer(ctx context.Context, runtime Runtime) (Server, error)
@@ -34,11 +34,11 @@ func newRegistration[C Config](provider Provider[C]) *registration[C] {
 	return &registration[C]{provider: provider}
 }
 
-func (r *registration[C]) protocol() model.Protocol    { return r.provider.Protocol() }
-func (r *registration[C]) kinds() []state.Kind         { return r.provider.Kinds() }
-func (r *registration[C]) scripts() javascript.Binding { return r.provider.Scripts() }
-func (r *registration[C]) policies() []Policy          { return r.provider.Policies() }
-func (r *registration[C]) listens() []Listen           { return r.provider.Listens(r.Config) }
+func (r *registration[C]) protocol() model.Protocol       { return r.provider.Protocol() }
+func (r *registration[C]) kinds() []state.Kind            { return r.provider.Kinds() }
+func (r *registration[C]) scripts() javascript.Binding    { return r.provider.Scripts() }
+func (r *registration[C]) socketPolicies() []SocketPolicy { return r.provider.SocketPolicies() }
+func (r *registration[C]) listens() []Listen              { return r.provider.Listens(r.Config) }
 
 func (r *registration[C]) validate() error {
 	return errors.WithStack(r.Config.Validate())

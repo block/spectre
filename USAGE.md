@@ -76,9 +76,9 @@ candidate = "unix:/sockets/egress-candidate.sock"
 
 ### Addresses
 
-Flags that listen take `host:port`, or `unix:<path>` for a unix socket. On Linux,
-`unix:@<name>` is an abstract socket. The StatsD flags take the same forms for
-UDP and unix datagram sockets.
+Flags and socket addresses that listen take `host:port`, or `unix:<path>` for a
+unix socket. On Linux, `unix:@<name>` is an abstract socket. StatsD sockets take
+the same forms for UDP and unix datagram sockets.
 
 Flags that name a service take a URL with one of these schemes:
 
@@ -90,18 +90,39 @@ SPECTRE creates unix socket files readable and writable by their group.
 
 ### Sockets
 
-The services reach their HTTP dependencies, and the candidate reaches any of the
-pod's sidecars, through sockets of the proxy. Set each as a `[socket.<name>]`
-table in the `--config` file:
+The services reach their dependencies, databases, metrics agent and SPECTRE's
+events, and the candidate reaches any of the pod's sidecars, through sockets
+of the proxy. Set each as a `[socket.<name>]` table in the `--config` file:
 
 ```toml
 [socket.egress]
 policy = "pair"
+protocol = "http"
 reference = "unix:/spectre/reference/egress.sock"
 candidate = "unix:/spectre/candidate/egress.sock"
 
-[socket.egress.destination]
+[socket.egress.target]
 "forecasts.example" = "http://127.0.0.1:50053"
+
+[socket.db]
+policy = "pair"
+protocol = "mysql"
+reference = "127.0.0.1:50070"
+candidate = "127.0.0.1:50071"
+target = "db.example:3306"
+
+[socket.metrics]
+policy = "pair"
+protocol = "statsd"
+reference = "unix:@spectre-statsd-reference.sock"
+candidate = "unix:@spectre-statsd-candidate.sock"
+target = "unix:@veneur.sock"
+
+[socket.events]
+policy = "pair"
+protocol = "event"
+reference = "127.0.0.1:50080"
+candidate = "127.0.0.1:50081"
 
 [socket.launchdarkly]
 policy = "forward"
@@ -115,15 +136,25 @@ candidate = "unix:/spectre/candidate/datadog.sock"
 
 `candidate` is the address the candidate connects to. A socket's `policy` is one of:
 
-- `pair`, for the services' HTTP dependency calls. The reference connects to
-  `reference`, and each call goes to the URL that `destination` maps its host
-  to, as [Egress](#egress) describes. A mirror has at most one paired socket.
+- `pair`, which compares the candidate's traffic with the reference's, as
+  its `protocol` does. The reference connects to `reference`, and only the
+  reference's traffic goes on to `target`. Each protocol serves at most one
+  paired socket:
+  - `http`, for the services' dependency calls, as [Egress](#egress) describes.
+    Its optional `target` is one URL for every host, or a table of URLs by host.
+  - `mysql`, for a MySQL server at the `target` address, as [MySQL](#mysql)
+    describes.
+  - `statsd`, for a metrics agent at the `target` address, as
+    [StatsD metrics](#statsd-metrics) describes.
+  - `event`, for background work, as [Events](#events) describes. It takes no
+    `target`.
 - `forward`, which relays each connection to `target` unchanged, for sidecars
   without side effects, such as one the candidate reads feature flags from.
 - `discard`, which answers every HTTP request with 200 and an empty JSON
   object, and drops it, for sidecars such as a tracing agent.
 
-A policy rejects the keys it does not take. Point the candidate at its sockets
+A policy rejects the keys it does not take, and only `http` takes a table of
+hosts as its `target`. Point the candidate at its sockets
 through the environment variables that name its dependencies' and sidecars'
 sockets, since a candidate that reaches a sidecar uses it as the service.
 Addresses take the forms in [Addresses](#addresses). The proxy compares none
@@ -247,7 +278,7 @@ connections, which always reach the database's host on port 3306. Add
 `--redirect=UID:PORT=LOCAL_PORT` to send a user's TCP connections to `PORT`,
 on any address, to `LOCAL_PORT` on loopback instead. Repeat it for each user
 and port. To send the reference's and candidate's MySQL connections to the
-MySQL proxy's default listeners:
+MySQL socket's listeners, at `127.0.0.1:50071` and `127.0.0.1:50070`:
 
 ```
 spectre contain --candidate-uid=1002 \
@@ -291,17 +322,19 @@ reference receives it.
 
 The egress proxy forwards each reference service's dependency calls to
 the real upstream and records the responses. A service sends each call to its
-address of the paired [socket](#sockets) with the dependency's host name in the
-`Host` header. Map each dependency host to its real URL in the socket's
-`destination` table:
+address of the paired `http` [socket](#sockets) with the dependency's host name
+in the `Host` header. Map each dependency host to its real URL in the socket's
+`target` table:
 
 ```toml
-[socket.egress.destination]
+[socket.egress.target]
 "forecasts.example" = "http://127.0.0.1:50053"
 ```
 
-A host may be a glob, such as `"*.example"`, where `*` also matches dots. A host takes the first destination, in pattern order,
-that matches it. A reference call to a host no destination matches gets a `502`.
+A host may be a glob, such as `"*.example"`, where `*` also matches dots. A host takes the first entry, in pattern order,
+that matches it. A reference call to a host no entry matches gets a `502`. A
+`target` string, such as `target = "http+unix:@egress.sock"`, sends every host
+to one URL.
 
 Egress pairs a candidate call only with a reference call made for the same
 mirrored request. Ingress gives every request an ID, and adds it to the
@@ -417,9 +450,9 @@ read-only endpoints, because the candidate's call is never sent.
 
 ### MySQL
 
-Set `--mysql-upstream=HOST:PORT` to proxy a MySQL server as well. The
-reference connects to `--mysql-reference-listen` and the candidate to
-`--mysql-candidate-listen`, both without TLS. Both listeners must be on a
+Add a paired `mysql` [socket](#sockets) to proxy the MySQL server at its
+`target` as well. The reference connects to its `reference` address and the
+candidate to its `candidate` address, both without TLS. Both must be on a
 loopback address or a unix socket.
 
 Both listeners accept any user and password with `mysql_native_password`, so
@@ -878,10 +911,10 @@ never include values.
 ### Events
 
 Events cover background work: work that no request starts, such as a scheduled
-job, a timer, a queued job or a consumed message. Set `--event-reference-listen=ADDRESS` to serve
-them. The reference reports its events there, and the candidate reports its
-events to and receives runs from `--event-candidate-listen`. Both listeners must
-be on a loopback address or a unix socket, and serve plain HTTP with JSON bodies
+job, a timer, a queued job or a consumed message. Add a paired `event`
+[socket](#sockets) to serve them. The reference reports its events to its
+`reference` address, and the candidate reports its events to and receives runs
+from its `candidate` address. Both must be on a loopback address or a unix socket, and serve plain HTTP with JSON bodies
 of at most 1 MiB.
 
 An event is either side of a job. A service *triggers* an event when it enqueues
@@ -984,19 +1017,23 @@ reference posts no result is dropped, because the reference may have stopped.
 
 Both services usually push StatsD metrics to the same metrics agent, so the
 candidate's metrics would be reported as the service's. Point each service at
-its own StatsD socket instead, and the proxy forwards the reference's metrics
-to the agent unchanged and discards the candidate's:
+its own address of a paired `statsd` [socket](#sockets) instead, and the proxy
+forwards the reference's metrics to the agent at its `target` unchanged and
+discards the candidate's:
 
-```sh
-spectre proxy ... \
-  --statsd-reference-listen=unix:@spectre-statsd-reference.sock \
-  --statsd-candidate-listen=unix:@spectre-statsd-candidate.sock \
-  --statsd-forward=unix:@veneur.sock
+```toml
+[socket.metrics]
+policy = "pair"
+protocol = "statsd"
+reference = "unix:@spectre-statsd-reference.sock"
+candidate = "unix:@spectre-statsd-candidate.sock"
+target = "unix:@veneur.sock"
 ```
 
 These addresses are datagram sockets: `host:port` is UDP, and `unix:` is a unix
-datagram socket. `--statsd-reference-listen` needs `--statsd-forward`, and the
-candidate's socket can be set alone. Without them, the proxy relays no metrics.
+datagram socket. The socket needs a `target` exactly when it has a `reference`,
+so a socket with only a `candidate` discards the candidate's metrics. Without
+the socket, the proxy relays no metrics.
 
 Forwarding never holds up the reference. A datagram the agent does not take
 within 100ms, such as while it is starting or has stopped reading, is dropped,
@@ -1005,7 +1042,7 @@ recovers, and the first time it discards a candidate datagram.
 
 #### Comparing metrics
 
-When scripts declare StatsD rules and both StatsD sockets are set, the proxy
+When scripts declare StatsD rules and the StatsD socket has a `reference`, the proxy
 also compares the two sides' metrics. Each rule selects metrics by name, where
 `*` matches within a dot-separated segment and `**` across segments, and
 optionally by tag. Rules apply in declaration order:

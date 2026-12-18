@@ -1,6 +1,11 @@
 package protocols
 
 import (
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/comparison"
@@ -23,6 +28,20 @@ type Runtime struct {
 	// Ingress and Egress are present for each direction that the provider's Kinds name.
 	Ingress Option[Side]
 	Egress  Option[Side]
+}
+
+// OnlySocket returns a provider's socket, for a provider that serves at most one.
+// More than one is an error.
+func OnlySocket(sockets map[string]Socket) (Option[NamedSocket], error) {
+	names := slices.Sorted(maps.Keys(sockets))
+	switch len(names) {
+	case 0:
+		return None[NamedSocket](), nil
+	case 1:
+		return Some(NamedSocket{Name: names[0], Socket: sockets[names[0]]}), nil
+	default:
+		return None[NamedSocket](), errors.Errorf("serves one socket, but has sockets %s", strings.Join(names, ", "))
+	}
 }
 
 // QuarantineStatus reports the quarantine in effect, if any.

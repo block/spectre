@@ -13,14 +13,6 @@ import (
 	"github.com/block/spectre/internal/state"
 )
 
-// The listener names, which Provider.Listens and server.Serve agree on.
-const (
-	// ReferenceListener receives the reference's metrics.
-	ReferenceListener = "reference"
-	// CandidateListener receives the candidate's metrics.
-	CandidateListener = "candidate"
-)
-
 // subsystem tags the StatsD logs.
 const subsystem = "statsd"
 
@@ -56,21 +48,19 @@ func (p *Provider) Scripts() javascript.Binding {
 	return p.binding
 }
 
-// Policies is empty, as the provider serves no sockets.
-func (p *Provider) Policies() []protocols.Policy {
-	return nil
+// SocketPolicies is pair, over datagrams: the reference's metrics go on to the agent at the
+// target, and the candidate's are discarded. Without a reference, it only discards.
+func (p *Provider) SocketPolicies() []protocols.SocketPolicy {
+	return []protocols.SocketPolicy{{
+		Policy:    protocols.Pair,
+		Optional:  []protocols.Field{protocols.Reference, protocols.TargetField},
+		Transport: protocols.Datagram,
+	}}
 }
 
-// Listens names the datagram listeners that config sets.
-func (p *Provider) Listens(config Config) []protocols.Listen { //nolint:narrowdeps // Provider's signature.
-	listens := []protocols.Listen{}
-	if config.ReferenceListen != "" {
-		listens = append(listens, protocols.Listen{Name: ReferenceListener, Address: config.ReferenceListen, Transport: protocols.Datagram})
-	}
-	if config.CandidateListen != "" {
-		listens = append(listens, protocols.Listen{Name: CandidateListener, Address: config.CandidateListen, Transport: protocols.Datagram})
-	}
-	return listens
+// Listens is empty, as the registry names the listeners of the paired socket.
+func (p *Provider) Listens(Config) []protocols.Listen {
+	return nil
 }
 
 // New builds the relay on the egress side, comparing the sides' metrics when scripts declare StatsD rules.
@@ -85,9 +75,30 @@ func (p *Provider) New(ctx context.Context, config Config, runtime protocols.Run
 	if side.Quarantines == nil {
 		return nil, errors.New("StatsD needs the candidate's quarantine status")
 	}
+	paired, err := relayedSocket(runtime.Sockets)
+	if err != nil {
+		return nil, err
+	}
 	resolver, err := newResolver(runtime.Scripts, p.handle)
 	if err != nil {
 		return nil, errors.Wrap(err, "configure StatsD")
 	}
-	return newServer(ctx, config, side, resolver), nil
+	if resolver.declared() && paired.Socket.Reference == "" {
+		logger.FromContext(ctx).WarnContext(ctx, "Scripts declare StatsD rules, but comparing needs a StatsD socket with a reference")
+	}
+	return newServer(config, paired, side, resolver), nil
+}
+
+// relayedSocket returns the paired socket, which is empty when StatsD is not relayed. A socket
+// needs a target exactly when it has a reference, as the reference's metrics go on to it.
+func relayedSocket(sockets map[string]protocols.Socket) (protocols.NamedSocket, error) {
+	only, err := protocols.OnlySocket(sockets)
+	if err != nil {
+		return protocols.NamedSocket{}, errors.WithStack(err)
+	}
+	paired, _ := only.Get()
+	if (paired.Socket.Reference == "") != paired.Socket.Target.IsZero() {
+		return protocols.NamedSocket{}, errors.Errorf("StatsD socket %s needs a target exactly when it has a reference", paired.Name)
+	}
+	return paired, nil
 }

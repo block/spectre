@@ -23,6 +23,7 @@ import (
 
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/model"
+	"github.com/block/spectre/internal/protocols"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
 )
 
@@ -139,18 +140,24 @@ func authorities(t *testing.T) string {
 }
 
 // connect opens the handles that reach the database through the proxy's listeners.
-func (d *Database) connect(reference, candidate net.Listener) []string {
+func (d *Database) connect(reference, candidate net.Listener) proxyFlags {
 	d.referenceListen, d.candidateListen = reference.Addr().String(), candidate.Addr().String()
 	d.Reference = openMySQL(d.t, d.referenceListen, d.Name)
 	d.Candidate = openMySQL(d.t, d.candidateListen, d.Name)
 	d.SetProxyPassword(mysqlPassword)
-	return []string{
-		"--mysql-upstream=" + d.address,
-		"--mysql-upstream-ca=" + d.authorities,
-		"--mysql-upstream-user=" + d.user,
-		"--mysql-upstream-password-file=" + d.passwordFile,
-		"--mysql-reference-listen=" + reference.Addr().String(),
-		"--mysql-candidate-listen=" + candidate.Addr().String(),
+	return proxyFlags{
+		args: []string{
+			"--mysql-upstream-ca=" + d.authorities,
+			"--mysql-upstream-user=" + d.user,
+			"--mysql-upstream-password-file=" + d.passwordFile,
+		},
+		sockets: map[string]protocols.Socket{mysqlSocket: {
+			Policy:    protocols.Pair,
+			Protocol:  mysqlProtocol,
+			Reference: d.referenceListen,
+			Candidate: d.candidateListen,
+			Target:    protocols.Target{Address: d.address},
+		}},
 	}
 }
 

@@ -12,14 +12,6 @@ import (
 	"github.com/block/spectre/internal/state"
 )
 
-// The listener names, which Provider.Listens and Server.Serve agree on.
-const (
-	// ReferenceListener receives the reference's statements.
-	ReferenceListener = "reference"
-	// CandidateListener receives the candidate's statements.
-	CandidateListener = "candidate"
-)
-
 // Provider is the MySQL protocol. The handle reads what scripts declared, so no
 // package state is needed.
 type Provider struct {
@@ -52,33 +44,37 @@ func (p *Provider) Scripts() javascript.Binding {
 	return p.binding
 }
 
-// Policies is empty, as the provider serves no sockets.
-func (p *Provider) Policies() []protocols.Policy {
+// SocketPolicies is pair: the proxy pairs the candidate's statements on the socket with the
+// reference's, and sends the reference's to the database at the target.
+func (p *Provider) SocketPolicies() []protocols.SocketPolicy {
+	return []protocols.SocketPolicy{{
+		Policy:    protocols.Pair,
+		Required:  []protocols.Field{protocols.Reference, protocols.TargetField},
+		Transport: protocols.Stream,
+	}}
+}
+
+// Listens is empty, as the registry names the listeners of the paired socket.
+func (p *Provider) Listens(Config) []protocols.Listen {
 	return nil
 }
 
-// Listens names the reference and candidate listeners, when MySQL is proxied.
-func (p *Provider) Listens(config Config) []protocols.Listen {
-	if !config.Enabled() {
-		return nil
-	}
-	return []protocols.Listen{
-		{Name: ReferenceListener, Address: config.ReferenceListen, Transport: protocols.Stream},
-		{Name: CandidateListener, Address: config.CandidateListen, Transport: protocols.Stream},
-	}
-}
-
-// New builds the MySQL proxy on the egress side. When MySQL is not proxied, the
-// server only marks egress ready and waits.
+// New builds the MySQL proxy on the egress side. Without a paired socket, MySQL is not
+// proxied, and the server only marks egress ready and waits.
 func (p *Provider) New(_ context.Context, config Config, runtime protocols.Runtime) (protocols.Server, error) {
 	side, hasEgress := runtime.Egress.Get()
 	if !hasEgress {
 		return nil, errors.New("MySQL needs an egress side")
 	}
-	if !config.Enabled() {
+	only, err := protocols.OnlySocket(runtime.Sockets)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	paired, ok := only.Get()
+	if !ok {
 		return newIdle(side.Health), nil
 	}
-	server, err := New(config, p.handle, runtime)
+	server, err := New(config, p.handle, runtime, paired)
 	if err != nil {
 		return nil, errors.Wrap(err, "configure MySQL")
 	}

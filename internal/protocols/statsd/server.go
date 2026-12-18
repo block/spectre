@@ -16,18 +16,17 @@ import (
 
 // server forwards the reference's metrics and discards the candidate's, comparing them when it can.
 type server struct {
-	config      Config
+	config Config
+	// socket is the paired socket, which is empty when StatsD is not relayed.
+	socket      protocols.NamedSocket
 	health      *health.Handler
 	quarantiner engine.Quarantiner
 	quarantines protocols.QuarantineStatus
 	resolver    *resolver
 }
 
-func newServer(ctx context.Context, config Config, side protocols.Side, resolver *resolver) *server {
-	if resolver.declared() && (config.ReferenceListen == "" || config.CandidateListen == "") {
-		logger.FromContext(ctx).WarnContext(ctx, "Scripts declare StatsD rules, but comparing needs both StatsD listeners")
-	}
-	return &server{config: config, health: side.Health, quarantiner: side.Quarantiner, quarantines: side.Quarantines, resolver: resolver}
+func newServer(config Config, socket protocols.NamedSocket, side protocols.Side, resolver *resolver) *server {
+	return &server{config: config, socket: socket, health: side.Health, quarantiner: side.Quarantiner, quarantines: side.Quarantines, resolver: resolver}
 }
 
 // Serve relays the open listeners until ctx ends or one fails, which stops the other.
@@ -36,8 +35,8 @@ func (s *server) Serve(ctx context.Context, listeners protocols.Listeners) error
 	ctx, cancel := context.WithCancel(logger.WithSubsystem(ctx, subsystem))
 	defer cancel()
 	s.health.SetReady(true)
-	reference, hasReference := listeners.Datagrams[ReferenceListener]
-	candidate, hasCandidate := listeners.Datagrams[CandidateListener]
+	reference, hasReference := listeners.Datagrams[protocols.ReferenceListener(s.socket.Name)]
+	candidate, hasCandidate := listeners.Datagrams[protocols.CandidateListener(s.socket.Name)]
 	observers := map[model.Side]func([]byte){model.Reference: unobserved, model.Candidate: unobserved}
 	comparing := None[*comparator]()
 	if hasReference && hasCandidate && s.resolver.declared() {
@@ -51,7 +50,7 @@ func (s *server) Serve(ctx context.Context, listeners protocols.Listeners) error
 	}
 	relays := []func() error{}
 	if hasReference {
-		forward := netaddr.ParsePacket(s.config.Forward)
+		forward := netaddr.ParsePacket(s.socket.Socket.Target.Address)
 		relays = append(relays, func() error { return Forward(ctx, reference, forward, observers[model.Reference]) })
 	}
 	if hasCandidate {

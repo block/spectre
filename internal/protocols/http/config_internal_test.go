@@ -31,20 +31,37 @@ func TestConfigValidate(t *testing.T) {
 }
 
 func TestEgressConfig(t *testing.T) {
-	config := NewConfig()
-	config.Descriptors.DescriptorsDir = "descriptors"
-	socket := protocols.Socket{
-		Policy:      protocols.Pair,
-		Reference:   "unix:/sockets/egress-reference.sock",
-		Candidate:   "unix:/sockets/egress-candidate.sock",
-		Destination: map[string]string{"b.example": "http://b", "a.example": "http://a"},
+	for name, test := range map[string]struct {
+		target       protocols.Target
+		destinations map[string]string
+	}{
+		"Address": {
+			target:       protocols.Target{Address: "http+unix:@egress.sock"},
+			destinations: map[string]string{"*": "http+unix:@egress.sock"},
+		},
+		"Hosts": {
+			target:       protocols.Target{Hosts: map[string]string{"b.example": "http://b", "a.example": "http://a"}},
+			destinations: map[string]string{"b.example": "http://b", "a.example": "http://a"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := NewConfig()
+			config.Descriptors.DescriptorsDir = "descriptors"
+			socket := protocols.Socket{
+				Policy:    protocols.Pair,
+				Protocol:  "http",
+				Reference: "unix:/sockets/egress-reference.sock",
+				Candidate: "unix:/sockets/egress-candidate.sock",
+				Target:    test.target,
+			}
+			expected := NewEgressConfig()
+			expected.ReferenceListen = "unix:/sockets/egress-reference.sock"
+			expected.CandidateListen = "unix:/sockets/egress-candidate.sock"
+			expected.Destinations = test.destinations
+			expected.Descriptors = config.Descriptors
+			assert.Equal(t, expected, config.egressConfig(socket))
+		})
 	}
-	expected := NewEgressConfig()
-	expected.ReferenceListen = "unix:/sockets/egress-reference.sock"
-	expected.CandidateListen = "unix:/sockets/egress-candidate.sock"
-	expected.Destinations = socket.Destination
-	expected.Descriptors = config.Descriptors
-	assert.Equal(t, expected, config.egressConfig(socket))
 }
 
 func TestIngressConfig(t *testing.T) {
