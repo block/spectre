@@ -1,7 +1,6 @@
 package socket_test
 
 import (
-	"bufio"
 	"context"
 	"io"
 	"net"
@@ -21,34 +20,10 @@ import (
 // stopTimeout bounds how long a test waits for the server to stop.
 const stopTimeout = 5 * time.Second
 
-func TestProviderServesForwardedAndDiscardedSockets(t *testing.T) {
+func TestProviderServesDiscardedSockets(t *testing.T) {
 	provider := socket.NewProvider()
-	assert.Equal(t, []protocols.SocketPolicy{
-		{Policy: protocols.Forward, Required: []protocols.Field{protocols.TargetField}, Transport: protocols.Stream},
-		{Policy: protocols.Discard, Transport: protocols.Stream},
-	}, provider.SocketPolicies())
+	assert.Equal(t, []protocols.SocketPolicy{{Policy: protocols.Discard, Transport: protocols.Stream}}, provider.SocketPolicies())
 	assert.Equal(t, []protocols.Listen(nil), provider.Listens(socket.Config{}))
-}
-
-func TestServeRelaysTheCandidateToTheTarget(t *testing.T) {
-	dir := shortSocketDir(t)
-	echo := listen(t, "unix:"+dir+"/target.sock")
-	go serveEcho(echo)
-	stop := serve(t, map[string]protocols.Socket{
-		"launchdarkly": {Policy: protocols.Forward, Candidate: "unix:" + dir + "/candidate.sock", Target: protocols.Target{Address: "unix:" + dir + "/target.sock"}},
-	})
-
-	conn, err := net.Dial("unix", dir+"/candidate.sock")
-	assert.NoError(t, err)
-	_, err = conn.Write([]byte("flags?\n"))
-	assert.NoError(t, err)
-	reply, err := bufio.NewReader(conn).ReadString('\n')
-	assert.NoError(t, err)
-	assert.Equal(t, "flags?\n", reply)
-
-	stop()
-	_, err = conn.Read(make([]byte, 1))
-	assert.Equal(t, io.EOF, err, "stopping closes relayed connections")
 }
 
 func TestServeAnswersDiscardedRequests(t *testing.T) {
@@ -101,20 +76,6 @@ func listen(t *testing.T, address string) net.Listener {
 	assert.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
 	return listener
-}
-
-// serveEcho writes back every connection's bytes until listener closes.
-func serveEcho(listener net.Listener) {
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		go func() {
-			defer conn.Close()
-			_, _ = io.Copy(conn, conn)
-		}()
-	}
 }
 
 func shortSocketDir(t *testing.T) string {

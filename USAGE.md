@@ -126,8 +126,9 @@ candidate = "127.0.0.1:50081"
 
 [socket.launchdarkly]
 policy = "forward"
+protocol = "launchdarkly"
 candidate = "unix:/spectre/candidate/launchdarkly.sock"
-target = "unix:@launchdarkly.sock"
+target = "http+unix:@launchdarkly.sock"
 
 [socket.datadog]
 policy = "discard"
@@ -148,13 +149,17 @@ candidate = "unix:/spectre/candidate/datadog.sock"
     [StatsD metrics](#statsd-metrics) describes.
   - `event`, for background work, as [Events](#events) describes. It takes no
     `target`.
-- `forward`, which relays each connection to `target` unchanged, for sidecars
-  without side effects, such as one the candidate reads feature flags from.
+- `forward`, which relays the candidate's traffic to `target` as far as its
+  `protocol` allows. Only `launchdarkly` forwards, for the candidate's feature
+  flags: its flag reads, `GET` and `HEAD`, go on to the LaunchDarkly URL at
+  `target`, including the long-lived flag stream. Its analytics events, any
+  `POST`, are answered with 202 and dropped, so its flag evaluations are never
+  reported as the service's. Any other method gets a 405.
 - `discard`, which answers every HTTP request with 200 and an empty JSON
   object, and drops it, for sidecars such as a tracing agent.
 
-A policy rejects the keys it does not take, and only `http` takes a table of
-hosts as its `target`. Point the candidate at its sockets
+A policy rejects the keys it does not take, only `pair` and `forward` take a
+`protocol`, and only `http` takes a table of hosts as its `target`. Point the candidate at its sockets
 through the environment variables that name its dependencies' and sidecars'
 sockets, since a candidate that reaches a sidecar uses it as the service.
 Addresses take the forms in [Addresses](#addresses). The proxy compares none

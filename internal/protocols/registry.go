@@ -51,8 +51,11 @@ func (r *Registry) Register[C Config](provider Provider[C]) error {
 // serve records that protocol serves the sockets of policies, which no other protocol may serve.
 func (r *Registry) serve(protocol model.Protocol, policies []SocketPolicy) error {
 	for _, policy := range policies {
+		if policy.Policy == Forward && protocol != LaunchDarkly {
+			return errors.Errorf("protocol %s cannot serve policy forward, which only %s serves", protocol, LaunchDarkly)
+		}
 		key := socketKey{policy: policy.Policy}
-		if policy.Policy == Pair {
+		if policy.Policy != Discard {
 			key.protocol = protocol
 		}
 		if other, taken := r.served[key]; taken {

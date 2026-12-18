@@ -15,7 +15,8 @@ import (
 type Policy string
 
 const (
-	// Forward relays each of the candidate's connections to the socket's target unchanged.
+	// Forward relays the candidate's traffic to the socket's target, as much of it as the
+	// socket's protocol allows. Only LaunchDarkly forwards, and nothing is compared.
 	Forward Policy = "forward"
 	// Discard answers each of the candidate's HTTP requests with 200 and an empty JSON object.
 	Discard Policy = "discard"
@@ -23,6 +24,10 @@ const (
 	// Only the reference's traffic leaves the proxy.
 	Pair Policy = "pair"
 )
+
+// LaunchDarkly is the only protocol that serves forwarded sockets, as it drops the candidate's
+// analytics events and forwards only flag reads.
+const LaunchDarkly model.Protocol = "launchdarkly"
 
 // Field is a key of a socket's table besides policy, protocol, and candidate.
 type Field string
@@ -99,14 +104,14 @@ func (s *Socket) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// key is the socket policy that serves the socket: a paired socket's protocol serves it.
+// key is the socket policy that serves the socket: the protocol of a paired or forwarded socket serves it.
 func (s Socket) key() (socketKey, error) {
 	switch s.Policy {
-	case Pair:
+	case Pair, Forward:
 		if s.Protocol == "" {
-			return socketKey{}, errors.New("has policy pair, so it needs a protocol")
+			return socketKey{}, errors.Errorf("has policy %s, so it needs a protocol", s.Policy)
 		}
-	case Forward, Discard:
+	case Discard:
 		if s.Protocol != "" {
 			return socketKey{}, errors.Errorf("has policy %s, so it takes no protocol", s.Policy)
 		}
@@ -159,8 +164,8 @@ type NamedSocket struct {
 	Socket Socket
 }
 
-// socketKey identifies a socket policy that one provider serves. A paired socket's key
-// has its protocol, and only that protocol's provider serves it.
+// socketKey identifies a socket policy that one provider serves. The key of a paired or
+// forwarded socket has its protocol, and only that protocol's provider serves it.
 type socketKey struct {
 	policy   Policy
 	protocol model.Protocol
@@ -248,7 +253,7 @@ func (s Socket) servedBy(provider model.Protocol, served map[socketKey]servedPol
 	return policy.policy, ok && policy.provider == provider
 }
 
-// socketPolicyName names the policy of key, with its protocol for a paired socket.
+// socketPolicyName names the policy of key, with its protocol for a paired or forwarded socket.
 func socketPolicyName(key socketKey) string {
 	if key.protocol == "" {
 		return string(key.policy)

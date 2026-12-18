@@ -22,6 +22,7 @@ import (
 	"github.com/block/spectre/internal/protocols"
 	eventprotocol "github.com/block/spectre/internal/protocols/event"
 	httpprotocol "github.com/block/spectre/internal/protocols/http"
+	launchdarklyprotocol "github.com/block/spectre/internal/protocols/launchdarkly"
 	mysqlprotocol "github.com/block/spectre/internal/protocols/mysql"
 	socketprotocol "github.com/block/spectre/internal/protocols/socket"
 	statsdprotocol "github.com/block/spectre/internal/protocols/statsd"
@@ -103,6 +104,7 @@ func builtinRegistry() (*protocols.Registry, error) {
 		registry.Register(statsdprotocol.NewProvider()),
 		registry.Register(eventprotocol.NewProvider()),
 		registry.Register(socketprotocol.NewProvider()),
+		registry.Register(launchdarklyprotocol.NewProvider()),
 	)
 	return registry, errors.Wrap(err, "register protocols")
 }

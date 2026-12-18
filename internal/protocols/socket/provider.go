@@ -15,7 +15,7 @@ const Protocol model.Protocol = "socket"
 // subsystem tags the socket logs.
 const subsystem = "socket"
 
-// Provider serves the candidate's sockets. It compares nothing, so it has no kinds.
+// Provider serves the candidate's discarded sockets. It compares nothing, so it has no kinds.
 type Provider struct {
 	binding javascript.Binding
 }
@@ -40,12 +40,9 @@ func (p *Provider) Scripts() javascript.Binding {
 	return p.binding
 }
 
-// SocketPolicies are forward, to a target address, and discard.
+// SocketPolicies is discard.
 func (p *Provider) SocketPolicies() []protocols.SocketPolicy {
-	return []protocols.SocketPolicy{
-		{Policy: protocols.Forward, Required: []protocols.Field{protocols.TargetField}, Transport: protocols.Stream},
-		{Policy: protocols.Discard, Transport: protocols.Stream},
-	}
+	return []protocols.SocketPolicy{{Policy: protocols.Discard, Transport: protocols.Stream}}
 }
 
 // Listens is empty, as the registry names the sockets' listeners.
@@ -53,7 +50,7 @@ func (p *Provider) Listens(Config) []protocols.Listen {
 	return nil
 }
 
-// New builds the server of the candidate's forwarded and discarded sockets.
+// New builds the server of the candidate's discarded sockets.
 func (p *Provider) New(_ context.Context, _ Config, runtime protocols.Runtime) (protocols.Server, error) { //nolint:narrowdeps // Provider's signature.
 	return newServer(runtime.Sockets), nil
 }

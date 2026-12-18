@@ -114,10 +114,14 @@ func TestRegister(t *testing.T) {
 		},
 		"PolicyServedTwice": {
 			providers: []*fakeProvider{
-				{protocol: "alpha", socketPolicies: []protocols.SocketPolicy{{Policy: protocols.Forward}}},
-				{protocol: "beta", socketPolicies: []protocols.SocketPolicy{{Policy: protocols.Discard}, {Policy: protocols.Forward}}},
+				{protocol: "alpha", socketPolicies: []protocols.SocketPolicy{{Policy: protocols.Discard}}},
+				{protocol: "beta", socketPolicies: []protocols.SocketPolicy{{Policy: protocols.Pair}, {Policy: protocols.Discard}}},
 			},
-			err: "socket policy forward is served by both alpha and beta",
+			err: "socket policy discard is served by both alpha and beta",
+		},
+		"ForwardOfAnotherProtocol": {
+			providers: []*fakeProvider{{protocol: "alpha", socketPolicies: []protocols.SocketPolicy{{Policy: protocols.Forward}}}},
+			err:       "protocol alpha cannot serve policy forward, which only launchdarkly serves",
 		},
 		"DirectionDefinedTwice": {
 			providers: []*fakeProvider{newFakeProvider("alpha", model.Egress, model.Egress)},

@@ -20,10 +20,12 @@ import (
 	"github.com/block/spectre/internal/state"
 )
 
-// socketConfig serves forwarded and discarded sockets from alpha, and paired ones from beta.
+// socketConfig serves discarded sockets from alpha, paired ones from beta, and forwarded ones
+// from launchdarkly.
 const socketConfig = `
 [socket.launchdarkly]
 policy = "forward"
+protocol = "launchdarkly"
 candidate = "unix:/spectre/candidate/launchdarkly.sock"
 target = "unix:@launchdarkly.sock"
 
@@ -46,53 +48,63 @@ type noConfig struct{}
 
 func (noConfig) Validate() error { return nil }
 
-// pairingProvider serves paired sockets, and listens on nothing else.
-type pairingProvider struct {
+// socketProvider serves sockets of one policy, and listens on nothing else.
+type socketProvider struct {
+	protocol model.Protocol
+	policy   protocols.SocketPolicy
 	// runtimes receives the runtime of each server that New builds.
 	runtimes []protocols.Runtime
 }
 
-func (p *pairingProvider) Protocol() model.Protocol            { return "beta" }
-func (p *pairingProvider) Kinds() []state.Kind                 { return nil }
-func (p *pairingProvider) Scripts() javascript.Binding         { return javascripttest.Binding() }
-func (p *pairingProvider) Listens(noConfig) []protocols.Listen { return nil }
-
-// SocketPolicies is pair, with a reference and a target address or table of hosts.
-func (p *pairingProvider) SocketPolicies() []protocols.SocketPolicy {
-	return []protocols.SocketPolicy{{
-		Policy:      protocols.Pair,
-		Required:    []protocols.Field{protocols.Reference, protocols.TargetField},
-		TargetHosts: true,
-		Transport:   protocols.Stream,
-	}}
+func (p *socketProvider) Protocol() model.Protocol    { return p.protocol }
+func (p *socketProvider) Kinds() []state.Kind         { return nil }
+func (p *socketProvider) Scripts() javascript.Binding { return javascripttest.Binding() }
+func (p *socketProvider) SocketPolicies() []protocols.SocketPolicy {
+	return []protocols.SocketPolicy{p.policy}
 }
-
-func (p *pairingProvider) New(_ context.Context, _ noConfig, runtime protocols.Runtime) (protocols.Server, error) {
+func (p *socketProvider) Listens(noConfig) []protocols.Listen { return nil }
+func (p *socketProvider) New(_ context.Context, _ noConfig, runtime protocols.Runtime) (protocols.Server, error) {
 	p.runtimes = append(p.runtimes, runtime)
 	return fakeServer{}, nil
 }
 
-// newSocketRegistry registers alpha, which serves forward and discard, and beta, which serves pair.
-func newSocketRegistry(t *testing.T) (registry *protocols.Registry, alpha *fakeProvider, beta *pairingProvider) {
+// socketProviders are the providers of the sockets in socketConfig.
+type socketProviders struct {
+	alpha        *fakeProvider
+	beta         *socketProvider
+	launchDarkly *socketProvider
+}
+
+// newSocketRegistry registers alpha, which serves discard, beta, which serves pair with a
+// reference and a target address or table of hosts, and launchdarkly, which serves forward.
+func newSocketRegistry(t *testing.T) (*protocols.Registry, socketProviders) {
 	t.Helper()
-	alpha = &fakeProvider{protocol: "alpha", socketPolicies: []protocols.SocketPolicy{
-		{Policy: protocols.Forward, Required: []protocols.Field{protocols.TargetField}, Transport: protocols.Stream},
-		{Policy: protocols.Discard, Transport: protocols.Stream},
-	}}
-	beta = &pairingProvider{}
-	registry = protocols.NewRegistry()
-	assert.NoError(t, registry.Register(alpha))
-	assert.NoError(t, registry.Register(beta))
-	return registry, alpha, beta
+	providers := socketProviders{
+		alpha: &fakeProvider{protocol: "alpha", socketPolicies: []protocols.SocketPolicy{{Policy: protocols.Discard, Transport: protocols.Stream}}},
+		beta: &socketProvider{protocol: "beta", policy: protocols.SocketPolicy{
+			Policy:      protocols.Pair,
+			Required:    []protocols.Field{protocols.Reference, protocols.TargetField},
+			TargetHosts: true,
+			Transport:   protocols.Stream,
+		}},
+		launchDarkly: &socketProvider{protocol: protocols.LaunchDarkly, policy: protocols.SocketPolicy{
+			Policy: protocols.Forward, Required: []protocols.Field{protocols.TargetField}, Transport: protocols.Stream,
+		}},
+	}
+	registry := protocols.NewRegistry()
+	assert.NoError(t, registry.Register(providers.alpha))
+	assert.NoError(t, registry.Register(providers.beta))
+	assert.NoError(t, registry.Register(providers.launchDarkly))
+	return registry, providers
 }
 
 func TestConfigFileSetsEachSocketAsATable(t *testing.T) {
-	registry, _, _ := newSocketRegistry(t)
+	registry, _ := newSocketRegistry(t)
 	protocolstest.ConfigureFile(t, registry.Plugins(), socketConfig)
 
 	assert.NoError(t, registry.Validate())
 	assert.Equal(t, map[string]protocols.Socket{
-		"launchdarkly": {Policy: protocols.Forward, Candidate: "unix:/spectre/candidate/launchdarkly.sock", Target: protocols.Target{Address: "unix:@launchdarkly.sock"}},
+		"launchdarkly": {Policy: protocols.Forward, Protocol: protocols.LaunchDarkly, Candidate: "unix:/spectre/candidate/launchdarkly.sock", Target: protocols.Target{Address: "unix:@launchdarkly.sock"}},
 		"datadog":      {Policy: protocols.Discard, Candidate: "unix:/spectre/candidate/datadog.sock"},
 		"egress": {
 			Policy:    protocols.Pair,
@@ -105,11 +117,12 @@ func TestConfigFileSetsEachSocketAsATable(t *testing.T) {
 }
 
 func TestConfigFileRejectsUnknownSocketKeys(t *testing.T) {
-	registry, _, _ := newSocketRegistry(t)
+	registry, _ := newSocketRegistry(t)
 	file := filepath.Join(t.TempDir(), "spectre.toml")
 	assert.NoError(t, os.WriteFile(file, []byte(`
 [socket.launchdarkly]
 policy = "forward"
+protocol = "launchdarkly"
 candidate = "unix:/spectre/candidate/launchdarkly.sock"
 upstream = "unix:@launchdarkly.sock"
 `), 0o600))
@@ -125,14 +138,16 @@ upstream = "unix:@launchdarkly.sock"
 }
 
 func TestRegistryListensOnTheSocketsOfEachProvidersPolicies(t *testing.T) {
-	registry, _, _ := newSocketRegistry(t)
+	registry, _ := newSocketRegistry(t)
 	protocolstest.ConfigureFile(t, registry.Plugins(), socketConfig)
 
 	assert.Equal(t, []protocols.Listen{
 		{Name: "main", Address: "127.0.0.1:1", Transport: protocols.Stream},
 		{Name: "socket/datadog/candidate", Address: "unix:/spectre/candidate/datadog.sock", Transport: protocols.Stream},
-		{Name: "socket/launchdarkly/candidate", Address: "unix:/spectre/candidate/launchdarkly.sock", Transport: protocols.Stream},
 	}, registry.Listens("alpha"))
+	assert.Equal(t, []protocols.Listen{
+		{Name: "socket/launchdarkly/candidate", Address: "unix:/spectre/candidate/launchdarkly.sock", Transport: protocols.Stream},
+	}, registry.Listens(protocols.LaunchDarkly))
 	assert.Equal(t, []protocols.Listen{
 		{Name: "socket/egress/candidate", Address: "unix:/spectre/candidate/egress.sock", Transport: protocols.Stream},
 		{Name: "socket/egress/reference", Address: "unix:/spectre/reference/egress.sock", Transport: protocols.Stream},
@@ -140,20 +155,22 @@ func TestRegistryListensOnTheSocketsOfEachProvidersPolicies(t *testing.T) {
 }
 
 func TestNewGivesEachProviderTheSocketsOfItsPolicies(t *testing.T) {
-	registry, alpha, beta := newSocketRegistry(t)
+	registry, providers := newSocketRegistry(t)
 	protocolstest.ConfigureFile(t, registry.Plugins(), socketConfig)
 
-	_, err := registry.New(t.Context(), "alpha", protocols.Runtime{})
-	assert.NoError(t, err)
-	_, err = registry.New(t.Context(), "beta", protocols.Runtime{})
-	assert.NoError(t, err)
+	for _, protocol := range []model.Protocol{"alpha", "beta", protocols.LaunchDarkly} {
+		_, err := registry.New(t.Context(), protocol, protocols.Runtime{})
+		assert.NoError(t, err)
+	}
 
-	assert.Equal(t, []string{"datadog", "launchdarkly"}, socketNames(alpha.runtimes[0].Sockets))
-	assert.Equal(t, []string{"egress"}, socketNames(beta.runtimes[0].Sockets))
+	assert.Equal(t, []string{"datadog"}, socketNames(providers.alpha.runtimes[0].Sockets))
+	assert.Equal(t, []string{"egress"}, socketNames(providers.beta.runtimes[0].Sockets))
+	assert.Equal(t, []string{"launchdarkly"}, socketNames(providers.launchDarkly.runtimes[0].Sockets))
 }
 
 func TestValidateChecksTheSockets(t *testing.T) {
 	forward := `policy = "forward"
+protocol = "launchdarkly"
 candidate = "unix:@flags.sock"
 target = "unix:@launchdarkly.sock"`
 	pair := `policy = "pair"
@@ -171,8 +188,8 @@ target = "http+unix:@egress.sock"`
 			err:    "socket datadog: needs a candidate address",
 		},
 		"ForwardWithoutTarget": {
-			config: "[socket.launchdarkly]\npolicy = \"forward\"\ncandidate = \"unix:@flags.sock\"",
-			err:    "socket launchdarkly: has policy forward, so it needs a target",
+			config: "[socket.launchdarkly]\npolicy = \"forward\"\nprotocol = \"launchdarkly\"\ncandidate = \"unix:@flags.sock\"",
+			err:    "socket launchdarkly: has policy forward with protocol launchdarkly, so it needs a target",
 		},
 		"DiscardWithTarget": {
 			config: "[socket.datadog]\npolicy = \"discard\"\ncandidate = \"unix:@traces.sock\"\ntarget = \"unix:@datadog.sock\"",
@@ -193,13 +210,21 @@ target = "http+unix:@egress.sock"`
 			config: "[socket.db]\nprotocol = \"gamma\"\n" + pair,
 			err:    "socket db: has policy pair with protocol gamma, which no registered protocol serves",
 		},
-		"ForwardWithProtocol": {
-			config: "[socket.launchdarkly]\nprotocol = \"beta\"\n" + forward,
-			err:    "socket launchdarkly: has policy forward, so it takes no protocol",
+		"ForwardWithoutProtocol": {
+			config: "[socket.flags]\npolicy = \"forward\"\ncandidate = \"unix:@flags.sock\"\ntarget = \"unix:@flags-target.sock\"",
+			err:    "socket flags: has policy forward, so it needs a protocol",
+		},
+		"ForwardOfAnotherProtocol": {
+			config: "[socket.flags]\npolicy = \"forward\"\nprotocol = \"beta\"\ncandidate = \"unix:@flags.sock\"\ntarget = \"unix:@flags-target.sock\"",
+			err:    "socket flags: has policy forward with protocol beta, which no registered protocol serves",
+		},
+		"DiscardWithProtocol": {
+			config: "[socket.datadog]\npolicy = \"discard\"\nprotocol = \"alpha\"\ncandidate = \"unix:@traces.sock\"",
+			err:    "socket datadog: has policy discard, so it takes no protocol",
 		},
 		"ForwardWithHosts": {
-			config: "[socket.launchdarkly]\npolicy = \"forward\"\ncandidate = \"unix:@flags.sock\"\n[socket.launchdarkly.target]\n\"*\" = \"http://a\"",
-			err:    "socket launchdarkly: has policy forward, so it takes a target address, not a table of hosts",
+			config: "[socket.launchdarkly]\npolicy = \"forward\"\nprotocol = \"launchdarkly\"\ncandidate = \"unix:@flags.sock\"\n[socket.launchdarkly.target]\n\"*\" = \"http://a\"",
+			err:    "socket launchdarkly: has policy forward with protocol launchdarkly, so it takes a target address, not a table of hosts",
 		},
 		"UnknownPolicy": {
 			config: "[socket.datadog]\npolicy = \"mirror\"\ncandidate = \"unix:@traces.sock\"",
@@ -211,7 +236,7 @@ target = "http+unix:@egress.sock"`
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			registry, _, _ := newSocketRegistry(t)
+			registry, _ := newSocketRegistry(t)
 			protocolstest.ConfigureFile(t, registry.Plugins(), test.config)
 			err := registry.Validate()
 			if test.err == "" {
