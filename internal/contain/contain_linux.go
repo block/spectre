@@ -3,6 +3,8 @@
 package contain
 
 import (
+	"net/netip"
+
 	"github.com/alecthomas/errors"
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
@@ -14,9 +16,12 @@ import (
 // destination was rewritten, such as by a redirect.
 const destinationNAT uint32 = 1 << 5
 
-// install replaces the table with one whose rules redirect the configured
-// connections and reject the user's other IPv4 and IPv6 traffic, in one atomic batch.
-func install(config Config) error {
+// dnsPort is the port that name servers answer on.
+const dnsPort = 53
+
+// install replaces the table with one whose rules redirect the configured connections,
+// pass DNS queries to servers, and reject the user's other IPv4 and IPv6 traffic, in one atomic batch.
+func install(config Config, servers []netip.Addr) error {
 	conn, err := nftables.New()
 	if err != nil {
 		return errors.Wrap(err, "open packet filter connection")
@@ -50,7 +55,7 @@ func install(config Config) error {
 		Priority: nftables.ChainPriorityFilter,
 		Policy:   &accept,
 	})
-	for _, exprs := range rules(config) {
+	for _, exprs := range rules(config, servers) {
 		conn.AddRule(&nftables.Rule{Table: table, Chain: output, Exprs: exprs})
 	}
 	return errors.Wrap(conn.Flush(), "install packet filter rules")
@@ -68,9 +73,9 @@ func redirectRules(redirects []Redirect) [][]expr.Any {
 	return rules
 }
 
-// rules accept the user's packets on established and redirected connections, and
-// reject the rest as if nothing were listening.
-func rules(config Config) [][]expr.Any {
+// rules accept the user's packets on established and redirected connections, and its DNS
+// queries to servers, and reject the rest as if nothing were listening.
+func rules(config Config, servers []netip.Addr) [][]expr.Any {
 	established := binaryutil.NativeEndian.PutUint32(expr.CtStateBitESTABLISHED | expr.CtStateBitRELATED)
 	none := binaryutil.NativeEndian.PutUint32(0)
 	accepted := [][]expr.Any{
@@ -93,6 +98,12 @@ func rules(config Config) [][]expr.Any {
 			&expr.Verdict{Kind: expr.VerdictAccept},
 		))
 	}
+	for _, server := range servers {
+		for _, protocol := range []byte{unix.IPPROTO_UDP, unix.IPPROTO_TCP} {
+			accepted = append(accepted, append(toAddress(config.CandidateUID, server, protocol, dnsPort),
+				&expr.Verdict{Kind: expr.VerdictAccept}))
+		}
+	}
 	return append(accepted,
 		append(owner(config.CandidateUID), &expr.Reject{Type: unix.NFT_REJECT_ICMPX_UNREACH, Code: unix.NFT_REJECT_ICMPX_PORT_UNREACH}))
 }
@@ -107,10 +118,30 @@ func owner(uid uint32) []expr.Any {
 
 // tcpOf matches uid's TCP packets to port.
 func tcpOf(uid uint32, port uint16) []expr.Any {
-	return append(owner(uid),
+	return append(owner(uid), toPort(unix.IPPROTO_TCP, port)...)
+}
+
+// toAddress matches uid's packets of protocol, TCP or UDP, to port on address.
+func toAddress(uid uint32, address netip.Addr, protocol byte, port uint16) []expr.Any {
+	family, offset := byte(unix.NFPROTO_IPV4), uint32(16)
+	if address.Is6() {
+		family, offset = unix.NFPROTO_IPV6, 24
+	}
+	destination := address.AsSlice()
+	return append(append(owner(uid),
+		&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{family}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: offset, Len: uint32(len(destination))},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: destination},
+	), toPort(protocol, port)...)
+}
+
+// toPort matches packets of protocol, TCP or UDP, to port.
+func toPort(protocol byte, port uint16) []expr.Any {
+	return []expr.Any{
 		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
-		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{protocol}},
 		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
 		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(port)},
-	)
+	}
 }

@@ -1,6 +1,6 @@
 // Package contain blocks a user's IP traffic with the kernel's packet filter, so
-// a candidate in its own container reaches dependencies only through unix sockets
-// or the local ports that its redirected connections reach.
+// a candidate in its own container reaches dependencies only through unix sockets,
+// the local ports that its redirected connections reach, and any allowed DNS.
 package contain
 
 import (
@@ -18,6 +18,8 @@ type Config struct {
 	CandidateUID uint32 `name:"candidate-uid" required:"" placeholder:"UID" help:"User ID whose IPv4 and IPv6 traffic is rejected, such as the candidate container's. Only replies on connections opened to it, and its redirected connections, still pass; unix sockets are unaffected."`
 	// Redirects send connections that would leave the pod to local listeners instead.
 	Redirects []Redirect `name:"redirect" placeholder:"UID:PORT=LOCAL_PORT" help:"Send user UID's TCP connections to PORT on any address to LOCAL_PORT on loopback instead, such as the reference's and candidate's MySQL connections to the SPECTRE proxy. Repeat it for each user and port."`
+	// AllowDNS lets the candidate resolve host names, so it can dial dependencies whose connections are redirected.
+	AllowDNS bool `name:"allow-dns" help:"Let the candidate's DNS queries, over UDP and TCP to port 53, reach the name servers in /etc/resolv.conf, so it resolves the host names of redirected connections such as its database's."`
 }
 
 // Redirect sends one user's TCP connections to a port to a loopback port instead.
