@@ -1061,15 +1061,15 @@ variables that name the sidecars' sockets:
 
 ```sh
 spectre proxy ... \
-  --sidecar-candidate-forward=unix:/spectre/candidate/launchdarkly.sock=unix:@launchdarkly.sock \
-  --sidecar-candidate-discard=unix:/spectre/candidate/datadog.sock
+  --socket-candidate-forward=unix:/spectre/candidate/launchdarkly.sock=unix:@launchdarkly.sock \
+  --socket-candidate-discard=unix:/spectre/candidate/datadog.sock
 ```
 
-`--sidecar-candidate-forward` relays each connection to the sidecar unchanged,
+`--socket-candidate-forward` relays each connection to its target unchanged,
 for sidecars without side effects, such as one the candidate reads feature flags
-from. `--sidecar-candidate-discard` answers every HTTP request with 200 and an
+from. `--socket-candidate-discard` answers every HTTP request with 200 and an
 empty JSON object, and drops it, for sidecars such as a tracing agent. Repeat
-either flag for each sidecar. The proxy compares none of this traffic.
+either flag for each socket. The proxy compares none of this traffic.
 
 ### Quarantine
 

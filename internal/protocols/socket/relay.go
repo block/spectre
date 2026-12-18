@@ -1,4 +1,4 @@
-package sidecar
+package socket
 
 import (
 	"context"
@@ -12,22 +12,22 @@ import (
 	"github.com/block/spectre/internal/netaddr"
 )
 
-// forward relays each connection accepted on listener to the sidecar until ctx ends, then
+// forward relays each connection accepted on listener to the target until ctx ends, then
 // closes the listener and every relayed connection.
-func forward(ctx context.Context, listener net.Listener, sidecar *netaddr.Endpoint) error {
+func forward(ctx context.Context, listener net.Listener, target *netaddr.Endpoint) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
-	logger.FromContext(ctx).InfoContext(ctx, "Relaying the candidate to a sidecar", "listen", listener.Addr().String(), "sidecar", sidecar.Address())
+	logger.FromContext(ctx).InfoContext(ctx, "Relaying the candidate to a target", "listen", listener.Addr().String(), "target", target.Address())
 	var relays sync.WaitGroup
-	err := acceptAll(ctx, listener, sidecar, &relays)
+	err := acceptAll(ctx, listener, target, &relays)
 	cancel()
 	relays.Wait()
 	return err
 }
 
 // acceptAll starts a relay for each connection on listener, until ctx ends or accepting fails.
-func acceptAll(ctx context.Context, listener net.Listener, sidecar *netaddr.Endpoint, relays *sync.WaitGroup) error {
+func acceptAll(ctx context.Context, listener net.Listener, target *netaddr.Endpoint, relays *sync.WaitGroup) error {
 	for {
 		candidate, err := listener.Accept()
 		if err != nil {
@@ -36,17 +36,17 @@ func acceptAll(ctx context.Context, listener net.Listener, sidecar *netaddr.Endp
 			}
 			return errors.Wrapf(err, "accept on %s", listener.Addr())
 		}
-		relays.Go(func() { relay(ctx, candidate, sidecar) })
+		relays.Go(func() { relay(ctx, candidate, target) })
 	}
 }
 
-// relay copies bytes both ways between the candidate and the sidecar. When either side
+// relay copies bytes both ways between the candidate and the target. When either side
 // stops sending, or ctx ends, it closes both.
-func relay(ctx context.Context, candidate net.Conn, sidecar *netaddr.Endpoint) {
+func relay(ctx context.Context, candidate net.Conn, target *netaddr.Endpoint) {
 	defer candidate.Close() //nolint:errcheck // The relay is over either way.
-	upstream, err := sidecar.Dial(ctx)
+	upstream, err := target.Dial(ctx)
 	if err != nil {
-		logger.FromContext(ctx).WarnContext(ctx, "Candidate could not reach a sidecar", "error", err)
+		logger.FromContext(ctx).WarnContext(ctx, "Candidate could not reach a relay target", "error", err)
 		return
 	}
 	defer upstream.Close() //nolint:errcheck // The relay is over either way.
@@ -59,7 +59,7 @@ func relay(ctx context.Context, candidate net.Conn, sidecar *netaddr.Endpoint) {
 	go func() { copied <- copyStream(upstream, candidate) }()
 	go func() { copied <- copyStream(candidate, upstream) }()
 	if err := <-copied; err != nil {
-		logger.FromContext(ctx).DebugContext(ctx, "Sidecar relay ended", "error", err)
+		logger.FromContext(ctx).DebugContext(ctx, "Socket relay ended", "error", err)
 	}
 }
 

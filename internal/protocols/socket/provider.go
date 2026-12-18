@@ -1,4 +1,4 @@
-package sidecar
+package socket
 
 import (
 	"context"
@@ -11,28 +11,28 @@ import (
 	"github.com/block/spectre/internal/state"
 )
 
-// Protocol names the sidecars in logs. Scripts cannot declare sidecar traffic.
-const Protocol model.Protocol = "sidecar"
+// Protocol names the sockets in logs. Scripts cannot declare their traffic.
+const Protocol model.Protocol = "socket"
 
-// subsystem tags the sidecar logs.
-const subsystem = "sidecar"
+// subsystem tags the socket logs.
+const subsystem = "socket"
 
-// Provider serves the candidate's sidecar sockets. It compares nothing, so it has no kinds.
+// Provider serves the candidate's sockets. It compares nothing, so it has no kinds.
 type Provider struct {
 	binding javascript.Binding
 }
 
-// NewProvider returns the sidecar provider.
+// NewProvider returns the socket provider.
 func NewProvider() *Provider {
 	return &Provider{binding: javascript.NewEmptyBinding(Protocol)}
 }
 
-// Protocol is "sidecar".
+// Protocol is "socket".
 func (p *Provider) Protocol() model.Protocol {
 	return Protocol
 }
 
-// Kinds is empty, as sidecar traffic is never compared.
+// Kinds is empty, as the sockets' traffic is never compared.
 func (p *Provider) Kinds() []state.Kind {
 	return nil
 }
@@ -52,7 +52,7 @@ func (p *Provider) Listens(config Config) []protocols.Listen { //nolint:narrowde
 	return listens
 }
 
-// New builds the server of the candidate's sidecar sockets.
+// New builds the server of the candidate's sockets.
 func (p *Provider) New(_ context.Context, config Config, _ protocols.Runtime) (protocols.Server, error) {
 	return newServer(config), nil
 }

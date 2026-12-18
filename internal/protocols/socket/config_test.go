@@ -1,36 +1,36 @@
-package sidecar_test
+package socket_test
 
 import (
 	"testing"
 
 	"github.com/alecthomas/assert/v2"
 
-	"github.com/block/spectre/internal/protocols/sidecar"
+	"github.com/block/spectre/internal/protocols/socket"
 )
 
 func TestConfigValidate(t *testing.T) {
 	for name, test := range map[string]struct {
-		configure func(config *sidecar.Config)
+		configure func(config *socket.Config)
 		err       string
 	}{
-		"Default": {configure: func(*sidecar.Config) {}},
-		"ForwardedAndDiscarded": {configure: func(config *sidecar.Config) {
+		"Default": {configure: func(*socket.Config) {}},
+		"ForwardedAndDiscarded": {configure: func(config *socket.Config) {
 			config.CandidateForward = map[string]string{"unix:@flags.sock": "unix:@launchdarkly.sock"}
 			config.CandidateDiscard = []string{"unix:@traces.sock"}
 		}},
-		"ForwardWithoutSidecar": {configure: func(config *sidecar.Config) {
+		"ForwardWithoutTarget": {configure: func(config *socket.Config) {
 			config.CandidateForward = map[string]string{"unix:@flags.sock": ""}
-		}, err: "sidecar forward needs a listen address and a sidecar address"},
-		"ForwardedAndDiscardedOnOneAddress": {configure: func(config *sidecar.Config) {
+		}, err: "socket forward needs a listen address and a target address"},
+		"ForwardedAndDiscardedOnOneAddress": {configure: func(config *socket.Config) {
 			config.CandidateForward = map[string]string{"unix:@flags.sock": "unix:@launchdarkly.sock"}
 			config.CandidateDiscard = []string{"unix:@flags.sock"}
-		}, err: "sidecar address unix:@flags.sock is listened on more than once"},
-		"DiscardedTwice": {configure: func(config *sidecar.Config) {
+		}, err: "socket address unix:@flags.sock is listened on more than once"},
+		"DiscardedTwice": {configure: func(config *socket.Config) {
 			config.CandidateDiscard = []string{"unix:@traces.sock", "unix:@traces.sock"}
-		}, err: "sidecar address unix:@traces.sock is listened on more than once"},
+		}, err: "socket address unix:@traces.sock is listened on more than once"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			config := sidecar.NewConfig()
+			config := socket.NewConfig()
 			test.configure(&config)
 			err := config.Validate()
 			if test.err == "" {

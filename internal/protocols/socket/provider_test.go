@@ -1,4 +1,4 @@
-package sidecar_test
+package socket_test
 
 import (
 	"bufio"
@@ -16,14 +16,14 @@ import (
 	"github.com/block/spectre/internal/netaddr"
 	"github.com/block/spectre/internal/protocols"
 	"github.com/block/spectre/internal/protocols/protocolstest"
-	"github.com/block/spectre/internal/protocols/sidecar"
+	"github.com/block/spectre/internal/protocols/socket"
 )
 
 // stopTimeout bounds how long a test waits for the server to stop.
 const stopTimeout = 5 * time.Second
 
 func TestProviderListensOnEveryConfiguredAddress(t *testing.T) {
-	config := sidecar.NewConfig()
+	config := socket.NewConfig()
 	config.CandidateForward = map[string]string{"unix:@z.sock": "unix:@launchdarkly.sock", "unix:@a.sock": "127.0.0.1:9000"}
 	config.CandidateDiscard = []string{"unix:@traces.sock"}
 
@@ -31,16 +31,16 @@ func TestProviderListensOnEveryConfiguredAddress(t *testing.T) {
 		{Name: "unix:@a.sock", Address: "unix:@a.sock", Transport: protocols.Stream},
 		{Name: "unix:@z.sock", Address: "unix:@z.sock", Transport: protocols.Stream},
 		{Name: "unix:@traces.sock", Address: "unix:@traces.sock", Transport: protocols.Stream},
-	}, sidecar.NewProvider().Listens(config))
+	}, socket.NewProvider().Listens(config))
 }
 
-func TestFlagsListenOnEachSidecarAddress(t *testing.T) {
+func TestFlagsListenOnEachSocketAddress(t *testing.T) {
 	registry := protocols.NewRegistry()
-	assert.NoError(t, registry.Register(sidecar.NewProvider()))
+	assert.NoError(t, registry.Register(socket.NewProvider()))
 	protocolstest.Configure(t, registry.Plugins(),
-		"--sidecar-candidate-forward=unix:/spectre/candidate/launchdarkly.sock=unix:@launchdarkly.sock",
-		"--sidecar-candidate-forward=127.0.0.1:9000=127.0.0.1:8126",
-		"--sidecar-candidate-discard=unix:/spectre/candidate/datadog.sock",
+		"--socket-candidate-forward=unix:/spectre/candidate/launchdarkly.sock=unix:@launchdarkly.sock",
+		"--socket-candidate-forward=127.0.0.1:9000=127.0.0.1:8126",
+		"--socket-candidate-discard=unix:/spectre/candidate/datadog.sock",
 	)
 
 	assert.NoError(t, registry.Validate())
@@ -48,15 +48,15 @@ func TestFlagsListenOnEachSidecarAddress(t *testing.T) {
 		{Name: "127.0.0.1:9000", Address: "127.0.0.1:9000", Transport: protocols.Stream},
 		{Name: "unix:/spectre/candidate/launchdarkly.sock", Address: "unix:/spectre/candidate/launchdarkly.sock", Transport: protocols.Stream},
 		{Name: "unix:/spectre/candidate/datadog.sock", Address: "unix:/spectre/candidate/datadog.sock", Transport: protocols.Stream},
-	}, registry.Listens(sidecar.Protocol))
+	}, registry.Listens(socket.Protocol))
 }
 
-func TestServeRelaysTheCandidateToTheSidecar(t *testing.T) {
+func TestServeRelaysTheCandidateToTheTarget(t *testing.T) {
 	dir := shortSocketDir(t)
-	echo := listen(t, "unix:"+dir+"/sidecar.sock")
+	echo := listen(t, "unix:"+dir+"/target.sock")
 	go serveEcho(echo)
-	config := sidecar.NewConfig()
-	config.CandidateForward = map[string]string{"unix:" + dir + "/candidate.sock": "unix:" + dir + "/sidecar.sock"}
+	config := socket.NewConfig()
+	config.CandidateForward = map[string]string{"unix:" + dir + "/candidate.sock": "unix:" + dir + "/target.sock"}
 	stop := serve(t, config)
 
 	conn, err := net.Dial("unix", dir+"/candidate.sock")
@@ -74,7 +74,7 @@ func TestServeRelaysTheCandidateToTheSidecar(t *testing.T) {
 
 func TestServeAnswersDiscardedRequests(t *testing.T) {
 	dir := shortSocketDir(t)
-	config := sidecar.NewConfig()
+	config := socket.NewConfig()
 	config.CandidateDiscard = []string{"unix:" + dir + "/traces.sock"}
 	stop := serve(t, config)
 	client := http.Client{Transport: &http.Transport{
@@ -94,9 +94,9 @@ func TestServeAnswersDiscardedRequests(t *testing.T) {
 }
 
 // serve serves config on its listeners, and returns a function that stops the server and checks it stopped cleanly.
-func serve(t *testing.T, config sidecar.Config) (stop func()) {
+func serve(t *testing.T, config socket.Config) (stop func()) {
 	t.Helper()
-	provider := sidecar.NewProvider()
+	provider := socket.NewProvider()
 	server, err := provider.New(t.Context(), config, protocols.Runtime{})
 	assert.NoError(t, err)
 	listeners := protocols.Listeners{Streams: map[string]net.Listener{}}
