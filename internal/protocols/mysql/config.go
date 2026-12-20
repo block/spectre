@@ -7,8 +7,6 @@ package mysql
 import (
 	"github.com/alecthomas/errors"
 	"github.com/alecthomas/kong"
-
-	"github.com/block/spectre/internal/netaddr"
 )
 
 // Config contains the command-line configuration for the MySQL proxy. Its flags
@@ -42,18 +40,12 @@ func (c Config) Validate() error {
 
 // validateListens checks that the proxy has database credentials, and that the socket listens only
 // locally, because its listeners accept any credentials and connect with the proxy's own.
-func (c Config) validateListens(reference, candidate string) error {
+func (c Config) validateListens(listensLocally bool) error {
 	if c.UpstreamUser == "" || c.UpstreamPasswordFile == "" {
 		return errors.New("MySQL proxy needs an upstream user and upstream password file")
 	}
-	if !isLocal(reference) || !isLocal(candidate) {
+	if !listensLocally {
 		return errors.New("MySQL socket must listen on a loopback IP address or a unix socket")
 	}
 	return nil
-}
-
-// isLocal reports whether listen accepts only connections from this host.
-func isLocal(listen string) bool {
-	address := netaddr.ParseListen(listen)
-	return address.IsUnix() || address.IsLoopback()
 }

@@ -131,7 +131,7 @@ policy = "pair"
 protocol = "redis"
 reference = "127.0.0.1:50072"
 candidate = "127.0.0.1:50073"
-target = "cache.example:6379"
+target = "rediss://cache.example:6379"
 
 [socket.metrics]
 policy = "pair"
@@ -1169,12 +1169,23 @@ reference posts no result is dropped, because the reference may have stopped.
 
 Add a paired `redis` [socket](#sockets) for each Redis server the services use,
 such as a primary and a replica. The reference connects to its `reference`
-address and the candidate to its `candidate` address, without TLS. The proxy
-relays each reference connection to the server at the socket's `target`, with
-TLS when `--redis-upstream-tls` is set. It then verifies the server's
-certificate for the target's host name, against the authorities in
-`--redis-upstream-ca=FILE` if given. The reference's own `AUTH` and `HELLO`
-reach the server, so the reference connects with its own credentials.
+address and the candidate to its `candidate` address, without TLS, so both
+must be on a loopback address or a unix socket. The proxy relays each reference
+connection to the server at the socket's `target`:
+
+- `rediss://host[:port]` connects with TLS, and verifies the server's
+  certificate for its host name, against the authorities in
+  `--redis-upstream-ca=FILE` if given, or else the system's.
+- `redis://host[:port]`, `host:port` or a unix socket connects in plaintext.
+
+The port defaults to 6379. A target URL holds no credentials or database: the
+reference's own `AUTH`, `HELLO` and `SELECT` reach the server, so the reference
+connects with its own credentials. Point each service at its listener with a
+plain `redis://` URL, keeping its credentials and database, even when it
+reached the server with `rediss://`.
+
+The proxy answers the candidate's `AUTH` itself and accepts any credentials, so
+the candidate needs no secret.
 
 Services tag each command of a mirrored request with its request ID by
 wrapping it in `SPECTRE.EXEC`:

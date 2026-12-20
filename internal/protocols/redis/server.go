@@ -102,11 +102,16 @@ func egressSide(runtime protocols.Runtime) (protocols.Side, error) {
 func upstreams(config Config, sockets map[string]protocols.Socket) (map[string]upstream, error) {
 	read := map[string]upstream{}
 	for name, socket := range sockets {
-		upstreamTLS, err := config.upstreamTLS(socket.Target.Address)
+		// The candidate listener replays the reference's replies to any client, and the
+		// reference's credentials cross the plaintext hop to the proxy.
+		if !socket.ListensLocally() {
+			return nil, errors.Errorf("Redis socket %s must listen on a loopback IP address or a unix socket", name)
+		}
+		target, err := config.upstream(socket.Target.Address)
 		if err != nil {
 			return nil, errors.Wrapf(err, "socket %s", name)
 		}
-		read[name] = upstream{address: socket.Target.Address, tls: upstreamTLS}
+		read[name] = target
 	}
 	return read, nil
 }

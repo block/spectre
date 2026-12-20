@@ -77,7 +77,7 @@ func New(config Config, handle scripted.Handle, runtime protocols.Runtime, socke
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	if err := config.validateListens(socket.Socket.Reference, socket.Socket.Candidate); err != nil {
+	if err := config.validateListens(socket.Socket.ListensLocally()); err != nil {
 		return nil, err
 	}
 	upstreamTLS, err := upstreamTLS(config.UpstreamCA)
