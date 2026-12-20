@@ -116,14 +116,10 @@ type setup struct {
 	schemaDir      string
 	descriptorsDir string
 	matchWindow    time.Duration
-	// mysql holds the statements that set up the mirror's database, if it has one.
-	mysql Option[[]string]
-	// statsd opens the StatsD sockets.
-	statsd bool
-	// mysqlSavedRepliesSize overrides the bytes of reference replies the MySQL proxy saves.
-	mysqlSavedRepliesSize Option[int]
-	// events serves the event protocol.
-	events bool
+	// pairedSockets are the mirror's paired sockets other than HTTP egress, in the order given.
+	pairedSockets []pairedSocket
+	// proxyArgs are more flags of the proxy.
+	proxyArgs []string
 	// migrationState is the migration state TOML that decides which routes ingress mirrors, if any.
 	migrationState Option[string]
 }
@@ -165,17 +161,29 @@ func Schema(source string) Setting {
 // MySQL gives the services a database of their own on the shared MySQL server, set up
 // by statements, which they reach through the proxy.
 func MySQL(statements ...string) Setting {
-	return func(setup *setup) { setup.mysql = Some(statements) }
+	return withPairedSocket(newDatabase(statements))
 }
 
 // MySQLSavedRepliesBytes sets how many bytes of reference replies the MySQL proxy saves.
 func MySQLSavedRepliesBytes(size int) Setting {
-	return func(setup *setup) { setup.mysqlSavedRepliesSize = Some(size) }
+	return func(setup *setup) {
+		setup.proxyArgs = append(setup.proxyArgs, "--mysql-saved-replies-bytes="+strconv.Itoa(size))
+	}
 }
 
 // Events serves the event protocol, which the test reports events to and receives runs from.
 func Events() Setting {
-	return func(setup *setup) { setup.events = true }
+	return withPairedSocket(newEventServices())
+}
+
+// WithStatsD relays the services' StatsD metrics, and compares them when scripts declare StatsD rules.
+func WithStatsD() Setting {
+	return withPairedSocket(newStatsD())
+}
+
+// withPairedSocket gives the mirror a paired socket.
+func withPairedSocket(socket pairedSocket) Setting {
+	return func(setup *setup) { setup.pairedSockets = append(setup.pairedSockets, socket) }
 }
 
 // MigrationState gives the mirror a migration state, without the indentation its lines share.
@@ -213,52 +221,52 @@ func (s *setup) serveDependencies(t *testing.T) (received map[string]*Counter, d
 	return received, destinations
 }
 
-// createDatabase creates the mirror's MySQL database, if it has one, and returns how
-// the proxy reaches it. It opens the MySQL provider's listeners in listeners.
-func (s *setup) createDatabase(t *testing.T, w *watch, listeners proxies.Listeners) (flags proxyFlags, database Option[*Database]) {
+// pairedSocket is a paired socket of the mirror and what it reaches: once Start opens it, it
+// has opened the socket's listeners and started its target.
+type pairedSocket interface {
+	// open opens the socket's listeners in listeners, and returns the proxy's flags for the socket.
+	open(t *testing.T, w *watch, listeners proxies.Listeners) proxyFlags
+}
+
+// findPairedSocket returns the paired socket of type S in sockets, if there is one.
+func findPairedSocket[S pairedSocket](sockets []pairedSocket) (found S, ok bool) {
+	for _, socket := range sockets {
+		if found, ok = socket.(S); ok {
+			return found, true
+		}
+	}
+	return found, false
+}
+
+// pairedSocketOf returns the paired socket of type S in sockets, and fails the test if there is none.
+func pairedSocketOf[S pairedSocket](t *testing.T, sockets []pairedSocket) S {
 	t.Helper()
-	statements, ok := s.mysql.Get()
+	found, ok := findPairedSocket[S](sockets)
 	if !ok {
-		return proxyFlags{}, None[*Database]()
+		t.Fatalf("the mirror has no %T socket", found)
 	}
-	created := newDatabase(t, w, statements)
-	reference, candidate := listen(t), listen(t)
-	listeners.Providers[mysqlProtocol] = protocols.Listeners{Streams: map[string]net.Listener{
-		protocols.ReferenceListener(mysqlSocket): reference, protocols.CandidateListener(mysqlSocket): candidate,
-	}}
-	flags = created.connect(reference, candidate)
-	if size, found := s.mysqlSavedRepliesSize.Get(); found {
-		flags.args = append(flags.args, "--mysql-saved-replies-bytes="+strconv.Itoa(size))
-	}
-	return flags, Some(created)
+	return found
 }
 
-// createStatsD opens the StatsD sockets, if the mirror has them, and returns the proxy's
-// flags for them. It opens the StatsD provider's listeners in listeners.
-func (s *setup) createStatsD(t *testing.T, listeners proxies.Listeners) (flags proxyFlags, statsd Option[*StatsD]) {
+// openPairedSockets opens the mirror's paired sockets, and returns them with the proxy's flags for
+// them and its other flags.
+func (s *setup) openPairedSockets(t *testing.T, w *watch, listeners proxies.Listeners) (opened []pairedSocket, flags []proxyFlags) {
 	t.Helper()
-	if !s.statsd {
-		return proxyFlags{}, None[*StatsD]()
+	flags = []proxyFlags{{args: s.proxyArgs}}
+	for _, socket := range s.pairedSockets {
+		flags = append(flags, socket.open(t, w, listeners))
 	}
-	created, opened := newStatsD(t)
-	listeners.Providers[statsdProtocol] = opened
-	return created.flags(), Some(created)
+	return s.pairedSockets, flags
 }
 
-// serveEvents opens the event listeners, if the mirror serves events, and returns the proxy's socket for them.
-func (s *setup) serveEvents(t *testing.T, listeners proxies.Listeners) (flags proxyFlags, events Option[*EventServices]) {
+// openStreams opens the reference and candidate stream listeners of a protocol's socket in listeners.
+func openStreams(t *testing.T, listeners proxies.Listeners, protocol model.Protocol, socket string) (reference, candidate net.Listener) {
 	t.Helper()
-	if !s.events {
-		return proxyFlags{}, None[*EventServices]()
-	}
-	reference, candidate := listen(t), listen(t)
-	listeners.Providers[eventProtocol] = protocols.Listeners{Streams: map[string]net.Listener{
-		protocols.ReferenceListener(eventSocket): reference, protocols.CandidateListener(eventSocket): candidate,
+	reference, candidate = listen(t), listen(t)
+	listeners.Providers[protocol] = protocols.Listeners{Streams: map[string]net.Listener{
+		protocols.ReferenceListener(socket): reference, protocols.CandidateListener(socket): candidate,
 	}}
-	flags.sockets = map[string]protocols.Socket{eventSocket: {
-		Policy: protocols.Pair, Protocol: eventProtocol, Reference: reference.Addr().String(), Candidate: candidate.Addr().String(),
-	}}
-	return flags, Some(newEventServices(t, reference, candidate))
+	return reference, candidate
 }
 
 // writeScripts returns the directory of the comparison scripts, writing those
@@ -349,16 +357,14 @@ type Mirror struct {
 	ReferenceEgress EgressEndpoint
 	CandidateEgress EgressEndpoint
 	// Reference and Candidate count the requests that reach each service.
-	Reference    *Counter
-	Candidate    *Counter
-	t            *testing.T
-	mysql        Option[*Database]
-	statsd       Option[*StatsD]
-	events       Option[*EventServices]
-	dependencies map[string]*Counter
-	client       *http.Client
-	server       *client.Client
-	watch        *watch
+	Reference     *Counter
+	Candidate     *Counter
+	t             *testing.T
+	pairedSockets []pairedSocket
+	dependencies  map[string]*Counter
+	client        *http.Client
+	server        *client.Client
+	watch         *watch
 }
 
 // Start runs a mirror for a parallel test: its services, the SPECTRE server and
@@ -399,12 +405,8 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	m.Ingress = newIngressEndpoint(t, httpClient, baseURL(bound[protocols.IngressListener(ingressName)]))
 	m.ReferenceEgress = newEgressEndpoint(t, httpClient, baseURL(bound[protocols.ReferenceListener(egressSocket)]))
 	m.CandidateEgress = newEgressEndpoint(t, httpClient, baseURL(bound[protocols.CandidateListener(egressSocket)]))
-	mysqlFlags, database := setup.createDatabase(t, m.watch, listeners)
-	m.mysql = database
-	statsdFlags, statsd := setup.createStatsD(t, listeners)
-	m.statsd = statsd
-	eventFlags, events := setup.serveEvents(t, listeners)
-	m.events = events
+	pairedSockets, flags := setup.openPairedSockets(t, m.watch, listeners)
+	m.pairedSockets = pairedSockets
 	referenceListener, candidateListener := listen(t), listen(t)
 	m.Reference = serveService(t, referenceListener, referenceService, m.ReferenceEgress.url(), m.mysqlHandle(false))
 	m.Candidate = serveService(t, candidateListener, candidateService, m.CandidateEgress.url(), m.mysqlHandle(true))
@@ -418,7 +420,7 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	assert.NoError(t, registry.Register(mysqlprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(statsdprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(eventprotocol.NewProvider()))
-	configure(t, registry.Plugins(), httpFlags, mysqlFlags, statsdFlags, eventFlags)
+	configure(t, registry.Plugins(), append(flags, httpFlags)...)
 	proxy, err := proxies.New(ctx, proxyConfig, registry)
 	assert.NoError(t, err)
 	assert.NoError(t, proxy.StartListeners(ctx, listeners))
@@ -440,36 +442,24 @@ func (m *Mirror) Client() *http.Client {
 // MySQL returns the mirror's database.
 func (m *Mirror) MySQL() *Database {
 	m.t.Helper()
-	database, ok := m.mysql.Get()
-	if !ok {
-		m.t.Fatal("the mirror has no MySQL database")
-	}
-	return database
+	return pairedSocketOf[*Database](m.t, m.pairedSockets)
 }
 
 // StatsD returns the mirror's StatsD sockets.
 func (m *Mirror) StatsD() *StatsD {
 	m.t.Helper()
-	statsd, ok := m.statsd.Get()
-	if !ok {
-		m.t.Fatal("the mirror has no StatsD sockets")
-	}
-	return statsd
+	return pairedSocketOf[*StatsD](m.t, m.pairedSockets)
 }
 
 // Events returns where the test reports the services' events.
 func (m *Mirror) Events() *EventServices {
 	m.t.Helper()
-	events, ok := m.events.Get()
-	if !ok {
-		m.t.Fatal("the mirror does not serve events")
-	}
-	return events
+	return pairedSocketOf[*EventServices](m.t, m.pairedSockets)
 }
 
 // mysqlHandle returns where the reference or the candidate reaches the mirror's database, if it has one.
 func (m *Mirror) mysqlHandle(candidate bool) Option[*sql.DB] {
-	database, ok := m.mysql.Get()
+	database, ok := findPairedSocket[*Database](m.pairedSockets)
 	switch {
 	case !ok:
 		return None[*sql.DB]()

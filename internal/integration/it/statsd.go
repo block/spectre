@@ -16,6 +16,7 @@ import (
 	"github.com/block/spectre/internal/netaddr"
 	"github.com/block/spectre/internal/protocols"
 	"github.com/block/spectre/internal/protocols/statsd/scripted"
+	"github.com/block/spectre/internal/proxies"
 )
 
 const (
@@ -35,30 +36,27 @@ type StatsD struct {
 	agentPath string
 }
 
-// WithStatsD relays the services' StatsD metrics, and compares them when scripts declare StatsD rules.
-func WithStatsD() Setting {
-	return func(setup *setup) { setup.statsd = true }
+// newStatsD is a StatsD socket that Start opens.
+func newStatsD() *StatsD {
+	return &StatsD{}
 }
 
-// newStatsD opens the StatsD sockets in a temporary directory, and returns them with the
-// datagram listeners of the proxy.
-func newStatsD(t *testing.T) (created *StatsD, listeners protocols.Listeners) {
+// open opens the StatsD sockets in a temporary directory, and the proxy's datagram listeners.
+func (s *StatsD) open(t *testing.T, _ *watch, listeners proxies.Listeners) proxyFlags {
 	t.Helper()
 	// Unix socket paths are too short for t.TempDir.
 	dir, err := os.MkdirTemp("/tmp", "spectre") //nolint:usetesting // t.TempDir's base path is too long for unix sockets.
 	assert.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, os.RemoveAll(dir)) })
-	created = &StatsD{
-		t:         t,
-		reference: filepath.Join(dir, "reference.sock"),
-		candidate: filepath.Join(dir, "candidate.sock"),
-		agent:     listenDatagrams(t, filepath.Join(dir, "agent.sock")),
-		agentPath: filepath.Join(dir, "agent.sock"),
-	}
-	return created, protocols.Listeners{Datagrams: map[string]net.PacketConn{
-		protocols.ReferenceListener(statsdSocket): listenDatagrams(t, created.reference),
-		protocols.CandidateListener(statsdSocket): listenDatagrams(t, created.candidate),
+	s.t = t
+	s.reference, s.candidate = filepath.Join(dir, "reference.sock"), filepath.Join(dir, "candidate.sock")
+	s.agentPath = filepath.Join(dir, "agent.sock")
+	s.agent = listenDatagrams(t, s.agentPath)
+	listeners.Providers[statsdProtocol] = protocols.Listeners{Datagrams: map[string]net.PacketConn{
+		protocols.ReferenceListener(statsdSocket): listenDatagrams(t, s.reference),
+		protocols.CandidateListener(statsdSocket): listenDatagrams(t, s.candidate),
 	}}
+	return s.flags()
 }
 
 // flags are the proxy's socket and flags for StatsD, with a window short enough for tests.
