@@ -1212,6 +1212,9 @@ RESP2 candidate.
 A `MULTI` block pairs as one unit, under the route `MULTI`. The candidate's
 commands in the block are answered `QUEUED`, and its `EXEC` gets the
 reference's `EXEC` reply. Every command in a block names the same request.
+`WATCH` and `UNWATCH` are not paired and need no request ID. The proxy answers
+the candidate's itself, and the candidate's `EXEC` gets the reference's, so it
+aborts when the reference's did.
 
 The proxy answers the candidate's connection commands itself, such as `HELLO`,
 `AUTH`, `SELECT`, `PING`, `ECHO` and `CLIENT SETNAME`, and follows the
@@ -1238,8 +1241,10 @@ egress.redis("LPUSH request_log:**").optional().match();
 field<Set, "expire">((expire) => expire && { afterMs: 3600000 });
 ```
 
-A pattern is a command name, optionally followed by a key pattern, where `*`
-and `{name}` match within a `:`-separated segment and `**` across segments.
+A pattern is a command name, optionally followed by a pattern for the command's
+first key, where `*` and `{name}` match within a `:`-separated segment and `**`
+across segments. A command that names no key, such as `SCAN`, matches only a
+pattern without one.
 `.optional()` lets the candidate leave out the reference's matching commands.
 The `field` and `message` normalisers apply to the `spectre.redis` payload
 types as they do to any other.

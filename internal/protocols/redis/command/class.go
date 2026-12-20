@@ -14,7 +14,7 @@ const (
 	// Connection commands only change or ask about the connection. They are never paired, and the
 	// proxy answers the candidate's itself.
 	Connection
-	// Transaction commands open, run or drop a MULTI block, whose commands pair as one.
+	// Transaction commands watch keys, or open, run or drop a MULTI block, whose commands pair as one.
 	Transaction
 	// Unsupported commands quarantine the candidate when it sends them.
 	Unsupported
@@ -24,6 +24,15 @@ const (
 func isConnectionCommand(name string) bool {
 	switch name {
 	case "AUTH", "HELLO", "SELECT", "PING", "ECHO", "READONLY", "READWRITE", "QUIT", "RESET":
+		return true
+	}
+	return false
+}
+
+// isTransactionCommand reports whether a command watches keys or opens, runs or drops a MULTI block.
+func isTransactionCommand(name string) bool {
+	switch name {
+	case "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH":
 		return true
 	}
 	return false
@@ -65,7 +74,7 @@ func Classify(arguments [][]byte) (class Class, unsupported string) {
 	switch {
 	case isConnectionCommand(name):
 		return Connection, ""
-	case name == "MULTI" || name == "EXEC" || name == "DISCARD":
+	case isTransactionCommand(name):
 		return Transaction, ""
 	case name == "CLIENT":
 		return classifyClient(arguments)

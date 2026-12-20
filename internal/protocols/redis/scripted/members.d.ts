@@ -9,8 +9,9 @@ declare module "spectre" {
   }
   export interface Egress {
     /**
-     * Starts a rule for commands matching "<COMMAND> [<key pattern>]". In the key pattern, "*" and
-     * "{name}" match within a ":"-separated segment, and "**" across segments.
+     * Starts a rule for commands matching "<COMMAND> [<key pattern>]", where the key pattern matches
+     * the command's first key. In it, "*" and "{name}" match within a ":"-separated segment, and "**"
+     * across segments.
      */
     redis(pattern: string): EgressRedisRule;
   }

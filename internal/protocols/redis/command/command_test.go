@@ -121,6 +121,8 @@ func TestClassifySaysHowTheProxyTreatsCommands(t *testing.T) {
 		"ClientName":  {arguments: []string{"CLIENT", "setname", "app"}, class: command.Connection},
 		"Tracking":    {arguments: []string{"CLIENT", "TRACKING", "ON"}, class: command.Unsupported, unsupported: "CLIENT TRACKING is not supported"},
 		"Multi":       {arguments: []string{"MULTI"}, class: command.Transaction},
+		"Watch":       {arguments: []string{"watch", "k"}, class: command.Transaction},
+		"Unwatch":     {arguments: []string{"UNWATCH"}, class: command.Transaction},
 		"Subscribe":   {arguments: []string{"SUBSCRIBE", "c"}, class: command.Unsupported, unsupported: "SUBSCRIBE is not supported, because its replies are not one for each command"},
 		"Blocking":    {arguments: []string{"BLPOP", "q", "0"}, class: command.Unsupported, unsupported: "BLPOP is not supported, because it blocks"},
 		"StreamBlock": {arguments: []string{"XREAD", "block", "0", "STREAMS", "s", "$"}, class: command.Unsupported, unsupported: "XREAD is not supported, because it blocks"},
@@ -130,6 +132,29 @@ func TestClassifySaysHowTheProxyTreatsCommands(t *testing.T) {
 			class, unsupported := command.Classify(arguments(test.arguments...))
 			assert.Equal(t, test.class, class)
 			assert.Equal(t, test.unsupported, unsupported)
+		})
+	}
+}
+
+func TestFirstKeysFollowEachCommandsArguments(t *testing.T) {
+	for name, test := range map[string]struct {
+		arguments []string
+		key       Option[string]
+	}{
+		"Get":           {arguments: []string{"GET", "k"}, key: Some("k")},
+		"Set":           {arguments: []string{"SET", "k", "v"}, key: Some("k")},
+		"Eval":          {arguments: []string{"EVAL", "return 1", "2", "a", "b"}, key: Some("a")},
+		"EvalNoKeys":    {arguments: []string{"EVALSHA", "abc", "0", "x"}},
+		"NumKeysFirst":  {arguments: []string{"ZUNION", "2", "a", "b"}, key: Some("a")},
+		"Streams":       {arguments: []string{"XREADGROUP", "GROUP", "g", "c", "COUNT", "1", "streams", "s", ">"}, key: Some("s")},
+		"Subcommand":    {arguments: []string{"OBJECT", "ENCODING", "k"}, key: Some("k")},
+		"Keyless":       {arguments: []string{"SCAN", "0"}},
+		"NoArguments":   {arguments: []string{"INCR"}},
+		"MissingStream": {arguments: []string{"XREAD", "COUNT", "1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			read, _ := command.Read(arguments(test.arguments...))
+			assert.Equal(t, test.key, read.FirstKey())
 		})
 	}
 }

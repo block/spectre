@@ -104,12 +104,9 @@ func (d Del) FirstKey() Option[string] {
 	return Some(d.Keys[0])
 }
 
-// FirstKey is the first argument, which names the key of most commands.
+// FirstKey is the first key the command names: its first argument for most commands.
 func (g Generic) FirstKey() Option[string] {
-	if len(g.Arguments) == 0 {
-		return None[string]()
-	}
-	return Some(g.Arguments[0])
+	return firstKey(g.Name, g.Arguments)
 }
 
 func (Set) command()     {}

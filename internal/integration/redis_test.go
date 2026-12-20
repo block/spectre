@@ -79,6 +79,8 @@ func TestRedisRESP2CandidateReadsTheReferenceRESP3Reply(t *testing.T) {
 func TestRedisTransactionsPairAsOne(t *testing.T) {
 	redis := redisMirror(t).Redis()
 	transaction := func(client *goredis.Client) []any {
+		// The candidate's WATCH needs no request, as it is answered without pairing.
+		assert.NoError(t, client.Do(t.Context(), "WATCH", "counter").Err())
 		commands, err := client.TxPipelined(t.Context(), func(pipe goredis.Pipeliner) error {
 			pipe.Do(t.Context(), it.InTestRedisRequest("SET", "counter", "1")...)
 			pipe.Do(t.Context(), it.InTestRedisRequest("INCR", "counter")...)

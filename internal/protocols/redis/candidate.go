@@ -108,10 +108,13 @@ func (c *candidateConn) claim(route model.Route, requestID Option[engine.Request
 	return reply
 }
 
-// transaction opens, drops or runs the connection's MULTI block, as Redis would.
+// transaction watches keys, or opens, drops or runs the connection's MULTI block, as Redis would.
+// Watching needs no keys, as the reference's EXEC reply says whether its block ran.
 func (c *candidateConn) transaction(sent command.Sent) resp.Value {
 	opened, open := c.multi.Get()
 	switch sent.Name() {
+	case "WATCH", "UNWATCH":
+		return watched(sent.Name(), open)
 	case "MULTI":
 		if open {
 			return resp.Failure("ERR MULTI calls can not be nested")
@@ -132,6 +135,17 @@ func (c *candidateConn) transaction(sent command.Sent) resp.Value {
 	opened.note(sent)
 	requestID, malformed := opened.requestID()
 	return c.claim(scripted.TransactionRoute, requestID, malformed, opened.pairing(c.db), opened.shapes())
+}
+
+// watched answers WATCH and UNWATCH, inside or outside a MULTI block.
+func watched(name string, open bool) resp.Value {
+	switch {
+	case !open:
+		return resp.OK()
+	case name == "WATCH":
+		return resp.Failure("ERR WATCH inside MULTI is not allowed")
+	}
+	return resp.SimpleText("QUEUED")
 }
 
 // connection answers a command that only changes or asks about the connection.
