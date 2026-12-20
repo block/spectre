@@ -34,6 +34,7 @@ import (
 	"github.com/block/spectre/internal/protocols/http/script"
 	mysqlprotocol "github.com/block/spectre/internal/protocols/mysql"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
+	redisprotocol "github.com/block/spectre/internal/protocols/redis"
 	statsdprotocol "github.com/block/spectre/internal/protocols/statsd"
 	"github.com/block/spectre/internal/proxies"
 	spectreserver "github.com/block/spectre/internal/server"
@@ -179,6 +180,11 @@ func Events() Setting {
 // WithStatsD relays the services' StatsD metrics, and compares them when scripts declare StatsD rules.
 func WithStatsD() Setting {
 	return withPairedSocket(newStatsD)
+}
+
+// WithRedis proxies the services' Redis connections to an in-process Redis server.
+func WithRedis() Setting {
+	return withPairedSocket(newRedis)
 }
 
 // withPairedSocket gives each mirror that the setting applies to a paired socket of its own.
@@ -418,6 +424,7 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	registry := protocols.NewRegistry()
 	assert.NoError(t, registry.Register(httpprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(mysqlprotocol.NewProvider()))
+	assert.NoError(t, registry.Register(redisprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(statsdprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(eventprotocol.NewProvider()))
 	configure(t, registry.Plugins(), append(flags, httpFlags)...)
@@ -449,6 +456,12 @@ func (m *Mirror) MySQL() *Database {
 func (m *Mirror) StatsD() *StatsD {
 	m.t.Helper()
 	return pairedSocketOf[*StatsD](m.t, m.pairedSockets)
+}
+
+// Redis returns the mirror's Redis socket.
+func (m *Mirror) Redis() *Redis {
+	m.t.Helper()
+	return pairedSocketOf[*Redis](m.t, m.pairedSockets)
 }
 
 // Events returns where the test reports the services' events.

@@ -1,0 +1,251 @@
+package redis
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net"
+	"strconv"
+
+	. "github.com/alecthomas/types/optional"
+
+	"github.com/block/spectre/internal/engine"
+	"github.com/block/spectre/internal/logger"
+	"github.com/block/spectre/internal/model"
+	"github.com/block/spectre/internal/protocols/redis/command"
+	"github.com/block/spectre/internal/protocols/redis/resp"
+	"github.com/block/spectre/internal/protocols/redis/scripted"
+)
+
+// pendingCommands bounds the commands relayed ahead of their replies, as a pipeline sends them.
+const pendingCommands = 4096
+
+// referenceConn follows one reference connection as the relay passes it.
+type referenceConn struct {
+	ctx     context.Context //nolint:containedctx // The relay's goroutines share the connection's context.
+	server  *Server
+	pending chan pending
+	// Only the reply loop reads or changes the session below.
+	db       int
+	protocol int
+	multi    Option[*block]
+}
+
+// newReferenceConn follows a reference connection of server that starts in RESP2.
+func newReferenceConn(ctx context.Context, server *Server) *referenceConn {
+	return &referenceConn{ctx: ctx, server: server, pending: make(chan pending, pendingCommands), protocol: 2}
+}
+
+// serve relays the connection to the socket's Redis server, and offers the reply of each paired
+// command once the reference has it.
+func (r *referenceConn) serve(conn net.Conn, target upstream) {
+	server, err := r.server.dial(r.ctx, target)
+	if err != nil {
+		logger.FromContext(r.ctx).WarnContext(r.ctx, "Reference connection has no Redis server", "error", err)
+		return
+	}
+	defer server.Close()
+	replies := make(chan struct{})
+	go func() {
+		defer close(replies)
+		// The reference cannot use a connection whose replies stopped.
+		defer conn.Close()
+		r.relayReplies(server, conn)
+	}()
+	r.relayCommands(conn, server)
+	_ = server.Close()
+	<-replies
+}
+
+// pending is a command relayed to Redis whose reply has not been read.
+type pending struct {
+	sent  command.Sent
+	class command.Class
+	// stops reports whether the replies after this command's are no longer one for each command.
+	stops bool
+}
+
+// relayCommands sends the reference's commands to Redis without their envelopes, and queues them for
+// their replies, until the reference or Redis closes.
+func (r *referenceConn) relayCommands(from io.Reader, to io.Writer) {
+	reader, writer := resp.NewReader(from), bufio.NewWriter(to)
+	following := true
+	for {
+		arguments, raw, err := reader.ReadCommand()
+		if err != nil {
+			return
+		}
+		sent := command.Unwrap(arguments)
+		if following {
+			class, _ := command.Classify(sent.Arguments)
+			stops := command.StopsReplies(sent.Arguments)
+			r.pending <- pending{sent: sent, class: class, stops: stops}
+			following = !stops
+		}
+		if sent.Wrapped {
+			raw = resp.Command(sent.Arguments)
+		}
+		if _, err := writer.Write(raw); err != nil {
+			return
+		}
+		if !reader.Buffered() && writer.Flush() != nil {
+			return
+		}
+	}
+}
+
+// relayReplies passes Redis's replies to the reference, then follows the command each answers.
+func (r *referenceConn) relayReplies(from io.Reader, to io.Writer) {
+	reader, writer := resp.NewReader(from), bufio.NewWriter(to)
+	for {
+		reply, raw, err := reader.Read()
+		if err != nil {
+			return
+		}
+		// The reference never waits for SPECTRE to follow a reply.
+		if !forward(raw, reader.Buffered(), writer) {
+			return
+		}
+		if reply.Kind == resp.Push {
+			continue
+		}
+		answered, ok := r.answered()
+		if !ok || answered.stops {
+			r.passThrough(reader.Remaining(), writer)
+			return
+		}
+		r.follow(answered, reply)
+	}
+}
+
+// forward writes a reply to the reference, flushing unless Redis has sent more. It reports
+// whether the reference can still be written to.
+func forward(raw []byte, more bool, writer *bufio.Writer) (open bool) {
+	if _, err := writer.Write(raw); err != nil {
+		return false
+	}
+	return more || writer.Flush() == nil
+}
+
+// answered is the pending command that a reply answers, if any is pending.
+func (r *referenceConn) answered() (pending, bool) {
+	select {
+	case answered := <-r.pending:
+		return answered, true
+	default:
+		logger.FromContext(r.ctx).WarnContext(r.ctx, "Redis replied to no pending command, so the connection is not followed")
+		return pending{}, false
+	}
+}
+
+// passThrough relays the rest of the connection's replies without following them.
+func (r *referenceConn) passThrough(remaining io.Reader, writer *bufio.Writer) {
+	if writer.Flush() != nil {
+		return
+	}
+	if _, err := io.Copy(writer, remaining); err != nil {
+		return
+	}
+	_ = writer.Flush()
+}
+
+// follow updates the connection's session after a command's reply, and offers a paired command's.
+func (r *referenceConn) follow(answered pending, reply resp.Value) {
+	switch answered.class {
+	case command.Connection:
+		r.followConnection(answered.sent.Arguments, !reply.IsError())
+	case command.Transaction:
+		r.followTransaction(answered.sent, reply)
+	case command.Paired:
+		r.followPaired(answered.sent, reply)
+	case command.Unsupported:
+		// The candidate is quarantined if it sends such a command, so nothing is offered.
+	}
+}
+
+// followConnection follows the database and protocol a connection selects, once Redis accepts them.
+func (r *referenceConn) followConnection(arguments [][]byte, accepted bool) {
+	if !accepted {
+		return
+	}
+	switch command.Name(arguments) {
+	case "SELECT":
+		if db, ok := integerArgument(arguments); ok {
+			r.db = db
+		}
+	case "HELLO":
+		if protocol, ok := integerArgument(arguments); ok {
+			r.protocol = protocol
+		}
+	case "RESET":
+		r.db, r.protocol, r.multi = 0, 2, None[*block]()
+	}
+}
+
+// followTransaction opens, drops or offers the connection's MULTI block.
+func (r *referenceConn) followTransaction(sent command.Sent, reply resp.Value) {
+	switch sent.Name() {
+	case "MULTI":
+		if !reply.IsError() {
+			r.multi = Some(newBlock(sent))
+		}
+	case "DISCARD":
+		r.multi = None[*block]()
+	case "EXEC":
+		opened, ok := r.multi.Get()
+		r.multi = None[*block]()
+		if !ok {
+			return
+		}
+		opened.note(sent)
+		named, malformed := opened.requestID()
+		requestID, ok := r.requestID(scripted.TransactionRoute, named, malformed)
+		if !ok {
+			return
+		}
+		r.server.offer(r.ctx, unit{
+			requestID: requestID, route: scripted.TransactionRoute, pairing: opened.pairing(r.db), reply: reply,
+			protocol: r.protocol, shapes: opened.shapes(), transaction: true,
+		})
+	}
+}
+
+// followPaired queues a command in the open MULTI block, or else offers its reply.
+func (r *referenceConn) followPaired(sent command.Sent, reply resp.Value) {
+	if !r.server.offering() {
+		return
+	}
+	read, shape := command.Read(sent.Arguments)
+	if opened, ok := r.multi.Get(); ok {
+		opened.queue(sent, read, shape)
+		return
+	}
+	route, optional := r.server.route(read)
+	requestID, ok := r.requestID(route, sent.RequestID, sent.Malformed)
+	if !ok {
+		return
+	}
+	r.server.offer(r.ctx, unit{
+		requestID: requestID, route: route, optional: optional, reply: reply, protocol: r.protocol,
+		pairing: command.Pairing{DB: r.db, Command: Some(read)}, shapes: []command.Reply{shape},
+	})
+}
+
+// requestID returns the request a reference command names, if it names a valid one. A malformed ID
+// quarantines the candidate. Commands of no request pass through unpaired.
+func (r *referenceConn) requestID(route model.Route, named Option[engine.RequestID], malformed Option[error]) (engine.RequestID, bool) {
+	if invalid, ok := malformed.Get(); ok {
+		r.server.unpaired(r.ctx, route, invalid)
+		return engine.RequestID{}, false
+	}
+	return named.Get()
+}
+
+// integerArgument reads a command's first argument as an integer.
+func integerArgument(arguments [][]byte) (int, bool) {
+	if len(arguments) < 2 {
+		return 0, false
+	}
+	value, err := strconv.Atoi(string(arguments[1]))
+	return value, err == nil
+}

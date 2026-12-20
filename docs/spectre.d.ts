@@ -508,6 +508,88 @@ declare module "spectre.mysql" {
   }
 }
 
+// The Redis part of the spectre script API. It augments the shared Egress interface.
+declare module "spectre" {
+  /** Selects the service's Redis commands by pattern. */
+  export interface EgressRedisRule {
+    /** Lets reference commands here that no candidate command claims in the match window expire unquarantined. */
+    optional(): EgressRedisRule;
+    /** Reports the selected commands under the rule's pattern, and pairs them by their spectre.redis payload. */
+    match(): void;
+  }
+  export interface Egress {
+    /**
+     * Starts a rule for commands matching "<COMMAND> [<key pattern>]". In the key pattern, "*" and
+     * "{name}" match within a ":"-separated segment, and "**" across segments.
+     */
+    redis(pattern: string): EgressRedisRule;
+  }
+}
+
+// Types of the payloads the Redis server creates itself. Every schema includes them, and
+// schemas cannot redeclare their modules.
+//
+// Arguments are text. One that is not UTF-8, or starts with a NUL, is a NUL followed by its base64.
+
+declare module "spectre.redis" {
+  /** What egress pairs a Redis command, or the commands of a MULTI block, by. */
+  interface Pairing {
+    /** The database the connection had selected. */
+    db: number;
+    command?: Command;
+    /** The commands of a MULTI block, in order, which pair as one. */
+    transaction?: Command[];
+  }
+
+  /** A command, read so that its spellings pair: SETEX reads as SET with an expiry. */
+  type Command = Set | HSet | Del | Expire | Generic;
+
+  /** When a key expires: after a number of milliseconds, or at a Unix time in milliseconds. */
+  interface Expiry {
+    afterMs?: number;
+    atMs?: number;
+  }
+
+  /** SET, SETEX, PSETEX or SETNX. */
+  interface Set {
+    kind: "set";
+    key: string;
+    value: string;
+    expire?: Expiry;
+    keepTTL?: boolean;
+    condition?: "NX" | "XX";
+    get?: boolean;
+  }
+
+  /** HSET or HMSET. */
+  interface HSet {
+    kind: "hset";
+    key: string;
+    fields: Record<string, string>;
+  }
+
+  /** DEL, with its keys sorted. */
+  interface Del {
+    kind: "del";
+    keys: string[];
+  }
+
+  /** EXPIRE, PEXPIRE, EXPIREAT or PEXPIREAT. */
+  interface Expire {
+    kind: "expire";
+    key: string;
+    expiry: Expiry;
+    condition?: "NX" | "XX" | "GT" | "LT";
+  }
+
+  /** Any other command, by its upper-case name and its arguments as sent. */
+  interface Generic {
+    kind: "generic";
+    name: string;
+    arguments: string[];
+  }
+}
+
 // The StatsD part of the spectre script API. It augments the shared Egress interface.
 declare module "spectre" {
   /** A StatsD metric type. Timers, histograms and distributions are compared alike. */

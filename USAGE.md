@@ -126,6 +126,13 @@ reference = "127.0.0.1:50070"
 candidate = "127.0.0.1:50071"
 target = "db.example:3306"
 
+[socket.cache]
+policy = "pair"
+protocol = "redis"
+reference = "127.0.0.1:50072"
+candidate = "127.0.0.1:50073"
+target = "cache.example:6379"
+
 [socket.metrics]
 policy = "pair"
 protocol = "statsd"
@@ -156,12 +163,14 @@ protocol of the socket's traffic. A socket's `policy` is one of:
 
 - `pair`, which compares the candidate's traffic with the reference's, as
   its `protocol` does. The reference connects to `reference`, and only the
-  reference's traffic goes on to `target`. Each protocol serves at most one
-  paired socket:
+  reference's traffic goes on to `target`. Each protocol other than `redis`
+  serves at most one paired socket:
   - `http`, for the services' dependency calls, as [Egress](#egress) describes.
     Its optional `target` is one URL for every host, or a table of URLs by host.
   - `mysql`, for a MySQL server at the `target` address, as [MySQL](#mysql)
     describes.
+  - `redis`, for Redis servers at the `target` addresses, as [Redis](#redis)
+    describes. It may pair several sockets, such as a primary and a replica.
   - `statsd`, for a metrics agent at the `target` address, as
     [StatsD metrics](#statsd-metrics) describes.
   - `event`, for background work, as [Events](#events) describes. It takes no
@@ -1155,6 +1164,85 @@ that differs does too, and a missing one quarantines it as `unmatched`.
 `--event-run-timeout` bounds how long a run waits for both results. A candidate
 that has not posted its result by then is quarantined as `unable`. A run whose
 reference posts no result is dropped, because the reference may have stopped.
+
+### Redis
+
+Add a paired `redis` [socket](#sockets) for each Redis server the services use,
+such as a primary and a replica. The reference connects to its `reference`
+address and the candidate to its `candidate` address, without TLS. The proxy
+relays each reference connection to the server at the socket's `target`, with
+TLS when `--redis-upstream-tls` is set. It then verifies the server's
+certificate for the target's host name, against the authorities in
+`--redis-upstream-ca=FILE` if given. The reference's own `AUTH` and `HELLO`
+reach the server, so the reference connects with its own credentials.
+
+Services tag each command of a mirrored request with its request ID by
+wrapping it in `SPECTRE.EXEC`:
+
+```text
+SPECTRE.EXEC srid_01jx0000000000000000000000 GET fee_plan:7
+```
+
+The proxy removes the envelope before a reference command reaches the server.
+A reference command without one goes to the server unpaired, and one with a
+malformed ID quarantines the candidate as `pairing`. A candidate command of a
+request needs the envelope as well.
+
+Candidate commands never reach the server. Each is answered with the reply
+that the reference got for the same command, in the same database, in the same
+request. Commands are the same when they read alike after the proxy reads them
+into a `spectre.redis` payload:
+
+- `SET`, `SETEX`, `PSETEX` and `SETNX` read as one `Set`, with any expiry in
+  milliseconds as `expire.afterMs`, or as `expire.atMs` for `EXAT` and `PXAT`.
+- `HSET` and `HMSET` read as one `HSet`, with its fields as a map.
+- `DEL` reads as one `Del`, with its keys sorted.
+- `EXPIRE`, `PEXPIRE`, `EXPIREAT` and `PEXPIREAT` read as one `Expire`.
+- Any other command reads as a `Generic`, with its upper-case name and its
+  arguments as written.
+
+Arguments that are not UTF-8 are written as a NUL followed by their base64.
+When the two services spell a command differently, the proxy translates the
+reference's reply into the candidate's spelling, such as `1` from `SETNX` into
+`OK` for `SET ... NX`. A reply that cannot be translated, such as `OK` from
+`HMSET` for a candidate `HSET`, which replies with a count, quarantines the
+candidate as `unable`. So does a reply in RESP3 that has no RESP2 form for a
+RESP2 candidate.
+
+A `MULTI` block pairs as one unit, under the route `MULTI`. The candidate's
+commands in the block are answered `QUEUED`, and its `EXEC` gets the
+reference's `EXEC` reply. Every command in a block names the same request.
+
+The proxy answers the candidate's connection commands itself, such as `HELLO`,
+`AUTH`, `SELECT`, `PING`, `ECHO` and `CLIENT SETNAME`, and follows the
+reference's `SELECT`, `HELLO` and `RESET`. Commands whose replies are not one
+for each command, such as `SUBSCRIBE` and `MONITOR`, and commands that block,
+such as `BLPOP` or `XREAD BLOCK`, quarantine the candidate as `unable`. After a
+reference sends one, the proxy relays the rest of its connection unpaired.
+
+Reference replies wait for the candidate within `--redis-saved-replies-bytes`
+(32MiB by default). A reply that does not fit quarantines the candidate.
+
+Redis quarantines have the protocol `redis`. Their route is the command's name,
+so keys never appear in routes, or the pattern of the first script rule that
+matches the command:
+
+```ts
+import { egress, field } from "spectre";
+import type { Set } from "spectre.redis";
+
+egress.redis("GET fee_plan:{merchant}").match();
+egress.redis("LPUSH request_log:**").optional().match();
+
+// The two services set slightly different expiries.
+field<Set, "expire">((expire) => expire && { afterMs: 3600000 });
+```
+
+A pattern is a command name, optionally followed by a key pattern, where `*`
+and `{name}` match within a `:`-separated segment and `**` across segments.
+`.optional()` lets the candidate leave out the reference's matching commands.
+The `field` and `message` normalisers apply to the `spectre.redis` payload
+types as they do to any other.
 
 ### StatsD metrics
 
