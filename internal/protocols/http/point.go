@@ -28,6 +28,10 @@ type responseDecoder struct {
 	content decodeFunc
 	// hashes reports whether recordings must hash their bodies for the content.
 	hashes bool
+	// origin is the reference request that responses answer, which recordings keep.
+	origin Option[*origin]
+	// recorded runs once a response is recorded, before it is reported, while the recording is still held.
+	recorded Option[func(ctx context.Context, recorded *recording)]
 }
 
 func newResponseDecoder(content decodeFunc, hashes bool) responseDecoder {
@@ -39,6 +43,36 @@ func noDecode() responseDecoder {
 	return newResponseDecoder(func(context.Context, *recording) engine.Content {
 		return engine.Content{Failure: Some(errors.New("response is not compared"))}
 	}, false)
+}
+
+// withOrigin keeps the reference request on each recording.
+func (d responseDecoder) withOrigin(request *origin) responseDecoder {
+	d.origin = Some(request)
+	return d
+}
+
+// withDigests makes recordings hash their bodies, whatever the decoding needs.
+func (d responseDecoder) withDigests(hashes bool) responseDecoder {
+	d.hashes = d.hashes || hashes
+	return d
+}
+
+// afterRecording runs observe on each response that is recorded without failing.
+func (d responseDecoder) afterRecording(observe func(ctx context.Context, recorded *recording)) responseDecoder {
+	d.recorded = Some(observe)
+	return d
+}
+
+// attach keeps the reference request on a recording that the decoder decodes.
+func (d responseDecoder) attach(recorded *recording) {
+	recorded.answers(d.origin)
+}
+
+// observe runs the observer of a recorded response, if the decoder has one and the response did not fail.
+func (d responseDecoder) observe(ctx context.Context, recorded *recording) {
+	if observe, observing := d.recorded.Get(); observing && recorded.failure() == nil {
+		observe(ctx, recorded)
+	}
 }
 
 func (d responseDecoder) decode(ctx context.Context, recorded *recording) engine.Content {
@@ -82,6 +116,11 @@ func (p *point) process(ctx context.Context, requestID Option[engine.RequestID],
 	return errors.WithStack2(p.acceptor.ProcessRequest(ctx, requestID, route, ignored, request))
 }
 
+// accept reports a response that the server built itself for an exchange it forwarded.
+func (p *point) accept(ctx context.Context, exchange engine.Exchange, response engine.Response) {
+	p.acceptor.ProcessResponse(ctx, exchange, response)
+}
+
 // respond carries out the engine's decision. A forwarded response is recorded and
 // reported; with no upstream, the request ends without being sent.
 func (p *point) respond(writer nethttp.ResponseWriter, request *nethttp.Request, decision engine.Decision,
@@ -115,6 +154,7 @@ func (p *point) forward(writer nethttp.ResponseWriter, request *nethttp.Request,
 		return cancelled
 	}
 	recorded := newRecording(p.spools.Create(), p.limit, decode.digests())
+	decode.attach(recorded)
 	reported := false
 	// ReverseProxy panics to abort a response, so report before the panic continues.
 	defer func() {
@@ -134,6 +174,7 @@ func (p *point) forward(writer nethttp.ResponseWriter, request *nethttp.Request,
 	// The transport may never run, so the handler guarantees the recording completes.
 	recorded.finish(nil, errors.New("request ended without a response"))
 	reported = true
+	decode.observe(ctx, recorded)
 	return p.report(ctx, exchange, recorded, decode)
 }
 

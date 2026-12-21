@@ -29,12 +29,17 @@ Keep it out of `spectre/schema/`, which cannot redeclare the module.
   `ingress.http("/").status(500).match<Text>(({ status }) => ({ status }))` first.
 - Type each dependency call with `egress.http("<METHOD> <host>/<path>").match<Request>()`,
   so egress can pair the candidate's call with the reference's. Keep one script
-  per dependency.
+  per dependency. Egress rules apply in declaration order, and a call no rule
+  decides pairs by its exact path, query, and body. `match` takes an optional
+  function that normalises the request, `map<R, C>` changes it before later
+  rules, `compare<Request>((reference, candidate) => boolean)` pairs by route
+  alone and checks the two, and `ignore()` leaves the reference's call unpaired.
 - When the candidate reads, from one read-only endpoint, data that the reference
   read from another, declare that the call replaces the reference's with
-  `egress.http(pattern).replaces<SourceRequest, SourceResponse>(source).using<Request, Response>(request, response)`.
-  `request` maps the candidate's request to the source request it pairs with, and
-  `response` builds the answer from the reference's source response.
+  `egress.http(pattern).replaces<SourceRequest, SourceResponse>(source).using<Request, Response>((request, claims) => response)`.
+  Each claim takes a source request, waits for the reference's equivalent call,
+  and returns its response. `replacedBy(...targets).using((request, response, offers) => {})`
+  splits one reference call into answers for several candidate calls.
 - When the candidate may legitimately skip a call the reference makes, such as
   one whose data it already has, mark the endpoint
   `egress.http(pattern).optional().match<Request>()`. A reference call no

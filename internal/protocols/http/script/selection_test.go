@@ -1,7 +1,6 @@
 package script_test
 
 import (
-	"fmt"
 	"net/http"
 	"testing"
 
@@ -33,7 +32,7 @@ func TestRejectsInvalidScripts(t *testing.T) {
 	}
 }
 
-func TestRejectsEndpointsAbsentFromSchema(t *testing.T) {
+func TestRejectsEgressRulesAbsentFromSchema(t *testing.T) {
 	for name, test := range map[string]struct {
 		typeName string
 		pattern  string
@@ -48,7 +47,7 @@ func TestRejectsEndpointsAbsentFromSchema(t *testing.T) {
 				"weather.ts": module(`(spectre.egress.http("` + test.pattern + `").match as any)("` + test.typeName + `");`),
 			})
 			assert.Error(t, err)
-			assert.Contains(t, err.Error(), `resolve endpoint "`+test.pattern+`"`)
+			assert.Contains(t, err.Error(), "spectre.EgressHTTPRule.match")
 			assert.Contains(t, err.Error(), `type "`+test.typeName+`" is not declared`)
 		})
 	}
@@ -75,11 +74,9 @@ func TestLoadsRulesFromEveryScript(t *testing.T) {
 	})
 	assert.NoError(t, err)
 
-	endpoints := []string{}
-	for _, endpoint := range scripts.Endpoints() {
-		endpoints = append(endpoints, fmt.Sprintf("%s %s %q %q", endpoint.Direction(), endpoint.Protocol(), endpoint.Pattern(), endpoint.Type()))
-	}
-	assert.Equal(t, []string{`egress http "GET weather.example/v1/forecast" "test.v1.Query"`}, endpoints)
+	assert.Equal(t, []egressRule{
+		{`http("GET weather.example/v1/forecast")`, false, rules.ActionMatch{Types: []schema.TypeRef{"test.v1.Query"}}},
+	}, declaredEgress(scripts.Program(), handle))
 	declared := []rule{}
 	for _, value := range handle.Declared(scripts.Program()).Ingress.Rules {
 		declared = append(declared, rule{value.Selector.String(), value.Action})

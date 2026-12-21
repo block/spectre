@@ -21,11 +21,15 @@ type Handle = javascript.Handle[Declarations, Callbacks]
 type Declarations struct {
 	// Ingress are the ingress rules in declaration order.
 	Ingress rules.Declared[IngressSelector, struct{}]
+	// Egress are the egress rules in declaration order, followed by the sources and targets of
+	// replacements as match rules.
+	Egress rules.Declared[EgressSelector, struct{}]
 }
 
 // Callbacks are the script functions of the declared rules in one evaluator's runtime.
 type Callbacks struct {
 	Ingress rules.Callbacks
+	Egress  rules.Callbacks
 }
 
 // New returns the HTTP binding, which the script loader adds to its bindings, and the
@@ -36,10 +40,16 @@ func New() (javascript.Binding, Handle) {
 		membersDeclaration,
 		payloadsDeclaration,
 		map[string]javascript.TypeArguments{
-			"IngressHTTPRule." + rules.MapMethod:     javascript.TypeArgumentsEveryBody,
-			"IngressHTTPRule." + rules.MatchMethod:   javascript.TypeArgumentsBody,
-			"IngressHTTPRule." + rules.CompareMethod: javascript.TypeArgumentsBody,
-			"EgressHTTPRule." + matchMethod:          javascript.TypeArgumentsRequest,
+			"IngressHTTPRule." + rules.MapMethod:         javascript.TypeArgumentsEveryBody,
+			"IngressHTTPRule." + rules.MatchMethod:       javascript.TypeArgumentsBody,
+			"IngressHTTPRule." + rules.CompareMethod:     javascript.TypeArgumentsBody,
+			"EgressHTTPRule." + rules.MapMethod:          javascript.TypeArgumentsEveryRequest,
+			"EgressHTTPRule." + rules.MatchMethod:        javascript.TypeArgumentsRequest,
+			"EgressHTTPRule." + rules.CompareMethod:      javascript.TypeArgumentsRequest,
+			"EgressHTTPRule." + rules.ReplacesMethod:     javascript.TypeArgumentsEveryRequest,
+			"EgressHTTPRule." + rules.ReplacedByMethod:   javascript.TypeArgumentsEveryRequest,
+			"EgressHTTPCombination." + rules.UsingMethod: javascript.TypeArgumentsEveryRequest,
+			"EgressHTTPSplit." + rules.UsingMethod:       javascript.TypeArgumentsEveryRequest,
 		},
 		define,
 	)

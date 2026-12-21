@@ -134,45 +134,48 @@ func (b *Builder[S, T]) rule(selector S, optional bool) *sobek.Object {
 // replacements defines replaces and replacedBy, whose using methods declare the rule's action.
 func (b *Builder[S, T]) replacements(object *sobek.Object, declare func(Action) sobek.Value) {
 	b.Method(object, b.owner(), ReplacesMethod, func(call sobek.FunctionCall) sobek.Value {
-		sources := b.patterns(call, ReplacesMethod)
-		return b.using(b.options.Prefix+"Combination", func(callback int) Action {
-			return ActionCombine{Callback: callback, Sources: sources}
+		types, rest := b.types(call, ReplacesMethod)
+		sources := b.patterns(types, rest, ReplacesMethod)
+		return b.using(b.options.Prefix+"Combination", func(callback int, using []schema.TypeRef) Action {
+			return ActionCombine{Types: types, UsingTypes: using, Callback: callback, Sources: sources}
 		}, declare)
 	})
 	b.Method(object, b.owner(), ReplacedByMethod, func(call sobek.FunctionCall) sobek.Value {
-		targets := b.patterns(call, ReplacedByMethod)
-		return b.using(b.options.Prefix+"Split", func(callback int) Action {
-			return ActionSplit{Callback: callback, Targets: targets}
+		types, rest := b.types(call, ReplacedByMethod)
+		targets := b.patterns(types, rest, ReplacedByMethod)
+		return b.using(b.options.Prefix+"Split", func(callback int, using []schema.TypeRef) Action {
+			return ActionSplit{Types: types, UsingTypes: using, Callback: callback, Targets: targets}
 		}, declare)
 	})
 }
 
 // using is the object whose using method declares a replacement with its function.
-func (b *Builder[S, T]) using(owner string, action func(callback int) Action, declare func(Action) sobek.Value) sobek.Value {
+func (b *Builder[S, T]) using(owner string, action func(callback int, types []schema.TypeRef) Action, declare func(Action) sobek.Value) sobek.Value {
 	object := b.runtime.NewObject()
 	b.Method(object, owner, UsingMethod, func(call sobek.FunctionCall) sobek.Value {
-		_, rest := b.typesOf(call, owner, UsingMethod)
-		return declare(action(b.Function(UsingFunction, b.functionOf(rest, owner, UsingMethod))))
+		types, rest := b.typesOf(call, owner, UsingMethod)
+		return declare(action(b.Function(UsingFunction, b.functionOf(rest, owner, UsingMethod)), types))
 	})
 	return object
 }
 
 // patterns reads a replacement's patterns, of which there must be at least one, and implies a match
-// rule for each.
-func (b *Builder[S, T]) patterns(call sobek.FunctionCall, method string) []string {
+// rule for each, typed by the types that the replacement's method was called with.
+func (b *Builder[S, T]) patterns(types []schema.TypeRef, arguments []sobek.Value, method string) []string {
 	qualified := b.owner() + "." + method
-	if len(call.Arguments) == 0 {
+	if len(arguments) == 0 {
 		panic(b.runtime.NewTypeError("spectre.%s requires patterns", qualified))
 	}
-	patterns := make([]string, 0, len(call.Arguments))
-	for index := range call.Arguments {
+	call := sobek.FunctionCall{Arguments: arguments}
+	patterns := make([]string, 0, len(arguments))
+	for index := range arguments {
 		pattern := b.scope.StringArgument(call, index, qualified, "pattern")
 		selector, err := b.options.Selector(pattern)
 		if err != nil {
 			panic(b.runtime.NewTypeError("spectre.%s: %v", qualified, err))
 		}
 		patterns = append(patterns, pattern)
-		b.implied = append(b.implied, Rule[S]{Selector: selector, Action: ActionMatch{}})
+		b.implied = append(b.implied, Rule[S]{Selector: selector, Action: ActionMatch{Types: slices.Clone(types)}})
 	}
 	return patterns
 }
@@ -204,6 +207,9 @@ func (b *Builder[S, T]) types(call sobek.FunctionCall, method string) ([]schema.
 
 func (b *Builder[S, T]) typesOf(call sobek.FunctionCall, owner, method string) ([]schema.TypeRef, []sobek.Value) {
 	count := b.options.Types[owner+"."+method]
+	if count == 0 {
+		return nil, call.Arguments
+	}
 	types := make([]schema.TypeRef, 0, count)
 	for index := range count {
 		types = append(types, b.scope.TypeNameArgument(call, index, owner+"."+method, "type"))

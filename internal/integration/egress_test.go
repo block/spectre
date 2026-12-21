@@ -165,3 +165,65 @@ func TestUnmatchedCandidateCallToOptionalEndpointQuarantines(t *testing.T) {
 	m.ExpectQuarantine(it.UnmatchedEgress("GET forecasts.example/v1/forecasts/{location}", "no matching reference request within 500ms"))
 	m.Dependency(forecastsHost).ExpectReceived("/v1/forecasts/paris", 0)
 }
+
+func TestEgressMapPairsCallsThatDifferInCase(t *testing.T) {
+	m := it.Start(t,
+		it.Scripts(`
+			import { egress } from "spectre";
+			import type { FetchForecastRequest } from "forecasts";
+
+			egress.http("GET forecasts.example/v1/forecasts/{location}").map<FetchForecastRequest, FetchForecastRequest>(
+				(request) => ({ location: request.location.toLowerCase() }),
+			);
+			egress.http("GET forecasts.example/v1/forecasts/{location}").match<FetchForecastRequest>();
+		`),
+		it.Reference(sampleService()),
+		it.Candidate(sampleService()),
+		it.Dependency(forecastsHost, forecastProvider),
+	)
+
+	m.ReferenceEgress.Get(forecastsHost, "/v1/forecasts/london").ExpectStatus(http.StatusOK)
+	m.CandidateEgress.Get(forecastsHost, "/v1/forecasts/LONDON").ExpectStatus(http.StatusOK)
+	m.Dependency(forecastsHost).ExpectReceived("/v1/forecasts/london", 1)
+}
+
+func TestEgressCompareQuarantinesCandidateWhenCheckRejects(t *testing.T) {
+	m := it.Start(t,
+		it.Scripts(`
+			import { egress } from "spectre";
+			import type { FetchForecastRequest } from "forecasts";
+
+			egress.http("GET forecasts.example/v1/forecasts/{location}").compare<FetchForecastRequest>(
+				(reference, candidate) => reference.location.toLowerCase() === candidate.location.toLowerCase(),
+			);
+		`),
+		it.Reference(sampleService()),
+		it.Candidate(sampleService()),
+		it.Dependency(forecastsHost, forecastProvider),
+	)
+
+	m.ReferenceEgress.Get(forecastsHost, "/v1/forecasts/london").ExpectStatus(http.StatusOK)
+	m.CandidateEgress.Get(forecastsHost, "/v1/forecasts/LONDON").ExpectStatus(http.StatusOK)
+	m.ReferenceEgress.Get(forecastsHost, "/v1/forecasts/london").ExpectStatus(http.StatusOK)
+	m.CandidateEgress.Get(forecastsHost, "/v1/forecasts/paris").ExpectStatus(http.StatusBadGateway)
+	m.ExpectQuarantine(it.DivergentEgress("GET forecasts.example/v1/forecasts/{location}",
+		model.Difference{Path: "$", Change: model.ChangeChanged, Count: 1}))
+}
+
+func TestEgressIgnoredCallsAreNeverPaired(t *testing.T) {
+	m := it.Start(t,
+		it.Scripts(`
+			import { egress } from "spectre";
+
+			egress.http("GET forecasts.example/v1/forecasts/{location}").ignore();
+		`),
+		it.Reference(sampleService()),
+		it.Candidate(sampleService()),
+		it.Dependency(forecastsHost, forecastProvider),
+	)
+
+	m.ReferenceEgress.Get(forecastsHost, "/v1/forecasts/london").ExpectStatus(http.StatusOK)
+	m.Dependency(forecastsHost).ExpectReceived("/v1/forecasts/london", 1)
+	m.CandidateEgress.Get(forecastsHost, "/v1/forecasts/london").ExpectStatus(http.StatusBadGateway)
+	m.ExpectQuarantine(it.UnmatchedEgress("GET forecasts.example/v1/forecasts/{location}", "candidate sent a request whose rule ignores the reference's"))
+}

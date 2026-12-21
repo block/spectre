@@ -63,17 +63,21 @@ type ActionCompare struct {
 type ActionIgnore struct{}
 
 // ActionCombine answers the candidate's traffic from the reference's traffic of Sources, which the
-// using function at Callback claims.
+// using function at Callback claims. Types and UsingTypes are the type names of replaces and using.
 type ActionCombine struct {
-	Callback int
-	Sources  []string
+	Types      []schema.TypeRef
+	UsingTypes []schema.TypeRef
+	Callback   int
+	Sources    []string
 }
 
-// ActionSplit splits the reference's reply into replies to the candidate's traffic of Targets,
-// which the using function at Callback offers.
+// ActionSplit splits the reference's reply into replies to the candidate's traffic of Targets, which
+// the using function at Callback offers. Types and UsingTypes are the type names of replacedBy and using.
 type ActionSplit struct {
-	Callback int
-	Targets  []string
+	Types      []schema.TypeRef
+	UsingTypes []schema.TypeRef
+	Callback   int
+	Targets    []string
 }
 
 func (ActionMap) action()     {}

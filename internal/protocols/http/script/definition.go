@@ -12,19 +12,11 @@ import (
 
 	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/comparison/rules"
-	"github.com/block/spectre/internal/model"
-	"github.com/block/spectre/internal/schema"
 )
 
 // The names of the script API's methods that the HTTP binding defines.
 const (
-	matchMethod = "match"
-	// optionalMethod lets the candidate leave out an egress endpoint's reference requests.
-	optionalMethod = "optional"
-	// replacesMethod and usingMethod declare a replacement; each takes two type arguments.
-	replacesMethod = "replaces"
-	usingMethod    = "using"
-	statusMethod   = "status"
+	statusMethod = "status"
 	// requestHeaderMethod and responseHeaderMethod select by a header's value.
 	requestHeaderMethod  = "requestHeader"
 	responseHeaderMethod = "responseHeader"
@@ -38,14 +30,20 @@ const (
 	responseHeaderKind rules.Kind = "responseHeader"
 )
 
-// ingressOwner is the interface of the methods that narrow an ingress rule.
-const ingressOwner = "IngressHTTPRule"
+// The interfaces of the rule methods, which type names are checked under.
+const (
+	ingressOwner = "IngressHTTPRule"
+	egressOwner  = "EgressHTTPRule"
+	combineOwner = "EgressHTTPCombination"
+	splitOwner   = "EgressHTTPSplit"
+)
 
 // definition defines the HTTP binding's members in one runtime.
 type definition struct {
 	scope   *javascript.Scope
 	runtime *sobek.Runtime
 	ingress *rules.Builder[IngressSelector, struct{}]
+	egress  *rules.Builder[EgressSelector, struct{}]
 }
 
 func define(scope *javascript.Scope) (javascript.Members[Declarations, Callbacks], error) {
@@ -63,6 +61,22 @@ func newDefinition(scope *javascript.Scope) *definition {
 		},
 		Modifiers: Some(d.narrow),
 	})
+	d.egress = rules.NewBuilder(scope, rules.Options[EgressSelector, struct{}]{
+		Prefix:       "EgressHTTP",
+		Optional:     true,
+		Replacements: true,
+		Selector:     newEgressSelector,
+		Types: map[string]int{
+			egressOwner + "." + rules.MapMethod:        2,
+			egressOwner + "." + rules.MatchMethod:      1,
+			egressOwner + "." + rules.CompareMethod:    1,
+			egressOwner + "." + rules.ReplacesMethod:   2,
+			egressOwner + "." + rules.ReplacedByMethod: 2,
+			combineOwner + "." + rules.UsingMethod:     2,
+			splitOwner + "." + rules.UsingMethod:       2,
+		},
+		Modifiers: Some(d.checkEgressTypes),
+	})
 	return d
 }
 
@@ -72,16 +86,9 @@ func (d *definition) members() javascript.Members[Declarations, Callbacks] {
 		Ingress: Some(d.runtime.ToValue(d.httpRule)),
 		Egress:  Some(d.runtime.ToValue(d.egressRule)),
 		Declared: func() Declarations {
-			return Declarations{Ingress: d.ingress.Declared()}
+			return Declarations{Ingress: d.ingress.Declared(), Egress: d.egress.Declared()}
 		},
-		Instance: Callbacks{Ingress: d.ingress.Callbacks()},
-	}
-}
-
-// defineMethod binds one object method, panicking if sobek rejects it.
-func (d *definition) defineMethod(object *sobek.Object, qualified, method string, fn func(sobek.FunctionCall) sobek.Value) {
-	if err := object.Set(method, fn); err != nil {
-		panic(d.runtime.NewTypeError("define spectre.%s: %v", qualified, err))
+		Instance: Callbacks{Ingress: d.ingress.Callbacks(), Egress: d.egress.Callbacks()},
 	}
 }
 
@@ -92,83 +99,11 @@ func (d *definition) egressRule(call sobek.FunctionCall) sobek.Value {
 		panic(d.runtime.NewTypeError("spectre.%s requires a pattern", qualified))
 	}
 	pattern := d.scope.StringArgument(call, 0, qualified, "pattern")
-	if !hasForm(pattern, true) {
-		panic(d.runtime.NewTypeError("spectre.%s pattern %q must have the form \"<METHOD> <host>/<path>\"", qualified, pattern))
+	selector, err := newEgressSelector(pattern)
+	if err != nil {
+		panic(d.runtime.NewTypeError("spectre.%s %v", qualified, err))
 	}
-	return d.egressRuleObject(pattern, false)
-}
-
-// egressRuleObject is an egress rule for pattern whose endpoint is not yet declared.
-func (d *definition) egressRuleObject(pattern string, optional bool) sobek.Value {
-	object := d.runtime.NewObject()
-	d.defineMethod(object, "EgressHTTPRule."+optionalMethod, optionalMethod, func(call sobek.FunctionCall) sobek.Value {
-		if len(call.Arguments) != 0 {
-			panic(d.runtime.NewTypeError("spectre.EgressHTTPRule.%s takes no arguments", optionalMethod))
-		}
-		return d.egressRuleObject(pattern, true)
-	})
-	d.defineMethod(object, "EgressHTTPRule."+matchMethod, matchMethod, func(call sobek.FunctionCall) sobek.Value {
-		d.matchEndpoint(pattern, optional, call)
-		return sobek.Undefined()
-	})
-	d.defineMethod(object, "EgressHTTPRule."+replacesMethod, replacesMethod, func(call sobek.FunctionCall) sobek.Value {
-		return d.replacementObject(pattern, optional, call)
-	})
-	return object
-}
-
-// replacementObject receives the source type names compile inserts before the source pattern.
-func (d *definition) replacementObject(pattern string, optional bool, call sobek.FunctionCall) sobek.Value {
-	const qualified = "EgressHTTPRule." + replacesMethod
-	if len(call.Arguments) != 3 {
-		panic(d.runtime.NewTypeError("spectre.%s requires a source pattern", qualified))
-	}
-	sourceRequest := d.scope.TypeNameArgument(call, 0, qualified, "source request type name")
-	sourceResponse := d.scope.TypeNameArgument(call, 1, qualified, "source response type name")
-	source := d.scope.StringArgument(call, 2, qualified, "source pattern")
-	object := d.runtime.NewObject()
-	d.defineMethod(object, "EgressReplacement."+usingMethod, usingMethod, func(call sobek.FunctionCall) sobek.Value {
-		d.replaceUsing(pattern, optional, source, sourceRequest, sourceResponse, call)
-		return sobek.Undefined()
-	})
-	return object
-}
-
-// replaceUsing receives the request and response type names compile inserts
-// before the two functions.
-func (d *definition) replaceUsing(pattern string, optional bool, source string, sourceRequest, sourceResponse schema.TypeRef, call sobek.FunctionCall) {
-	const qualified = "EgressReplacement." + usingMethod
-	if len(call.Arguments) != 4 {
-		panic(d.runtime.NewTypeError("spectre.%s requires a request function and a response function", qualified))
-	}
-	request := d.scope.TypeNameArgument(call, 0, qualified, "request type name")
-	response := d.scope.TypeNameArgument(call, 1, qualified, "response type name")
-	requestFunction, ok := sobek.AssertFunction(call.Argument(2))
-	if !ok {
-		panic(d.runtime.NewTypeError("spectre.%s request must be a function", qualified))
-	}
-	responseFunction, ok := sobek.AssertFunction(call.Argument(3))
-	if !ok {
-		panic(d.runtime.NewTypeError("spectre.%s response must be a function", qualified))
-	}
-	d.scope.DeclareEndpoint(javascript.NewEndpoint(model.Egress, Protocol, pattern, request, optional))
-	d.scope.DeclareReplacement(javascript.NewReplacement(Protocol, pattern, response, source, sourceRequest, sourceResponse), requestFunction, responseFunction)
-}
-
-// matchEndpoint receives the type name compile inserts.
-func (d *definition) matchEndpoint(pattern string, optional bool, call sobek.FunctionCall) {
-	const qualified = "EgressHTTPRule.match"
-	if len(call.Arguments) != 1 {
-		panic(d.runtime.NewTypeError("spectre.%s requires a type name", qualified))
-	}
-	typeName := d.scope.TypeNameArgument(call, 0, qualified, "type name")
-	switch typeName {
-	case javascript.TextTypeName:
-		typeName = TextRequest
-	case javascript.BytesTypeName:
-		typeName = BytesRequest
-	}
-	d.scope.DeclareEndpoint(javascript.NewEndpoint(model.Egress, Protocol, pattern, typeName, optional))
+	return d.egress.Rule(selector)
 }
 
 // httpRule starts an ingress rule from a pattern or a request function.
@@ -193,9 +128,7 @@ func (d *definition) httpRule(call sobek.FunctionCall) sobek.Value {
 // narrow adds the methods that narrow an ingress rule's selector. Each returns a new
 // rule, so a rule can be shared between others.
 func (d *definition) narrow(builder *rules.Builder[IngressSelector, struct{}], object *sobek.Object, selector IngressSelector) {
-	for method, count := range map[string]int{rules.MapMethod: 2, rules.MatchMethod: 1, rules.CompareMethod: 1} {
-		d.checkTypeNames(builder, object, method, count)
-	}
+	d.checkIngressTypes(builder, object)
 	builder.Method(object, ingressOwner, statusMethod, func(call sobek.FunctionCall) sobek.Value {
 		return builder.Narrowed(object, d.withStatus(selector, call))
 	})
@@ -206,30 +139,72 @@ func (d *definition) narrow(builder *rules.Builder[IngressSelector, struct{}], o
 	}
 }
 
-// checkTypeNames makes a rule method reject type names that are not in the schema, before it
+// checkIngressTypes makes an ingress rule's methods reject type names that are not in the schema.
+func (d *definition) checkIngressTypes(builder *rules.Builder[IngressSelector, struct{}], object *sobek.Object) {
+	for method, count := range map[string]int{rules.MapMethod: 2, rules.MatchMethod: 1, rules.CompareMethod: 1} {
+		checkTypeNames(d, builder, object, ingressOwner, method, count, false)
+	}
+}
+
+// checkEgressTypes makes an egress rule's methods reject type names that are not in the schema,
+// and does the same for the using methods of its replacements.
+func (d *definition) checkEgressTypes(builder *rules.Builder[EgressSelector, struct{}], object *sobek.Object, _ EgressSelector) {
+	for method, count := range map[string]int{rules.MapMethod: 2, rules.MatchMethod: 1, rules.CompareMethod: 1} {
+		checkTypeNames(d, builder, object, egressOwner, method, count, true)
+	}
+	for method, owner := range map[string]string{rules.ReplacesMethod: combineOwner, rules.ReplacedByMethod: splitOwner} {
+		replacement, ok := sobek.AssertFunction(object.Get(method))
+		if !ok {
+			continue
+		}
+		builder.Method(object, egressOwner, method, func(call sobek.FunctionCall) sobek.Value {
+			d.checkNames(call, egressOwner, method, 2, true)
+			result, err := replacement(call.This, call.Arguments...)
+			if err != nil {
+				panic(err)
+			}
+			if using, isObject := result.(*sobek.Object); isObject {
+				checkTypeNames(d, builder, using, owner, rules.UsingMethod, 2, true)
+			}
+			return result
+		})
+	}
+}
+
+// checkTypeNames wraps an object's method to reject type names that are not in the schema, before it
 // declares anything. The first count arguments are the names compile inserts.
-func (d *definition) checkTypeNames(builder *rules.Builder[IngressSelector, struct{}], object *sobek.Object, method string, count int) {
+func checkTypeNames[S, T any](d *definition, builder *rules.Builder[S, T], object *sobek.Object, owner, method string, count int, requests bool) {
 	declare, ok := sobek.AssertFunction(object.Get(method))
 	if !ok {
 		return
 	}
-	builder.Method(object, ingressOwner, method, func(call sobek.FunctionCall) sobek.Value {
-		for index := range min(count, len(call.Arguments)) {
-			name := d.scope.TypeNameArgument(call, index, ingressOwner+"."+method, "type")
-			switch name {
-			case javascript.TextTypeName, javascript.BytesTypeName, javascript.UnknownTypeName:
-				continue
-			}
-			if _, err := d.scope.Schema().Named(name); err != nil {
-				panic(d.runtime.NewTypeError("spectre.%s.%s: %v", ingressOwner, method, err))
-			}
-		}
+	builder.Method(object, owner, method, func(call sobek.FunctionCall) sobek.Value {
+		d.checkNames(call, owner, method, count, requests)
 		result, err := declare(call.This, call.Arguments...)
 		if err != nil {
 			panic(err)
 		}
 		return result
 	})
+}
+
+// checkNames panics unless the first count arguments of call name types in the schema. Text and
+// Bytes name request types of requests, and any type of bodies; unknown names bodies only.
+func (d *definition) checkNames(call sobek.FunctionCall, owner, method string, count int, requests bool) {
+	for index := range min(count, len(call.Arguments)) {
+		name := d.scope.TypeNameArgument(call, index, owner+"."+method, "type")
+		switch name {
+		case javascript.TextTypeName, javascript.BytesTypeName:
+			continue
+		case javascript.UnknownTypeName:
+			if !requests {
+				continue
+			}
+		}
+		if _, err := d.scope.Schema().Named(name); err != nil {
+			panic(d.runtime.NewTypeError("spectre.%s.%s: %v", owner, method, err))
+		}
+	}
 }
 
 // withStatus narrows a selector to status codes, or to a status function.

@@ -119,7 +119,7 @@ func NewIngress(
 	if err != nil {
 		return nil, errors.Wrap(err, "route migration state")
 	}
-	routes, err := route.NewMatcher(scripts.Endpoints(), handle.Declared(scripts.Program()).Ingress.Rules)
+	routes, err := route.NewMatcher(nil, handle.Declared(scripts.Program()).Ingress.Rules)
 	if err != nil {
 		return nil, errors.Wrap(err, "configure response comparison")
 	}

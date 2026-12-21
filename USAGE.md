@@ -387,9 +387,15 @@ shadowed. Either is forwarded but never paired, so it never quarantines. MySQL
 statements are the exception: a reference statement without an ID quarantines
 the candidate, as [MySQL](#mysql) describes.
 
-Scripts declare dependency endpoints with `egress.http(pattern).match<Type>()`.
-Types come from `--schema-dir`; descriptors are only needed for protobuf traffic. A candidate call waits up to `--match-window` (5s by default) for an
-equivalent reference call and receives its recorded response. A candidate call
+Scripts say how dependency calls pair with rules, `egress.http(pattern)` followed by
+one action, where `pattern` is `<METHOD> <host>/<path>` as `net/http`'s `ServeMux`
+reads it. Rules apply in declaration order: a `map` rule changes the call and
+passes it on, and the first other rule that selects the call decides how it pairs.
+A call that no rule decides pairs as `match()` does: an RPC method's calls by
+their input message, and any other call by its exact path, query string, and body
+compared as `Bytes`. Types come from `--schema-dir`; descriptors are only needed
+for protobuf traffic. A candidate call waits up to `--match-window` (5s by
+default) for an equivalent reference call and receives its recorded response. A candidate call
 without a match gets a `502` and quarantines the candidate, which stops all later
 candidate traffic in both directions until the process restarts.
 
@@ -405,7 +411,36 @@ mirrored request:
 - With several, the candidate is also quarantined as `unmatched`, and the reason
   says how many there were. SPECTRE does not guess which one the candidate meant.
 
-Calls to an endpoint that `replaces` another are never compared this way.
+Calls that a `compare` rule decides are never compared this way, because they
+pair by route alone.
+
+The actions are:
+
+| Action | Meaning |
+| --- | --- |
+| `optional()` | Before an action: a reference call that no candidate call claims expires without quarantining, as below. |
+| `map<R, C>((request, side) => request)` | Decodes the reference's calls as `R` and the candidate's as `C`, maps each, and applies the later rules to what it returns. |
+| `match<T>(normalise?)` | Decodes calls as `T`, `Text`, or `Bytes`, and pairs them by the request, or by what `normalise` returns. |
+| `compare<T>(check)` | Pairs calls by the rule's pattern alone, then quarantines the candidate as `divergent` unless `check(reference, candidate)` returns true. |
+| `ignore()` | Forwards the reference's calls without pairing them. A candidate call that the rule selects quarantines the candidate as `unmatched`. |
+| `replaces<S, U>(...sources).using<T, R>(combine)` | Answers the candidate's calls from the reference's calls to the sources. |
+| `replacedBy<S, U>(...targets).using<T, R>(split)` | Turns the reference's call and response into answers for the candidate's calls to the targets. |
+
+```ts
+import { egress } from "spectre";
+import type { SearchRequest } from "search";
+
+// The candidate may send its query in any case.
+egress.http("POST search.example/search.SearchService/Find").match<SearchRequest>((request) => ({
+  ...request,
+  query: request.query.toLowerCase(),
+}));
+// The candidate may page differently, so only the route pairs, and a check decides.
+egress.http("POST search.example/search.SearchService/List").compare<SearchRequest>(
+  (reference, candidate) => reference.query === candidate.query,
+);
+egress.http("GET search.example/metrics").ignore();
+```
 
 An endpoint whose requests have no schema, such as object storage uploads, can
 match as `Text` or `Bytes`. Its calls then pair by their exact path, query
@@ -423,7 +458,7 @@ egress.http("PUT objects.example/{key...}").match<Bytes>();
 egress.http("POST search.example/query").match<Text>();
 ```
 
-Normalisers receive these calls as `TextRequest` or `BytesRequest` from
+Functions receive these calls as `TextRequest` or `BytesRequest` from
 `spectre.http`, with `path`, `query`, and `body` members. A `Bytes` body is
 `{ size, sha256 }`.
 
@@ -443,21 +478,25 @@ no candidate call matches within `--match-window` then expires without
 quarantining, and the mirror logs `Candidate left out an optional reference
 request` with its route. Candidate calls to the endpoint still pair with
 reference calls as usual, and one with no match still quarantines. `optional()`
-comes before `match` or `replaces`:
+comes before the action:
 
 ```ts
 egress.http("POST users.example/users.UserService/ListUsers").optional().match<ListUsersRequest>();
 ```
 
 When the candidate asks a dependency for data the reference read from another of
-its endpoints, declare that the candidate's call `replaces` the reference's call
-to that source endpoint. The candidate is then answered from the reference's
-response. The source endpoint must be declared with `match`. `using` takes two
-functions: `request` maps the candidate's request to the source request it pairs
-with, and `response` builds the answer from the paired reference response.
-Replacing never claims the source reference, so a candidate call to the source
-still pairs with it. A source reference that a replacing call matched is not
-left out:
+its endpoints, declare that the candidate's call `replaces` the reference's calls
+to the source endpoints. `using` takes one function, which gets the candidate's
+request, decoded as `T`, and one claim for each source. A claim takes the
+request to the source that the reference made, as the source's own rule declares
+it, waits for the reference's equivalent call, and returns its response decoded
+as `U`. The function returns the answer, an `R`. Each source must have a rule,
+which `replaces` adds as `match<S>()` if the script declares none. A claimed
+reference answers nothing else, so a candidate call to the source that
+the replacement claimed finds no reference. A call whose claim finds no reference
+within `--match-window` gets a `502` and quarantines the candidate, as does one
+whose source reference failed or did not succeed. A source that is a `compare`
+rule is checked as a candidate call to it would be.
 
 ```ts
 import { egress } from "spectre";
@@ -467,17 +506,33 @@ egress.http("POST users.example/users.UserService/ListUsers").match<ListUsersReq
 egress
   .http("POST users.example/users.UserService/GetUser")
   .replaces<ListUsersRequest, ListUsersResponse>("POST users.example/users.UserService/ListUsers")
-  .using<GetUserRequest, GetUserResponse>(
-    (request) => ({ ids: [request.id] }),
-    (request, reference) => ({ user: reference.users.find((user) => user.id === request.id) }),
-  );
+  .using<GetUserRequest, GetUserResponse>((request, claims) => {
+    const reference = claims[0]({ ids: [request.id] });
+    return { user: reference.users.find((user) => user.id === request.id) };
+  });
 ```
 
-Every candidate call to a replacing endpoint is answered this way, as bare
-protobuf or HTTP JSON in the request's format. One with no matching source
-reference within `--match-window` gets a `502` and quarantines the candidate, as
-does one whose source reference failed or did not succeed. Replace only
+The answer is bare protobuf or HTTP JSON in the request's format. Replace only
 read-only endpoints, because the candidate's call is never sent.
+
+`replacedBy` is the opposite: the reference made one call, and the candidate
+makes several. `using` takes a function that gets the reference's request,
+decoded as `T`, its response, decoded as `R`, and one offer for each target. An
+offer takes the request that the candidate makes to the target, and the response
+to give it. The reference's own call is forwarded without pairing, so a candidate
+call to the same endpoint quarantines the candidate as `unmatched`. A reference
+response that is not a success offers nothing.
+
+```ts
+egress
+  .http("POST users.example/users.UserService/ListUsers")
+  .replacedBy<GetUserRequest, GetUserResponse>("POST users.example/users.UserService/GetUser")
+  .using<ListUsersRequest, ListUsersResponse>((request, response, offers) => {
+    for (const user of response.users) {
+      offers[0]({ id: user.id }, { user });
+    }
+  });
+```
 
 ### MySQL
 
@@ -1407,7 +1462,7 @@ The `spectre` module provides:
 | Function | Purpose |
 | --- | --- |
 | `ingress.http(select)` | Start a rule that maps, matches, compares, or ignores responses. |
-| `egress.http(pattern)` | Declare a dependency endpoint, as `<METHOD> <host>/<path>`. |
+| `egress.http(pattern)` | Start a rule that pairs dependency calls, as `<METHOD> <host>/<path>`. |
 | `ingress.event(type)` | Start a rule for a background job type whose runs are shadowed, as [Events](#events) describes. |
 | `egress.event(type)` | Start a rule for a background job type whose triggers pair. |
 | `field<T, "path">(normalise)` | Normalise one field of every `T`. |

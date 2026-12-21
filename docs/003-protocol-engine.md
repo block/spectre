@@ -102,15 +102,12 @@ At egress, the RequestID is the one the service carried from its ingress request
 
 ### Replacing endpoints
 
-A script can declare that a candidate's requests to one egress endpoint replace the reference's requests to another, the source, and may also be answered from its responses: `egress.http(pattern).replaces<S, U>(source).using<T, R>(request, response)`. The source must be declared with `match<S>()`, and never itself replaces another endpoint.
+A script can declare that a candidate's requests to one egress endpoint replace the reference's requests to others, the sources: `egress.http(pattern).replaces<S, U>(...sources).using<T, R>(combine)`. The protocol server does this work, as the other protocols do, through claims and offers. The engine only sees ordinary requests.
 
-- The engine decodes the reference responses to a source as `U` when they finish, through the response's `Decode`. The server decodes only a successful response, and reports any other as a failure.
-- A candidate request to a replacing endpoint is decoded as `T`, mapped to an `S` by `request`, and hashed as a request to the source. It uses the earliest source reference with that hash, then waits for its response.
-- `response` builds an `R` from the candidate request and the decoded reference response. The engine answers with `DecisionAnswer`, and the server encodes the message as a successful response in the request's wire format.
-- Replacing never claims a source reference. It stays available to replacements for `MatchWindow` after it is hashed, and to a candidate request to the source as usual. A source reference a replacement used still counts as matched when it expires.
-- A decoded source response outlives its recording, so the server reserves memory for it from the recording budget as `Content.Hold`. The engine releases it once the source reference stops being offered. A decoded response the budget has no room for fails, which quarantines its replacements as unable.
-- A candidate request to a replacing endpoint pairs with a reference request to the endpoint itself when it can. It claims the earliest unused one with the same hash, or else uses the earliest source reference, waiting up to `MatchWindow` for whichever arrives first. Only the chosen reference is used, so a source reference is never claimed and a reference to the endpoint is never claimed unless it answers.
-- No reference to either endpoint within the window, or before the candidate gives up, quarantines as unmatched. A failed or undecodable source response, a throwing function, or a result that is not its type quarantines as unable.
+- A claim is a candidate request to a source. The server asks the engine for the reference request it pairs with, as for any candidate request, and decodes the response it replays as `U`. A claimed reference answers nothing else.
+- `combine` builds the answer from the candidate's request and its claims. The server encodes it as a successful response in the request's wire format.
+- `replacedBy<S, U>(...targets).using<T, R>(split)` is the opposite. The server forwards the reference's request unpaired, and offers each reply that `split` builds to the engine as a reference request to a target. The engine hands the offer to the candidate request that pairs with it.
+- No reference to a source within the window quarantines as unmatched. A failed or undecodable source response, a throwing function, or a result that is not its type quarantines as unable.
 
 ### Pairing windows
 

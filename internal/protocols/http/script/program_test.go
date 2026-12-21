@@ -9,7 +9,6 @@ import (
 
 	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/comparison/rules"
-	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/http/script"
 	"github.com/block/spectre/internal/schema"
 )
@@ -26,8 +25,7 @@ func TestDeclaresRulesAndEndpoints(t *testing.T) {
 
 	typed := rules.ActionMatch{Types: []schema.TypeRef{"test.v1.Response"}}
 	assert.Equal(t, []rule{{`http("GET /v1/forecast")`, typed}, {`http("GET /v2/forecast")`, typed}}, declaredRules(program, handle))
-	assert.Equal(t, []endpoint{{script.Protocol, "GET weather.example/v1/forecast", "test.v1.Response"}}, endpoints(program, model.Egress))
-	assert.Equal(t, []endpoint{}, endpoints(program, model.Ingress))
+	assert.Equal(t, []egressRule{{`http("GET weather.example/v1/forecast")`, false, typed}}, declaredEgress(program, handle))
 }
 
 func TestDeclaresTextAndBytesBodies(t *testing.T) {
@@ -42,10 +40,10 @@ func TestDeclaresTextAndBytesBodies(t *testing.T) {
 		Selector: script.IngressSelector{Request: script.RequestPattern{Pattern: "GET /v1/download"}, Status: script.StatusAny{}},
 		Action:   rules.ActionMatch{Types: []schema.TypeRef{javascript.BytesTypeName}, Normalise: Some(0)},
 	}}, handle.Declared(program).Ingress.Rules)
-	assert.Equal(t, []endpoint{
-		{script.Protocol, "PUT storage.example/{bucket}/{key...}", script.BytesRequest},
-		{script.Protocol, "POST storage.example/{bucket}/{key...}", script.TextRequest},
-	}, endpoints(program, model.Egress))
+	assert.Equal(t, []egressRule{
+		{`http("PUT storage.example/{bucket}/{key...}")`, false, rules.ActionMatch{Types: []schema.TypeRef{javascript.BytesTypeName}}},
+		{`http("POST storage.example/{bucket}/{key...}")`, false, rules.ActionMatch{Types: []schema.TypeRef{javascript.TextTypeName}}},
+	}, declaredEgress(program, handle))
 }
 
 func TestMatchesNamedUnions(t *testing.T) {
@@ -75,28 +73,29 @@ func TestDeclaresConnectError(t *testing.T) {
 	assert.Equal(t, schema.TypeRef(script.ConnectError), declared.Name)
 }
 
-func TestDeclaresOptionalEgressEndpoints(t *testing.T) {
-	program, _, err := compile(t, fstest.MapFS{
-		"weather.ts": scriptFile(`
-			spectre.egress.http("GET weather.example/v1/forecast").match<v1.Response>();
-			spectre.egress.http("GET weather.example/v1/users").optional().match<v1.User>();
-			spectre.egress.http("GET weather.example/v1/user").optional().replaces<v1.User, v1.User>("GET weather.example/v1/users").using<v1.User, v1.User>(
-				(request) => request,
-				(_request, reference) => reference,
-			);
-		`),
-	})
+func TestDeclaresEgressRulesInOrder(t *testing.T) {
+	program, handle, err := newProgram(t, `
+		spectre.egress.http("GET weather.example/v1/forecast").map<v1.Response, v1.Response>((response) => response);
+		spectre.egress.http("GET weather.example/v1/forecast").match<v1.Response>((request) => request);
+		spectre.egress.http("GET weather.example/v1/users").optional().compare<v1.User>((reference, candidate) => reference.name === candidate.name);
+		spectre.egress.http("GET weather.example/v1/health").ignore();
+		spectre.egress.http("GET weather.example/v1/user").optional().replaces<v1.User, v1.User>("GET weather.example/v1/users").using<v1.User, v1.User>(
+			(request, claims) => claims[0](request),
+		);
+	`)
 	assert.NoError(t, err)
 
-	optional := map[string]bool{}
-	for _, declared := range program.Endpoints(model.Egress) {
-		optional[declared.Pattern()] = declared.Optional()
-	}
-	assert.Equal(t, map[string]bool{
-		"GET weather.example/v1/forecast": false,
-		"GET weather.example/v1/users":    true,
-		"GET weather.example/v1/user":     true,
-	}, optional)
+	assert.Equal(t, []egressRule{
+		{`http("GET weather.example/v1/forecast")`, false, rules.ActionMap{Types: []schema.TypeRef{"test.v1.Response", "test.v1.Response"}}},
+		{`http("GET weather.example/v1/forecast")`, false, rules.ActionMatch{Types: []schema.TypeRef{"test.v1.Response"}, Normalise: Some(0)}},
+		{`http("GET weather.example/v1/users")`, true, rules.ActionCompare{Types: []schema.TypeRef{"test.v1.User"}, Callback: Some(0)}},
+		{`http("GET weather.example/v1/health")`, false, rules.ActionIgnore{}},
+		{`http("GET weather.example/v1/user")`, true, rules.ActionCombine{
+			Types: []schema.TypeRef{"test.v1.User", "test.v1.User"}, UsingTypes: []schema.TypeRef{"test.v1.User", "test.v1.User"},
+			Sources: []string{"GET weather.example/v1/users"},
+		}},
+		{`http("GET weather.example/v1/users")`, false, rules.ActionMatch{Types: []schema.TypeRef{"test.v1.User", "test.v1.User"}}},
+	}, declaredEgress(program, handle))
 }
 
 func TestRegistersRulesInOrder(t *testing.T) {
@@ -145,7 +144,7 @@ func TestRejectsUncheckedRegistrations(t *testing.T) {
 		},
 		"UnknownEgress": {
 			files:   fstest.MapFS{"test.ts": scriptFile(`spectre.egress.http("GET weather.example/v1/forecast").match<unknown>();`)},
-			message: "error TS2344",
+			message: "only ingress rules may compare bodies as unknown",
 		},
 		"UnionEgress": {
 			files:   fstest.MapFS{"test.ts": scriptFile(`spectre.egress.http("GET weather.example/v1/shape").match<v1.Shape>();`)},
@@ -203,14 +202,9 @@ func TestRejectsInvalidEndpointDeclarations(t *testing.T) {
 		"EmptyPattern":     {body: `egress.http("");`, message: "spectre.egress.http pattern must be a non-empty string"},
 		"NonStringPattern": {body: `egress.http(1);`, message: "spectre.egress.http pattern must be a non-empty string"},
 		"Function":         {body: `egress.http(() => true);`, message: "spectre.egress.http pattern must be a non-empty string"},
-		"MatchNoType":      {body: `egress.http("GET weather.example/v1/forecast").match();`, message: "spectre.EgressHTTPRule.match requires a type name"},
-		"MatchTwoArgs":     {body: `egress.http("GET weather.example/v1/forecast").match("test.v1.Response", () => ({}));`, message: "spectre.EgressHTTPRule.match requires a type name"},
-		"MatchEmptyType":   {body: `egress.http("GET weather.example/v1/forecast").match("");`, message: "type name must be a non-empty string"},
+		"MatchNoType":      {body: `egress.http("GET weather.example/v1/forecast").match();`, message: "spectre.EgressHTTPRule.match type must be a non-empty string"},
+		"MatchEmptyType":   {body: `egress.http("GET weather.example/v1/forecast").match("");`, message: "spectre.EgressHTTPRule.match type must be a non-empty string"},
 		"OptionalWithArgs": {body: `egress.http("GET weather.example/v1/forecast").optional(true);`, message: "spectre.EgressHTTPRule.optional takes no arguments"},
-		"Duplicate": {
-			body:    `spectre.egress.http("GET weather.example/v1/forecast").match<v1.Response>(); spectre.egress.http("GET weather.example/v1/forecast").match<v1.User>();`,
-			message: `duplicate endpoint "GET weather.example/v1/forecast"`,
-		},
 		"EgressWithoutHost": {
 			body:    `spectre.egress.http("GET /v1/forecast").match<v1.Response>();`,
 			message: `spectre.egress.http pattern "GET /v1/forecast" must have the form "<METHOD> <host>/<path>"`,
