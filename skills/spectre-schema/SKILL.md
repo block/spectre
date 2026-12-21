@@ -15,7 +15,10 @@ Keep it out of `spectre/schema/`, which cannot redeclare the module.
 - Skip a route that cannot be compared with `ingress.http("<METHOD> /<path>").ignore()`.
   Ignored routes never quarantine the candidate. Ask the user whether to ignore
   the health check, such as `GET /_status`.
-- Rules apply in order, and the first that selects a response decides. Narrow a
+- Rules apply in order. A `.map<R, C>(mapping)` rule passes its result on, and the
+  first other rule that selects a response decides. Use
+  `.compare<T>((reference, candidate) => boolean)` when equivalent responses need
+  not be equal. Narrow a
   rule by request header with `.requestHeader("X-Synthetic", "true")`, by status
   with `.status(500)` or `.status((status) => status >= 500)`, and by response
   header with `.responseHeader("Content-Type", (type) => type?.startsWith("text/html") ?? false)`.

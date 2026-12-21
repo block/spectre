@@ -11,6 +11,10 @@ const (
 	TypeArgumentsBody
 	// TypeArgumentsRequest are TypeArgumentsSchema, except that the first may also be Text or Bytes.
 	TypeArgumentsRequest
+	// TypeArgumentsEveryBody and TypeArgumentsEveryRequest are TypeArgumentsBody and TypeArgumentsRequest
+	// applied to every type argument, not only the first.
+	TypeArgumentsEveryBody
+	TypeArgumentsEveryRequest
 	// TypeArgumentsCheckOnly only check scripts, and are not passed at run time.
 	TypeArgumentsCheckOnly
 )

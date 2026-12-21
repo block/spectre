@@ -18,7 +18,10 @@ declare module "spectre" {
     body?: T extends Text ? string : T extends Bytes ? import("spectre.http").Digest : T;
   }
 
-  /** Selects responses; rules apply in declaration order, and the first that selects a response decides. */
+  /**
+   * Selects responses. Rules apply in declaration order: a map rule passes its result on, and the first
+   * other rule that selects a response decides. A response that no rule decides behaves as match().
+   */
   export interface IngressHTTPRule {
     /** Narrows the rule to responses with one of these statuses, or whose status the function accepts. */
     status(...codes: number[]): IngressHTTPRule;
@@ -27,9 +30,13 @@ declare module "spectre" {
     requestHeader(name: string, select: HeaderSelect): IngressHTTPRule;
     /** Narrows the rule to responses whose header matches, as requestHeader does. Each side selects by its own. */
     responseHeader(name: string, select: HeaderSelect): IngressHTTPRule;
-    /** Decodes the selected responses' bodies as T, Text, Bytes, or unknown, then normalises each response. */
+    /** Decodes the reference's selected responses as R and the candidate's as C, maps each to a C response, then applies the later rules. */
+    map<R, C>(mapping: Mapping<Response<R>, Response<C>>): void;
+    /** Decodes the selected responses' bodies as T, Text, Bytes, or unknown, then compares them after normalising each response. */
     match<T>(normalise?: (response: Response<T>) => Response<T>): void;
-    /** Skips comparison of the selected responses; they are never quarantined. */
+    /** Decodes the selected responses as T, then reports a difference unless the check accepts the candidate's as the reference's. */
+    compare<T>(check: (reference: Response<T>, candidate: Response<T>) => boolean): void;
+    /** Never compares the selected responses; they are never quarantined. */
     ignore(): void;
   }
 

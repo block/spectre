@@ -90,6 +90,10 @@ type Response struct {
 // at the point it compares, on the candidate's time. A None status is then not compared.
 type Normaliser func(ctx context.Context) (status Option[string], message Option[schema.Value], err error)
 
+// Comparer decides whether a candidate's content is equivalent to the reference's, in place of
+// comparing their messages. Both are normalised first.
+type Comparer func(ctx context.Context, reference, candidate Content) (equivalent bool, err error)
+
 // Content is a response's comparable content. Comparison skips it when Ignored,
 // then checks Status when both sides know it, then Failure, then Message.
 type Content struct {
@@ -102,6 +106,9 @@ type Content struct {
 	Ignored Option[string]
 	// Normalise applies the protocol's normalisation to this response before comparison.
 	Normalise Option[Normaliser]
+	// Compare checks the candidate's content against the reference's, instead of comparing messages
+	// and statuses, when both responses have it.
+	Compare Option[Comparer]
 	// Hold is the memory reserved for Message while the engine keeps it after Raw
 	// is released. The engine releases it once it stops offering Message.
 	Hold Option[Raw]

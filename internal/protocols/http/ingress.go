@@ -119,7 +119,7 @@ func NewIngress(
 	if err != nil {
 		return nil, errors.Wrap(err, "route migration state")
 	}
-	routes, err := route.NewMatcher(scripts.Endpoints(), handle.Declared(scripts.Program()).Rules)
+	routes, err := route.NewMatcher(scripts.Endpoints(), handle.Declared(scripts.Program()).Ingress.Rules)
 	if err != nil {
 		return nil, errors.Wrap(err, "configure response comparison")
 	}
@@ -258,7 +258,7 @@ func (i *Ingress) serveProxy(writer nethttp.ResponseWriter, request *nethttp.Req
 		i.serveBypassed(writer, referenceRequest, route)
 		return
 	}
-	ignored, unsupported, decode := i.classify(request)
+	ignored, unsupported, decoders := i.classify(request)
 	if reason, ok := unsupported.Get(); ok {
 		cancel()
 		i.candidates.Finish(run)
@@ -289,7 +289,7 @@ func (i *Ingress) serveProxy(writer nethttp.ResponseWriter, request *nethttp.Req
 			defer cancel()
 			defer i.candidates.Finish(run)
 			defer body.Close()
-			i.serveCandidate(candidateRequest, candidate, decode)
+			i.serveCandidate(candidateRequest, candidate, decoders.candidate)
 		}()
 	}
 	// A cancelled reference has no response to compare, so the candidate's run is
@@ -300,7 +300,7 @@ func (i *Ingress) serveProxy(writer nethttp.ResponseWriter, request *nethttp.Req
 			cancel()
 		}
 	}()
-	referenceCancelled = i.reference.respond(writer, referenceRequest, reference, Some(i.referenceProxy), decode)
+	referenceCancelled = i.reference.respond(writer, referenceRequest, reference, Some(i.referenceProxy), decoders.reference)
 }
 
 // serveBypassed sends a request only to the reference, and counts it as the reference point would.
@@ -347,33 +347,42 @@ func (i *Ingress) mirror(ctx context.Context, request, referenceRequest *nethttp
 	return body
 }
 
+// sideDecoders decode the reference's and the candidate's responses to one request.
+type sideDecoders struct {
+	reference responseDecoder
+	candidate responseDecoder
+}
+
 // classify decides at request time whether, and how, both responses are compared.
 // An unsupported request cannot be compared at all.
-func (i *Ingress) classify(request *nethttp.Request) (ignored, unsupported Option[string], decode responseDecoder) {
+func (i *Ingress) classify(request *nethttp.Request) (ignored, unsupported Option[string], decoders sideDecoders) {
 	i.mu.RLock()
 	decoder, ready := i.decoder.Get()
 	i.mu.RUnlock()
 	if !ready {
-		return Some("comparison schema is not ready"), None[string](), noDecode()
+		return Some("comparison schema is not ready"), None[string](), sideDecoders{reference: noDecode(), candidate: noDecode()}
 	}
 	plan := decoder.Responses(request.Method, request.URL.EscapedPath(), request.URL.RawQuery, request.Header)
-	return plan.Ignored(), plan.Unsupported(), newResponseDecoder(func(ctx context.Context, recorded *recording) engine.Content {
-		head, err := recorded.head(ctx)
-		if err != nil {
-			return engine.Content{Failure: Some(err)}
-		}
-		// Select before copying, so a body the selected rule never reads takes no memory.
-		decoding := plan.Select(ctx, head.StatusCode, head.Header)
-		if !decoding.ReadsBody() {
-			return decoding.Decode(head)
-		}
-		response, hold, err := recorded.withBody(head, i.config.ComparisonMaxBodyBytes, i.spools.Memory())
-		if err != nil {
-			return engine.Content{Failure: Some(err)}
-		}
-		defer hold.Release()
-		return decoding.Decode(response)
-	}, plan.Digests())
+	sideDecoder := func(side model.Side) responseDecoder {
+		return newResponseDecoder(func(ctx context.Context, recorded *recording) engine.Content {
+			head, err := recorded.head(ctx)
+			if err != nil {
+				return engine.Content{Failure: Some(err)}
+			}
+			// Select before copying, so a body the selected rule never reads takes no memory.
+			decoding := plan.Select(ctx, side, head.StatusCode, head.Header)
+			if !decoding.ReadsBody() {
+				return decoding.Decode(head)
+			}
+			response, hold, err := recorded.withBody(head, i.config.ComparisonMaxBodyBytes, i.spools.Memory())
+			if err != nil {
+				return engine.Content{Failure: Some(err)}
+			}
+			defer hold.Release()
+			return decoding.Decode(response)
+		}, plan.Digests())
+	}
+	return plan.Ignored(), plan.Unsupported(), sideDecoders{reference: sideDecoder(model.Reference), candidate: sideDecoder(model.Candidate)}
 }
 
 // serveCandidate proxies on a goroutine the HTTP server does not supervise, so it

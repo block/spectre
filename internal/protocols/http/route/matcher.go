@@ -7,6 +7,7 @@ import (
 	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/protocols/http/script"
 	"github.com/block/spectre/internal/schema"
 )
@@ -47,10 +48,10 @@ func NewMatcher(endpoints []javascript.Endpoint, rules []script.Rule) (*Matcher,
 	}
 	for _, rule := range rules {
 		declared := declaredRule{rule: rule}
-		if selector, ok := rule.Request().(script.RequestPattern); ok {
+		if selector, ok := rule.Selector.Request.(script.RequestPattern); ok {
 			pattern, err := NewPattern(selector.Pattern)
 			if err != nil {
-				return nil, errors.Wrapf(err, "declare ingress rule %s", rule)
+				return nil, errors.Wrapf(err, "declare ingress rule %s", rule.Selector)
 			}
 			declared.pattern = Some(pattern)
 		}
@@ -72,22 +73,28 @@ func (m *Matcher) Request(requestMethod, requestHost, requestPath string) (reque
 
 // Responses returns, in order, the rules that may select an inbound request's
 // responses, or why every response is ignored. requestPath must be escaped.
-func (m *Matcher) Responses(requestMethod, requestPath string, header http.Header) (rules []script.Rule, ignored Option[string]) {
+func (m *Matcher) Responses(requestMethod, requestPath string, header http.Header) (selected []script.Rule, ignored Option[string]) {
 	for _, declared := range m.rules {
 		pattern, patterned := declared.pattern.Get()
 		// Ingress rules never name a host.
-		if patterned && !pattern.Match(requestMethod, "", requestPath) || !declared.rule.SelectsRequestHeaders(header) {
+		if patterned && !pattern.Match(requestMethod, "", requestPath) || !declared.rule.Selector.SelectsRequestHeaders(header) {
 			continue
 		}
-		rules = append(rules, declared.rule)
-		if !patterned || !declared.rule.SelectsEveryResponse() {
+		selected = append(selected, declared.rule)
+		if !patterned || !declared.rule.Selector.SelectsEveryResponse() {
 			continue
 		}
-		// This rule selects every remaining response, so later rules never apply.
-		if _, ignore := declared.rule.Action().(script.ActionIgnore); ignore && len(rules) == 1 {
-			return nil, Some("rule " + declared.rule.String() + " ignores the request")
+		// A map rule passes its result on, so only another rule that selects every response ends the search.
+		switch declared.rule.Action.(type) {
+		case rules.ActionMap:
+			continue
+		case rules.ActionIgnore:
+			if len(selected) == 1 {
+				return nil, Some("rule " + declared.rule.Selector.String() + " ignores the request")
+			}
+		case rules.ActionMatch, rules.ActionCompare, rules.ActionCombine, rules.ActionSplit:
 		}
-		return rules, None[string]()
+		return selected, None[string]()
 	}
-	return rules, None[string]()
+	return selected, None[string]()
 }

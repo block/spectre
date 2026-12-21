@@ -1,13 +1,14 @@
 package script_test
 
 import (
-	"net/http"
 	"testing"
 	"testing/fstest"
 
 	"github.com/alecthomas/assert/v2"
 	. "github.com/alecthomas/types/optional"
 
+	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/http/script"
 	"github.com/block/spectre/internal/schema"
@@ -23,8 +24,8 @@ func TestDeclaresRulesAndEndpoints(t *testing.T) {
 	})
 	assert.NoError(t, err)
 
-	typed := script.ActionMatch{Type: objectType(t, program, "test.v1.Response")}
-	assert.Equal(t, []rule{{`http("GET /v1/forecast")`, typed}, {`http("GET /v2/forecast")`, typed}}, rules(program, handle))
+	typed := rules.ActionMatch{Types: []schema.TypeRef{"test.v1.Response"}}
+	assert.Equal(t, []rule{{`http("GET /v1/forecast")`, typed}, {`http("GET /v2/forecast")`, typed}}, declaredRules(program, handle))
 	assert.Equal(t, []endpoint{{script.Protocol, "GET weather.example/v1/forecast", "test.v1.Response"}}, endpoints(program, model.Egress))
 	assert.Equal(t, []endpoint{}, endpoints(program, model.Ingress))
 }
@@ -37,7 +38,10 @@ func TestDeclaresTextAndBytesBodies(t *testing.T) {
 	`)
 	assert.NoError(t, err)
 
-	assert.Equal(t, []rule{{`http("GET /v1/download")`, script.ActionMatch{Type: objectType(t, program, script.Digest), Normalises: true}}}, rules(program, handle))
+	assert.Equal(t, []rules.Rule[script.IngressSelector]{{
+		Selector: script.IngressSelector{Request: script.RequestPattern{Pattern: "GET /v1/download"}, Status: script.StatusAny{}},
+		Action:   rules.ActionMatch{Types: []schema.TypeRef{javascript.BytesTypeName}, Normalise: Some(0)},
+	}}, handle.Declared(program).Ingress.Rules)
 	assert.Equal(t, []endpoint{
 		{script.Protocol, "PUT storage.example/{bucket}/{key...}", script.BytesRequest},
 		{script.Protocol, "POST storage.example/{bucket}/{key...}", script.TextRequest},
@@ -54,14 +58,12 @@ func TestMatchesNamedUnions(t *testing.T) {
 
 	shape, err := program.Schema().Named("test.v1.Shape")
 	assert.NoError(t, err)
-	local, err := program.Schema().Named("Local")
-	assert.NoError(t, err)
 	members := []*schema.ObjectType{objectType(t, program, "test.v1.Circle"), objectType(t, program, "test.v1.Square")}
 	assert.Equal(t, schema.Type(&schema.UnionType{Name: Some(schema.TypeRef("test.v1.Shape")), Discriminant: "kind", Members: members}), shape)
 	assert.Equal(t, []rule{
-		{`http("GET /v1/shape")`, script.ActionMatch{Type: shape}},
-		{`http("GET /v1/local")`, script.ActionMatch{Type: local}},
-	}, rules(program, handle))
+		{`http("GET /v1/shape")`, rules.ActionMatch{Types: []schema.TypeRef{"test.v1.Shape"}}},
+		{`http("GET /v1/local")`, rules.ActionMatch{Types: []schema.TypeRef{"Local"}}},
+	}, declaredRules(program, handle))
 }
 
 func TestDeclaresConnectError(t *testing.T) {
@@ -104,93 +106,28 @@ func TestRegistersRulesInOrder(t *testing.T) {
 		spectre.ingress.http((request) => request.path.startsWith("/v2/")).status((status) => status >= 400).ignore();
 		const forecast = spectre.ingress.http("GET /v1/forecast");
 		forecast.status(404).match<v1.User>();
-		forecast.match<v1.Response>();
+		forecast.map<v1.Response, v1.Response>((response) => response);
+		forecast.compare<v1.Response>((reference, candidate) => reference.status === candidate.status);
 		spectre.ingress.http("GET /v1/anything").match<unknown>();
 		spectre.ingress.http("/").responseHeader("x-served-by", "rails").requestHeader("x-synthetic", "true").status(502).responseHeader("Retry-After", (value) => value !== undefined).ignore();
+		spectre.ingress.http("GET /v1/forecast").ignore();
 	`)
 	assert.NoError(t, err)
 
 	assert.Equal(t, []rule{
-		{`http("GET /_status")`, script.ActionIgnore{}},
-		{`http("/").status(500, 503)`, script.ActionMatch{Type: schema.StringType{}, Normalises: true}},
-		{`http(<function>).status(<function>)`, script.ActionIgnore{}},
-		{`http("GET /v1/forecast").status(404)`, script.ActionMatch{Type: objectType(t, program, "test.v1.User")}},
-		{`http("GET /v1/forecast")`, script.ActionMatch{Type: objectType(t, program, "test.v1.Response")}},
-		{`http("GET /v1/anything")`, script.ActionMatch{Type: schema.UnknownType{}}},
-		{`http("/").requestHeader("X-Synthetic", "true").status(502).responseHeader("Retry-After", <function>).responseHeader("X-Served-By", "rails")`, script.ActionIgnore{}},
-	}, rules(program, handle))
+		{`http("GET /_status")`, rules.ActionIgnore{}},
+		{`http("/").status(500, 503)`, rules.ActionMatch{Types: []schema.TypeRef{javascript.TextTypeName}, Normalise: Some(0)}},
+		{`http(<function>).status(<function>)`, rules.ActionIgnore{}},
+		{`http("GET /v1/forecast").status(404)`, rules.ActionMatch{Types: []schema.TypeRef{"test.v1.User"}}},
+		{`http("GET /v1/forecast")`, rules.ActionMap{Types: []schema.TypeRef{"test.v1.Response", "test.v1.Response"}, Callback: 0}},
+		{`http("GET /v1/forecast")`, rules.ActionCompare{Types: []schema.TypeRef{"test.v1.Response"}, Callback: Some(0)}},
+		{`http("GET /v1/anything")`, rules.ActionMatch{Types: []schema.TypeRef{javascript.UnknownTypeName}}},
+		{`http("/").requestHeader("X-Synthetic", "true").status(502).responseHeader("Retry-After", <function>).responseHeader("X-Served-By", "rails")`, rules.ActionIgnore{}},
+		{`http("GET /v1/forecast")`, rules.ActionIgnore{}},
+	}, declaredRules(program, handle))
 	evaluator, err := program.NewEvaluator(t.Context())
 	assert.NoError(t, err)
 	evaluator.Close()
-}
-
-func TestEvaluatesRuleFunctions(t *testing.T) {
-	program, handle, err := newProgram(t, `
-		spectre.ingress.http((request) => request.method === "GET" && request.path.startsWith("/v2/"))
-			.status((status) => status >= 500)
-			.match<v1.Response>(({ status, body }) => ({ status: status === 503 ? 500 : status, body }));
-		spectre.ingress.http("/").status(() => "yes" as unknown as boolean).ignore();
-		spectre.ingress.http(() => { throw new Error("no"); }).ignore();
-		spectre.ingress.http("/").responseHeader("Content-Type", (type) => type === undefined || type.startsWith("text/")).ignore();
-		spectre.ingress.http((request) => request.headers["x-synthetic"] === "a, b").requestHeader("Accept", (value) => value === "text/html").ignore();
-	`)
-	assert.NoError(t, err)
-	declared := handle.Declared(program).Rules
-	evaluator, err := program.NewEvaluator(t.Context())
-	assert.NoError(t, err)
-	defer evaluator.Close()
-	callbacks := handle.Instance(evaluator)
-
-	for name, test := range map[string]struct {
-		request  script.Request
-		expected bool
-	}{
-		"Selected":    {request: script.Request{Method: "GET", Path: "/v2/forecast"}, expected: true},
-		"OtherMethod": {request: script.Request{Method: "POST", Path: "/v2/forecast"}},
-		"OtherPath":   {request: script.Request{Method: "GET", Path: "/v1/forecast"}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			selected, err := callbacks.SelectsRequest(declared[0], test.request)
-			assert.NoError(t, err)
-			assert.Equal(t, test.expected, selected)
-		})
-	}
-	selected, err := callbacks.SelectsStatus(declared[0], 503)
-	assert.NoError(t, err)
-	assert.True(t, selected)
-	selected, err = callbacks.SelectsStatus(declared[0], 404)
-	assert.NoError(t, err)
-	assert.False(t, selected)
-
-	normalised, err := callbacks.NormaliseResponse(declared[0], unknownValue(t, `{"status":503,"body":{"value":"a"}}`))
-	assert.NoError(t, err)
-	assert.Equal(t, Some(unknownValue(t, `{"status":500,"body":{"value":"a"}}`)), normalised)
-
-	_, err = callbacks.SelectsStatus(declared[1], 500)
-	assert.EqualError(t, err, `JavaScript selector of rule http("/").status(<function>) returned a value that is not a boolean`)
-	_, err = callbacks.SelectsRequest(declared[2], script.Request{Method: "GET", Path: "/"})
-	assert.EqualError(t, err, `JavaScript selector of rule http(<function>) threw an exception`)
-	_, err = callbacks.SelectsStatus(declared[2], 500)
-	assert.EqualError(t, err, `JavaScript status function of rule http(<function>) is unavailable`)
-
-	for value, expected := range map[Option[string]]bool{Some("text/html"): true, Some("application/json"): false, None[string](): true} {
-		selected, err = callbacks.SelectsResponseHeader(declared[3], "Content-Type", value)
-		assert.NoError(t, err)
-		assert.Equal(t, expected, selected)
-	}
-	selected, err = callbacks.SelectsRequest(declared[4], script.Request{Method: "GET", Path: "/", Header: http.Header{"X-Synthetic": {"a", "b"}}})
-	assert.NoError(t, err)
-	assert.True(t, selected)
-	selected, err = callbacks.SelectsRequest(declared[4], script.Request{Method: "GET", Path: "/"})
-	assert.NoError(t, err)
-	assert.False(t, selected)
-	selected, err = callbacks.SelectsRequestHeader(declared[4], "Accept", Some("text/html"))
-	assert.NoError(t, err)
-	assert.True(t, selected)
-	_, err = callbacks.SelectsResponseHeader(declared[4], "Accept", Some("text/html"))
-	assert.EqualError(t, err, `JavaScript function for response header "Accept" of rule http(<function>).requestHeader("Accept", <function>) is unavailable`)
-	_, err = callbacks.SelectsResponseHeader(declared[3], "Accept", None[string]())
-	assert.EqualError(t, err, `JavaScript function for response header "Accept" of rule http("/").responseHeader("Content-Type", <function>) is unavailable`)
 }
 
 func TestRejectsUncheckedRegistrations(t *testing.T) {
@@ -228,6 +165,14 @@ func TestRejectsUncheckedRegistrations(t *testing.T) {
 		"ScalarBody": {
 			files:   fstest.MapFS{"test.ts": scriptFile(`spectre.ingress.http("GET /root").match<string>();`)},
 			message: "spectre.IngressHTTPRule.match type argument string: object types must be declared by name",
+		},
+		"MapReturnsWrongBody": {
+			files:   fstest.MapFS{"test.ts": scriptFile(`spectre.ingress.http("/").map<v1.Response, v1.Response>(() => ({ body: { value: 1 } }));`)},
+			message: "is not assignable to type",
+		},
+		"CompareReturnsNumber": {
+			files:   fstest.MapFS{"test.ts": scriptFile(`spectre.ingress.http("/").compare<v1.Response>(() => 1);`)},
+			message: "error TS",
 		},
 		"NormaliserReturnsWrongBody": {
 			files:   fstest.MapFS{"test.ts": scriptFile(`spectre.ingress.http("/").match<v1.Response>(() => ({ body: { value: 1 } }));`)},
@@ -295,40 +240,32 @@ func TestRejectsInvalidRules(t *testing.T) {
 			body:    `ingress.http("GET weather.example/v1/forecast");`,
 			message: `spectre.ingress.http pattern "GET weather.example/v1/forecast" must have the form "[<METHOD> ]/<path>"`,
 		},
-		"NoPath":           {body: `ingress.http("GET");`, message: `must have the form "[<METHOD> ]/<path>"`},
-		"MatchNoType":      {body: `ingress.http("/").match();`, message: "spectre.IngressHTTPRule.match requires a type name and an optional normaliser"},
-		"MatchEmptyType":   {body: `ingress.http("/").match("");`, message: "spectre.IngressHTTPRule.match type name must be a non-empty string"},
-		"MatchNotFunction": {body: `ingress.http("/").match("test.v1.Response", 1);`, message: "spectre.IngressHTTPRule.match normaliser must be a function"},
-		"MatchThreeArgs":   {body: `ingress.http("/").match("test.v1.Response", () => ({}), 1);`, message: "requires a type name and an optional normaliser"},
-		"IgnoreArgument":   {body: `ingress.http("/").ignore(1);`, message: "spectre.IngressHTTPRule.ignore takes no arguments"},
-		"StatusNone":       {body: `ingress.http("/").status();`, message: "spectre.IngressHTTPRule.status requires status codes or a function"},
-		"StatusBelowRange": {body: `ingress.http("/").status(99);`, message: "spectre.IngressHTTPRule.status code 99 must be an integer from 100 to 599"},
-		"StatusAboveRange": {body: `ingress.http("/").status(600);`, message: "must be an integer from 100 to 599"},
-		"StatusFraction":   {body: `ingress.http("/").status(200.5);`, message: "must be an integer from 100 to 599"},
-		"StatusString":     {body: `ingress.http("/").status("200");`, message: "must be an integer from 100 to 599"},
-		"StatusRepeated":   {body: `ingress.http("/").status(500, 500);`, message: "spectre.IngressHTTPRule.status code 500 is repeated"},
-		"StatusTwice":      {body: `ingress.http("/").status(500).status(503);`, message: "spectre.IngressHTTPRule.status is already set for this rule"},
-		"StatusMixed":      {body: `ingress.http("/").status(() => true, 500);`, message: "takes either status codes or one function"},
-		"Duplicate":        {body: `ingress.http("GET /_status").ignore(); ingress.http("GET /_status").match("test.v1.Response");`, message: `duplicate rule http("GET /_status")`},
-		"DuplicateStatus":  {body: `ingress.http("/").status(500).ignore(); ingress.http("/").status(500).ignore();`, message: `duplicate rule http("/").status(500)`},
-		"HeaderNoValue":    {body: `ingress.http("/").responseHeader("Accept");`, message: "spectre.IngressHTTPRule.responseHeader requires a header name and a value or a function"},
-		"HeaderEmptyName":  {body: `ingress.http("/").responseHeader("", "x");`, message: "spectre.IngressHTTPRule.responseHeader header name must be a non-empty string"},
-		"HeaderBadName":    {body: `ingress.http("/").responseHeader("Content Type", "x");`, message: `spectre.IngressHTTPRule.responseHeader header name "Content Type" is not valid`},
-		"HeaderNotString":  {body: `ingress.http("/").responseHeader("Accept", 1);`, message: "spectre.IngressHTTPRule.responseHeader value must be a string or a function"},
+		"NoPath":            {body: `ingress.http("GET");`, message: `must have the form "[<METHOD> ]/<path>"`},
+		"MatchNoType":       {body: `ingress.http("/").match();`, message: "spectre.IngressHTTPRule.match type must be a non-empty string"},
+		"MatchEmptyType":    {body: `ingress.http("/").match("");`, message: "spectre.IngressHTTPRule.match type must be a non-empty string"},
+		"MatchNotFunction":  {body: `ingress.http("/").match("test.v1.Response", 1);`, message: "spectre.IngressHTTPRule.match requires a function"},
+		"MatchThreeArgs":    {body: `ingress.http("/").match("test.v1.Response", () => ({}), 1);`, message: "spectre.IngressHTTPRule.match requires a function"},
+		"MapNoFunction":     {body: `ingress.http("/").map("test.v1.Response", "test.v1.Response");`, message: "spectre.IngressHTTPRule.map requires a function"},
+		"CompareNoFunction": {body: `ingress.http("/").compare("test.v1.Response");`, message: "spectre.IngressHTTPRule.compare requires a function"},
+		"IgnoreArgument":    {body: `ingress.http("/").ignore(1);`, message: "spectre.IngressHTTPRule.ignore takes no arguments"},
+		"StatusNone":        {body: `ingress.http("/").status();`, message: "spectre.IngressHTTPRule.status requires status codes or a function"},
+		"StatusBelowRange":  {body: `ingress.http("/").status(99);`, message: "spectre.IngressHTTPRule.status code 99 must be an integer from 100 to 599"},
+		"StatusAboveRange":  {body: `ingress.http("/").status(600);`, message: "must be an integer from 100 to 599"},
+		"StatusFraction":    {body: `ingress.http("/").status(200.5);`, message: "must be an integer from 100 to 599"},
+		"StatusString":      {body: `ingress.http("/").status("200");`, message: "must be an integer from 100 to 599"},
+		"StatusRepeated":    {body: `ingress.http("/").status(500, 500);`, message: "spectre.IngressHTTPRule.status code 500 is repeated"},
+		"StatusTwice":       {body: `ingress.http("/").status(500).status(503);`, message: "spectre.IngressHTTPRule.status is already set for this rule"},
+		"StatusMixed":       {body: `ingress.http("/").status(() => true, 500);`, message: "takes either status codes or one function"},
+		"HeaderNoValue":     {body: `ingress.http("/").responseHeader("Accept");`, message: "spectre.IngressHTTPRule.responseHeader requires a header name and a value or a function"},
+		"HeaderEmptyName":   {body: `ingress.http("/").responseHeader("", "x");`, message: "spectre.IngressHTTPRule.responseHeader header name must be a non-empty string"},
+		"HeaderBadName":     {body: `ingress.http("/").responseHeader("Content Type", "x");`, message: `spectre.IngressHTTPRule.responseHeader header name "Content Type" is not valid`},
+		"HeaderNotString":   {body: `ingress.http("/").responseHeader("Accept", 1);`, message: "spectre.IngressHTTPRule.responseHeader value must be a string or a function"},
 		"RequestHeaderTwice": {
 			body:    `ingress.http("/").requestHeader("Accept", "a").requestHeader("ACCEPT", "b");`,
 			message: `spectre.IngressHTTPRule.requestHeader header "Accept" is already set for this rule`,
 		},
 		"RequestHeaderBadName": {body: `ingress.http("/").requestHeader("a:b", "x");`, message: `spectre.IngressHTTPRule.requestHeader header name "a:b" is not valid`},
-		"DuplicateRequestHeaders": {
-			body:    `ingress.http("/").requestHeader("A", "1").ignore(); ingress.http("/").requestHeader("a", "1").ignore();`,
-			message: `duplicate rule http("/").requestHeader("A", "1")`,
-		},
-		"HeaderTwice": {body: `ingress.http("/").responseHeader("Accept", "a").responseHeader("accept", () => true);`, message: `spectre.IngressHTTPRule.responseHeader header "Accept" is already set for this rule`},
-		"DuplicateHeaders": {
-			body:    `ingress.http("/").responseHeader("A", "1").responseHeader("B", "2").ignore(); ingress.http("/").responseHeader("b", "2").responseHeader("a", "1").ignore();`,
-			message: `duplicate rule http("/").responseHeader("A", "1").responseHeader("B", "2")`,
-		},
+		"HeaderTwice":          {body: `ingress.http("/").responseHeader("Accept", "a").responseHeader("accept", () => true);`, message: `spectre.IngressHTTPRule.responseHeader header "Accept" is already set for this rule`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, _, err := newProgram(t, untyped+test.body)
@@ -338,7 +275,7 @@ func TestRejectsInvalidRules(t *testing.T) {
 	}
 }
 
-func TestAcceptsRulesThatDifferOnlyByFunction(t *testing.T) {
+func TestAcceptsRulesWithTheSameSelectors(t *testing.T) {
 	_, _, err := newProgram(t, untyped+`
 		ingress.http("/").status(500).ignore();
 		ingress.http("/").status(500, 503).ignore();
@@ -353,6 +290,8 @@ func TestAcceptsRulesThatDifferOnlyByFunction(t *testing.T) {
 		ingress.http("/").responseHeader("Accept", () => false).ignore();
 		ingress.http("/").requestHeader("Accept", "a").ignore();
 		ingress.http("/").requestHeader("Accept", "a").responseHeader("Accept", "a").ignore();
+		ingress.http("/").requestHeader("Accept", "a").responseHeader("Accept", "a").ignore();
+		ingress.http("/").status(500).ignore();
 	`)
 	assert.NoError(t, err)
 }

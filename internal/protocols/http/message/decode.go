@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -14,7 +15,10 @@ import (
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
+	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/engine"
+	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/http/script"
 	"github.com/block/spectre/internal/schema"
 )
@@ -106,46 +110,91 @@ func (p ResponsePlan) Ignored() Option[string] {
 // body must be hashed as it arrives.
 func (p ResponsePlan) Digests() bool {
 	for _, rule := range p.rules {
-		if action, matches := rule.Action().(script.ActionMatch); matches && isDigest(action.Type) {
+		var types []schema.TypeRef
+		switch action := rule.Action.(type) {
+		case rules.ActionMap:
+			types = action.Types
+		case rules.ActionMatch:
+			types = action.Types
+		case rules.ActionCompare:
+			types = action.Types
+		case rules.ActionIgnore, rules.ActionCombine, rules.ActionSplit:
+		}
+		if slices.Contains(types, javascript.BytesTypeName) {
 			return true
 		}
 	}
 	return false
 }
 
-// isDigest reports whether a rule's body type is the Digest that Bytes matches decode.
+// isDigest reports whether a body type is the Digest that Bytes matches decode.
 func isDigest(declared schema.Type) bool {
 	object, ok := declared.(*schema.ObjectType)
 	return ok && object.Name == script.Digest
 }
 
-// Decode returns a response's comparable content. A response with no message
-// compares by status alone.
-func (p ResponsePlan) Decode(ctx context.Context, response Response) engine.Content {
-	return p.Select(ctx, response.StatusCode, response.Header).Decode(response)
+// Decode returns a response's comparable content, as side's response.
+func (p ResponsePlan) Decode(ctx context.Context, side model.Side, response Response) engine.Content {
+	return p.Select(ctx, side, response.StatusCode, response.Header).Decode(response)
 }
 
-// Select chooses how a response with status and header is decoded. Rules select by
+// Select chooses how side's response with status and header is decoded. Rules select by
 // status and headers alone, so this needs no body.
-func (p ResponsePlan) Select(ctx context.Context, status int, header http.Header) ResponseDecoding {
+func (p ResponsePlan) Select(ctx context.Context, side model.Side, status int, header http.Header) ResponseDecoding {
 	if len(p.rules) == 0 {
-		return newResponseDecoding(p.decoder, p.unruled, None[script.Rule]())
+		return newResponseDecoding(p.decoder, p.unruled, script.Selected{}, side)
 	}
-	selected, err := p.decoder.selectRule(ctx, p.rules, p.request, script.Response{Status: status, Header: header})
+	selected, err := p.decoder.selectRules(ctx, p.rules, p.request, script.Response{Status: status, Header: header})
 	if err != nil {
-		return newResponseDecoding(p.decoder, failedDecoding(errors.Wrap(err, "select rule")), None[script.Rule]())
+		return newResponseDecoding(p.decoder, failedDecoding(errors.Wrap(err, "select rule")), script.Selected{}, side)
 	}
-	rule, ok := selected.Get()
-	if !ok {
-		return newResponseDecoding(p.decoder, p.unruled, None[script.Rule]())
+	decoding, err := p.decoding(selected, side)
+	if err != nil {
+		return newResponseDecoding(p.decoder, failedDecoding(err), script.Selected{}, side)
 	}
-	switch action := rule.Action().(type) {
-	case script.ActionIgnore:
-		return newResponseDecoding(p.decoder, ignoredDecoding("rule "+rule.String()+" ignores the response"), None[script.Rule]())
-	case script.ActionMatch:
-		return newResponseDecoding(p.decoder, p.decoder.matched(action, p.requested, p.request.Method), Some(rule))
+	if _, ignored := selected.Action().(rules.ActionIgnore); ignored {
+		return newResponseDecoding(p.decoder, decoding, script.Selected{}, side)
 	}
-	return newResponseDecoding(p.decoder, failedDecoding(errors.Errorf("rule %s has an unknown action", rule)), None[script.Rule]())
+	return newResponseDecoding(p.decoder, decoding, selected, side)
+}
+
+// decoding returns how side's response is decoded: as what the first selected rule says,
+// which for a map rule is its type for the side. An ignoring rule ignores whatever maps precede it.
+func (p ResponsePlan) decoding(selected script.Selected, side model.Side) (decoding, error) {
+	deciding, decided := selected.Deciding.Get()
+	if !decided && len(selected.Maps) == 0 {
+		return p.unruled, nil
+	}
+	var name schema.TypeRef
+	switch action := selected.Action().(type) {
+	case rules.ActionIgnore:
+		return ignoredDecoding("rule " + deciding.Selector.String() + " ignores the response"), nil
+	case rules.ActionMatch:
+		name = firstType(action.Types, selected, side)
+	case rules.ActionCompare:
+		name = firstType(action.Types, selected, side)
+	case rules.ActionMap, rules.ActionCombine, rules.ActionSplit:
+		err := errors.Errorf("rule %s has an unknown action", deciding.Selector)
+		return failedDecoding(err), err
+	}
+	declared, err := p.decoder.bodyType(name)
+	if err != nil {
+		return failedDecoding(err), err
+	}
+	return p.decoder.matched(declared, p.requested, p.request.Method), nil
+}
+
+// firstType is the type that side's response decodes as: its type for the first map rule, if any,
+// and otherwise the deciding rule's type.
+func firstType(deciding []schema.TypeRef, selected script.Selected, side model.Side) schema.TypeRef {
+	if len(selected.Maps) > 0 {
+		types := selected.Maps[0].Types
+		if side == model.Candidate {
+			return types[1]
+		}
+		return types[0]
+	}
+	return deciding[0]
 }
 
 // ResponseDecoding is how one response is decoded, chosen from its status and headers
@@ -153,12 +202,13 @@ func (p ResponsePlan) Select(ctx context.Context, status int, header http.Header
 type ResponseDecoding struct {
 	decoder  *Decoder
 	decoding decoding
-	// rule is the selected match rule, whose normaliser applies to the decoded content.
-	rule Option[script.Rule]
+	// selected are the rules whose maps and normaliser apply to the decoded content.
+	selected script.Selected
+	side     model.Side
 }
 
-func newResponseDecoding(decoder *Decoder, decoding decoding, rule Option[script.Rule]) ResponseDecoding {
-	return ResponseDecoding{decoder: decoder, decoding: decoding, rule: rule}
+func newResponseDecoding(decoder *Decoder, decoding decoding, selected script.Selected, side model.Side) ResponseDecoding {
+	return ResponseDecoding{decoder: decoder, decoding: decoding, selected: selected, side: side}
 }
 
 // ReadsBody reports whether decoding reads the response body, rather than only its
@@ -170,8 +220,20 @@ func (d ResponseDecoding) ReadsBody() bool {
 // Decode returns the response's comparable content.
 func (d ResponseDecoding) Decode(response Response) engine.Content {
 	content := d.decoding.decode(response)
-	if rule, ok := d.rule.Get(); ok {
-		content.Normalise = Some(d.decoder.normaliser(rule, content.Status, content.Message))
+	if len(d.selected.Maps) == 0 && !d.selected.Deciding.Ok() {
+		return content
+	}
+	switch action := d.selected.Action().(type) {
+	case rules.ActionMatch:
+		if len(d.selected.Maps) > 0 || action.Normalise.Ok() {
+			content.Normalise = Some(d.decoder.normaliser(d.selected, d.side, content.Status, content.Message))
+		}
+	case rules.ActionCompare:
+		if len(d.selected.Maps) > 0 {
+			content.Normalise = Some(d.decoder.normaliser(d.selected, d.side, content.Status, content.Message))
+		}
+		content.Compare = Some(d.decoder.comparer(action, d.selected))
+	case rules.ActionIgnore, rules.ActionMap, rules.ActionCombine, rules.ActionSplit:
 	}
 	return content
 }

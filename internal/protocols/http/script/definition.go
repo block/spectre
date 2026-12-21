@@ -2,7 +2,6 @@ package script
 
 import (
 	"cmp"
-	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -12,31 +11,41 @@ import (
 	"golang.org/x/net/http/httpguts"
 
 	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/schema"
 )
 
 // The names of the script API's methods that the HTTP binding defines.
 const (
-	matchMethod  = "match"
-	ignoreMethod = "ignore"
-	statusMethod = "status"
+	matchMethod = "match"
 	// optionalMethod lets the candidate leave out an egress endpoint's reference requests.
 	optionalMethod = "optional"
-	// requestHeaderMethod and responseHeaderMethod select by a header's value.
-	requestHeaderMethod  = "requestHeader"
-	responseHeaderMethod = "responseHeader"
 	// replacesMethod and usingMethod declare a replacement; each takes two type arguments.
 	replacesMethod = "replaces"
 	usingMethod    = "using"
+	statusMethod   = "status"
+	// requestHeaderMethod and responseHeaderMethod select by a header's value.
+	requestHeaderMethod  = "requestHeader"
+	responseHeaderMethod = "responseHeader"
 )
+
+// The kinds of functions that ingress selectors declare.
+const (
+	requestKind        rules.Kind = "request"
+	statusKind         rules.Kind = "status"
+	requestHeaderKind  rules.Kind = "requestHeader"
+	responseHeaderKind rules.Kind = "responseHeader"
+)
+
+// ingressOwner is the interface of the methods that narrow an ingress rule.
+const ingressOwner = "IngressHTTPRule"
 
 // definition defines the HTTP binding's members in one runtime.
 type definition struct {
-	scope     *javascript.Scope
-	runtime   *sobek.Runtime
-	declared  *Declarations
-	callbacks *runtimeCallbacks
+	scope   *javascript.Scope
+	runtime *sobek.Runtime
+	ingress *rules.Builder[IngressSelector, struct{}]
 }
 
 func define(scope *javascript.Scope) (javascript.Members[Declarations, Callbacks], error) {
@@ -44,10 +53,17 @@ func define(scope *javascript.Scope) (javascript.Members[Declarations, Callbacks
 }
 
 func newDefinition(scope *javascript.Scope) *definition {
-	return &definition{
-		scope: scope, runtime: scope.Runtime(),
-		declared: &Declarations{}, callbacks: &runtimeCallbacks{scope: scope},
-	}
+	d := &definition{scope: scope, runtime: scope.Runtime()}
+	d.ingress = rules.NewBuilder(scope, rules.Options[IngressSelector, struct{}]{
+		Prefix: "IngressHTTP",
+		Types: map[string]int{
+			ingressOwner + "." + rules.MapMethod:     2,
+			ingressOwner + "." + rules.MatchMethod:   1,
+			ingressOwner + "." + rules.CompareMethod: 1,
+		},
+		Modifiers: Some(d.narrow),
+	})
+	return d
 }
 
 // members are the script API of the binding, bound to this definition's runtime.
@@ -56,9 +72,9 @@ func (d *definition) members() javascript.Members[Declarations, Callbacks] {
 		Ingress: Some(d.runtime.ToValue(d.httpRule)),
 		Egress:  Some(d.runtime.ToValue(d.egressRule)),
 		Declared: func() Declarations {
-			return Declarations{Rules: slices.Clone(d.declared.Rules)}
+			return Declarations{Ingress: d.ingress.Declared()}
 		},
-		Instance: newCallbacks(d.callbacks),
+		Instance: Callbacks{Ingress: d.ingress.Callbacks()},
 	}
 }
 
@@ -155,65 +171,71 @@ func (d *definition) matchEndpoint(pattern string, optional bool, call sobek.Fun
 	d.scope.DeclareEndpoint(javascript.NewEndpoint(model.Egress, Protocol, pattern, typeName, optional))
 }
 
-// ruleBuilder is a rule whose selectors are chosen but whose action is not yet.
-type ruleBuilder struct {
-	request         RequestSelector
-	status          StatusSelector
-	requestHeaders  []HeaderSelector
-	responseHeaders []HeaderSelector
-	callbacks       ruleCallbacks
-}
-
 // httpRule starts an ingress rule from a pattern or a request function.
 func (d *definition) httpRule(call sobek.FunctionCall) sobek.Value {
 	const qualified = "ingress.http"
 	if len(call.Arguments) != 1 {
 		panic(d.runtime.NewTypeError("spectre.%s requires a pattern or a function", qualified))
 	}
-	builder := ruleBuilder{status: StatusAny{}}
+	selector := IngressSelector{Status: StatusAny{}}
 	if callback, ok := sobek.AssertFunction(call.Argument(0)); ok {
-		builder.request = RequestScript{}
-		builder.callbacks.request = Some(callback)
-		return d.builderObject(builder)
+		selector.Request = RequestScript{Callback: d.ingress.Function(requestKind, callback)}
+		return d.ingress.Rule(selector)
 	}
 	pattern := d.scope.StringArgument(call, 0, qualified, "pattern")
 	if !hasForm(pattern, false) {
 		panic(d.runtime.NewTypeError("spectre.%s pattern %q must have the form \"[<METHOD> ]/<path>\"", qualified, pattern))
 	}
-	builder.request = RequestPattern{Pattern: pattern}
-	return d.builderObject(builder)
+	selector.Request = RequestPattern{Pattern: pattern}
+	return d.ingress.Rule(selector)
 }
 
-// builderObject exposes a builder to the script. Each method returns a new
-// builder or registers a rule, so a builder can be shared between rules.
-func (d *definition) builderObject(builder ruleBuilder) sobek.Value {
-	object := d.runtime.NewObject()
-	d.defineMethod(object, "IngressHTTPRule."+statusMethod, statusMethod, func(call sobek.FunctionCall) sobek.Value {
-		return d.builderObject(d.withStatus(builder, call))
+// narrow adds the methods that narrow an ingress rule's selector. Each returns a new
+// rule, so a rule can be shared between others.
+func (d *definition) narrow(builder *rules.Builder[IngressSelector, struct{}], object *sobek.Object, selector IngressSelector) {
+	for method, count := range map[string]int{rules.MapMethod: 2, rules.MatchMethod: 1, rules.CompareMethod: 1} {
+		d.checkTypeNames(builder, object, method, count)
+	}
+	builder.Method(object, ingressOwner, statusMethod, func(call sobek.FunctionCall) sobek.Value {
+		return builder.Narrowed(object, d.withStatus(selector, call))
 	})
 	for _, method := range []string{requestHeaderMethod, responseHeaderMethod} {
-		d.defineMethod(object, "IngressHTTPRule."+method, method, func(call sobek.FunctionCall) sobek.Value {
-			return d.builderObject(d.withHeader(builder, call, method))
+		builder.Method(object, ingressOwner, method, func(call sobek.FunctionCall) sobek.Value {
+			return builder.Narrowed(object, d.withHeader(selector, call, method))
 		})
 	}
-	d.defineMethod(object, "IngressHTTPRule."+matchMethod, matchMethod, func(call sobek.FunctionCall) sobek.Value {
-		d.matchRule(builder, call)
-		return sobek.Undefined()
-	})
-	d.defineMethod(object, "IngressHTTPRule."+ignoreMethod, ignoreMethod, func(call sobek.FunctionCall) sobek.Value {
-		if len(call.Arguments) != 0 {
-			panic(d.runtime.NewTypeError("spectre.IngressHTTPRule.ignore takes no arguments"))
-		}
-		d.addRule(builder, ActionIgnore{})
-		return sobek.Undefined()
-	})
-	return object
 }
 
-// withStatus narrows a builder to status codes, or to a status function.
-func (d *definition) withStatus(builder ruleBuilder, call sobek.FunctionCall) ruleBuilder {
-	const qualified = "IngressHTTPRule.status"
-	if _, unset := builder.status.(StatusAny); !unset {
+// checkTypeNames makes a rule method reject type names that are not in the schema, before it
+// declares anything. The first count arguments are the names compile inserts.
+func (d *definition) checkTypeNames(builder *rules.Builder[IngressSelector, struct{}], object *sobek.Object, method string, count int) {
+	declare, ok := sobek.AssertFunction(object.Get(method))
+	if !ok {
+		return
+	}
+	builder.Method(object, ingressOwner, method, func(call sobek.FunctionCall) sobek.Value {
+		for index := range min(count, len(call.Arguments)) {
+			name := d.scope.TypeNameArgument(call, index, ingressOwner+"."+method, "type")
+			switch name {
+			case javascript.TextTypeName, javascript.BytesTypeName, javascript.UnknownTypeName:
+				continue
+			}
+			if _, err := d.scope.Schema().Named(name); err != nil {
+				panic(d.runtime.NewTypeError("spectre.%s.%s: %v", ingressOwner, method, err))
+			}
+		}
+		result, err := declare(call.This, call.Arguments...)
+		if err != nil {
+			panic(err)
+		}
+		return result
+	})
+}
+
+// withStatus narrows a selector to status codes, or to a status function.
+func (d *definition) withStatus(selector IngressSelector, call sobek.FunctionCall) IngressSelector {
+	const qualified = ingressOwner + "." + statusMethod
+	if _, unset := selector.Status.(StatusAny); !unset {
 		panic(d.runtime.NewTypeError("spectre.%s is already set for this rule", qualified))
 	}
 	if len(call.Arguments) == 0 {
@@ -223,9 +245,8 @@ func (d *definition) withStatus(builder ruleBuilder, call sobek.FunctionCall) ru
 		if len(call.Arguments) != 1 {
 			panic(d.runtime.NewTypeError("spectre.%s takes either status codes or one function", qualified))
 		}
-		builder.status = StatusScript{}
-		builder.callbacks.status = Some(callback)
-		return builder
+		selector.Status = StatusScript{Callback: d.ingress.Function(statusKind, callback)}
+		return selector
 	}
 	codes := make([]int, 0, len(call.Arguments))
 	for _, argument := range call.Arguments {
@@ -238,17 +259,17 @@ func (d *definition) withStatus(builder ruleBuilder, call sobek.FunctionCall) ru
 		}
 		codes = append(codes, int(code))
 	}
-	builder.status = StatusCodes{Codes: codes}
-	return builder
+	selector.Status = StatusCodes{Codes: codes}
+	return selector
 }
 
-// withHeader narrows a builder by a request or response header's value, or by a
-// function of it. method names the builder method that was called.
-func (d *definition) withHeader(builder ruleBuilder, call sobek.FunctionCall, method string) ruleBuilder {
-	qualified := "IngressHTTPRule." + method
-	selectors, callbacks := &builder.responseHeaders, &builder.callbacks.responseHeaders
+// withHeader narrows a selector by a request or response header's value, or by a
+// function of it. method names the method that was called.
+func (d *definition) withHeader(selector IngressSelector, call sobek.FunctionCall, method string) IngressSelector {
+	qualified := ingressOwner + "." + method
+	selectors, kind := &selector.ResponseHeaders, responseHeaderKind
 	if method == requestHeaderMethod {
-		selectors, callbacks = &builder.requestHeaders, &builder.callbacks.requestHeaders
+		selectors, kind = &selector.RequestHeaders, requestHeaderKind
 	}
 	if len(call.Arguments) != 2 {
 		panic(d.runtime.NewTypeError("spectre.%s requires a header name and a value or a function", qualified))
@@ -263,10 +284,7 @@ func (d *definition) withHeader(builder ruleBuilder, call sobek.FunctionCall, me
 	}
 	headers := slices.Clone(*selectors)
 	if callback, ok := sobek.AssertFunction(call.Argument(1)); ok {
-		headers = append(headers, HeaderScript{Name: name})
-		functions := map[string]sobek.Callable{name: callback}
-		maps.Copy(functions, *callbacks)
-		*callbacks = functions
+		headers = append(headers, HeaderScript{Name: name, Callback: d.ingress.Function(kind, callback)})
 	} else {
 		value, isString := call.Argument(1).Export().(string)
 		if !isString {
@@ -278,53 +296,7 @@ func (d *definition) withHeader(builder ruleBuilder, call sobek.FunctionCall, me
 		return cmp.Compare(left.headerName(), right.headerName())
 	})
 	*selectors = headers
-	return builder
-}
-
-// matchRule receives the type name compile inserts before an optional normaliser.
-func (d *definition) matchRule(builder ruleBuilder, call sobek.FunctionCall) {
-	const qualified = "IngressHTTPRule.match"
-	if len(call.Arguments) < 1 || len(call.Arguments) > 2 {
-		panic(d.runtime.NewTypeError("spectre.%s requires a type name and an optional normaliser", qualified))
-	}
-	action := ActionMatch{Type: d.bodyType(d.scope.TypeNameArgument(call, 0, qualified, "type name"))}
-	if len(call.Arguments) == 2 && !sobek.IsUndefined(call.Argument(1)) {
-		callback, ok := sobek.AssertFunction(call.Argument(1))
-		if !ok {
-			panic(d.runtime.NewTypeError("spectre.%s normaliser must be a function", qualified))
-		}
-		action.Normalises = true
-		builder.callbacks.normalise = Some(callback)
-	}
-	d.addRule(builder, action)
-}
-
-// bodyType returns the type of the bodies a rule decodes as the type name compile inserted.
-func (d *definition) bodyType(name schema.TypeRef) schema.Type {
-	switch name {
-	case javascript.TextTypeName:
-		return schema.StringType{}
-	case javascript.BytesTypeName:
-		name = Digest
-	case javascript.UnknownTypeName:
-		return schema.UnknownType{}
-	}
-	declared, err := d.scope.Schema().Named(name)
-	if err != nil {
-		panic(d.runtime.NewTypeError("spectre.IngressHTTPRule.match: %v", err))
-	}
-	return declared
-}
-
-// addRule appends a rule. A rule whose selectors repeat an earlier rule's
-// pattern, codes, and header values could never apply, so it is rejected.
-func (d *definition) addRule(builder ruleBuilder, action Action) {
-	rule := newRule(len(d.declared.Rules), builder.request, builder.status, builder.requestHeaders, builder.responseHeaders, action)
-	if slices.ContainsFunc(d.declared.Rules, rule.sameSelectors) {
-		panic(d.runtime.NewTypeError("duplicate rule %s", rule))
-	}
-	d.declared.Rules = append(d.declared.Rules, rule)
-	d.callbacks.rules = append(d.callbacks.rules, builder.callbacks)
+	return selector
 }
 
 // hasForm reports whether a pattern names a host exactly when host is set. Egress

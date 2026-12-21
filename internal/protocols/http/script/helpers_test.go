@@ -11,6 +11,7 @@ import (
 
 	"github.com/block/spectre/internal/comparison"
 	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/http/script"
 	"github.com/block/spectre/internal/schema"
@@ -118,13 +119,13 @@ func endpoints(program *javascript.Program, direction model.Direction) []endpoin
 
 type rule struct {
 	declared string
-	action   script.Action
+	action   rules.Action
 }
 
-func rules(program *javascript.Program, handle script.Handle) []rule {
+func declaredRules(program *javascript.Program, handle script.Handle) []rule {
 	declared := []rule{}
-	for _, value := range handle.Declared(program).Rules {
-		declared = append(declared, rule{value.String(), value.Action()})
+	for _, value := range handle.Declared(program).Ingress.Rules {
+		declared = append(declared, rule{value.Selector.String(), value.Action})
 	}
 	return declared
 }

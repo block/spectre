@@ -180,7 +180,14 @@ func TestIngressAppliesRules(t *testing.T) {
 		content engine.Content
 		// normalise is how the protocol normalises the response, if its rule does.
 		normalise Option[statusMapping]
+		// compare is the protocol's check, if the response's rule has one.
+		compare Option[engine.Comparer]
 	}
+	accepting := Some(engine.Comparer(func(context.Context, engine.Content, engine.Content) (bool, error) { return true, nil }))
+	rejecting := Some(engine.Comparer(func(context.Context, engine.Content, engine.Content) (bool, error) { return false, nil }))
+	erroring := Some(engine.Comparer(func(context.Context, engine.Content, engine.Content) (bool, error) {
+		return false, errors.New("check failed")
+	}))
 	normalised := Some(statusMapping(func(status string) (Option[string], error) {
 		if status == "201" {
 			return Some("200"), nil
@@ -230,6 +237,29 @@ func TestIngressAppliesRules(t *testing.T) {
 			quarantined: []string{"response differences: ~ $status 201 → 500"},
 			logged:      map[string]any{"outcome": "divergent", "differences": []any{"~ $status 201 → 500"}},
 		},
+		"CompareAcceptsAnyContent": {
+			reference: side{content: engine.Content{Status: Some("200"), Message: message(t, responseType, "london", "")}, compare: accepting},
+			candidate: side{content: engine.Content{Status: Some("500"), Message: message(t, responseType, "paris", "")}, compare: accepting},
+			logged:    map[string]any{"outcome": "equivalent"},
+		},
+		"CompareRejects": {
+			reference:   side{content: engine.Content{Status: Some("200"), Message: message(t, responseType, "london", "")}, compare: rejecting},
+			candidate:   side{content: engine.Content{Status: Some("200"), Message: message(t, responseType, "london", "")}, compare: rejecting},
+			quarantined: []string{"response differences: ~ $"},
+			logged:      map[string]any{"outcome": "divergent", "differences": []any{"~ $"}},
+		},
+		"CompareFails": {
+			reference:   side{content: engine.Content{Status: Some("200")}, compare: erroring},
+			candidate:   side{content: engine.Content{Status: Some("200")}, compare: erroring},
+			quarantined: []string{"response comparison failed: check failed"},
+			logged:      map[string]any{"outcome": "unable", "reason": "check failed"},
+		},
+		"CompareOnOneSideComparesMessages": {
+			reference:   side{content: engine.Content{Status: Some("200"), Message: message(t, responseType, "london", "")}, compare: accepting},
+			candidate:   side{content: engine.Content{Status: Some("200"), Message: message(t, responseType, "paris", "")}},
+			quarantined: []string{"response differences: ~ $.value"},
+			logged:      map[string]any{"outcome": "divergent", "differences": []any{"~ $.value"}},
+		},
 		"StatusNotCompared": {
 			reference: side{content: engine.Content{Status: Some("200"), Message: message(t, responseType, "london", "")}, normalise: bodyOnly},
 			candidate: side{content: engine.Content{Status: Some("500"), Message: message(t, responseType, "london", "")}, normalise: bodyOnly},
@@ -258,6 +288,7 @@ func TestIngressAppliesRules(t *testing.T) {
 						return status, content.Message, err
 					}))
 				}
+				content.Compare = side.compare
 				return engine.Response{Raw: raw, Decode: func(context.Context) engine.Content { return content }}
 			}
 			reference, candidate := h.mirror(t, "compared", notIgnored)

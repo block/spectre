@@ -88,7 +88,7 @@ func NewEgress(
 	if err != nil {
 		return nil, errors.Wrap(err, "load static descriptors")
 	}
-	routes, err := route.NewMatcher(scripts.Endpoints(), handle.Declared(scripts.Program()).Rules)
+	routes, err := route.NewMatcher(scripts.Endpoints(), handle.Declared(scripts.Program()).Ingress.Rules)
 	if err != nil {
 		return nil, errors.Wrap(err, "configure request hashing")
 	}

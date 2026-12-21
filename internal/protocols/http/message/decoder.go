@@ -15,7 +15,10 @@ import (
 	"google.golang.org/protobuf/types/descriptorpb"
 
 	"github.com/block/spectre/internal/comparison"
+	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/engine"
+	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/http/codec"
 	"github.com/block/spectre/internal/protocols/http/route"
 	"github.com/block/spectre/internal/protocols/http/rpc"
@@ -183,7 +186,7 @@ func (d *Decoder) SourceResponse(method string, header http.Header, name schema.
 	if err != nil {
 		return engine.Content{Status: status, Failure: Some(errors.Wrap(err, "endpoint type is unusable"))}
 	}
-	content := d.matched(script.ActionMatch{Type: declared}, requested, method).decode(response)
+	content := d.matched(declared, requested, method).decode(response)
 	if _, decoded := content.Message.Get(); decoded || content.Failure.Ok() {
 		return content
 	}
@@ -224,7 +227,7 @@ func (d *Decoder) Responses(method, path, rawQuery string, header http.Header) R
 	if excludedRequestPath(path) {
 		return ignoredResponsePlan(d, request, "gRPC namespace is excluded from response comparison")
 	}
-	rules, ignored := d.routes.Responses(method, path, header)
+	selectable, ignored := d.routes.Responses(method, path, header)
 	if reason, ok := ignored.Get(); ok {
 		return ignoredResponsePlan(d, request, reason)
 	}
@@ -236,32 +239,116 @@ func (d *Decoder) Responses(method, path, rawQuery string, header http.Header) R
 	if err != nil {
 		requested = wireHTTPJSON
 	}
-	return newResponsePlan(d, request, rules, requested, d.unruled(method, path, rawQuery, header))
+	return newResponsePlan(d, request, selectable, requested, d.unruled(method, path, rawQuery, header))
 }
 
-// selectRule returns the first of rules that selects a response.
-func (d *Decoder) selectRule(ctx context.Context, rules []script.Rule, request script.Request, response script.Response) (Option[script.Rule], error) {
-	return errors.WithStack2(script.SelectRule(ctx, d.scripts, d.handle, rules, request, response))
+// selectRules returns what the rules select for a response.
+func (d *Decoder) selectRules(ctx context.Context, selectable []script.Rule, request script.Request, response script.Response) (script.Selected, error) {
+	return errors.WithStack2(script.SelectRules(ctx, d.scripts, d.handle, selectable, request, response))
 }
 
-// normaliser applies rule's response normaliser to a response with status and message.
-// Only HTTP statuses are numbers, so any other status cannot be normalised.
-func (d *Decoder) normaliser(rule script.Rule, status Option[string], message Option[schema.Value]) engine.Normaliser {
+// bodyType returns the type that bodies decode as for a type name that a rule was called with.
+func (d *Decoder) bodyType(name schema.TypeRef) (schema.Type, error) {
+	switch name {
+	case javascript.TextTypeName:
+		return schema.StringType{}, nil
+	case javascript.BytesTypeName:
+		name = script.Digest
+	case javascript.UnknownTypeName:
+		return schema.UnknownType{}, nil
+	}
+	declared, err := d.schema.Named(name)
+	return declared, errors.WithStack(err)
+}
+
+// normaliser applies the rules' maps, then the deciding rule's normaliser, to a response with
+// status and message. Only HTTP statuses are numbers, so any other status cannot be mapped.
+func (d *Decoder) normaliser(selected script.Selected, side model.Side, status Option[string], message Option[schema.Value]) engine.Normaliser {
 	return func(ctx context.Context) (Option[string], Option[schema.Value], error) {
 		code, err := strconv.Atoi(status.Default(""))
 		if err != nil {
-			return None[string](), None[schema.Value](), errors.Errorf("rule %s needs an HTTP status", rule)
+			return None[string](), None[schema.Value](), errors.Errorf("%s needs an HTTP status", describe(selected))
 		}
-		normalisedCode, normalisedMessage, err := script.NormaliseResponse(ctx, d.scripts, d.handle, rule, code, message)
+		payload := script.Payload{Status: Some(code), Body: message}
+		err = d.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
+			callbacks := d.handle.Instance(evaluator).Ingress
+			var err error
+			payload, err = d.applyRules(callbacks, selected, side, payload)
+			return err
+		})
 		if err != nil {
-			return None[string](), None[schema.Value](), errors.Wrapf(err, "normalise response with rule %s", rule)
+			return None[string](), None[schema.Value](), errors.Wrapf(err, "apply %s", describe(selected))
 		}
 		normalisedStatus := None[string]()
-		if normalisedCode, present := normalisedCode.Get(); present {
+		if normalisedCode, present := payload.Status.Get(); present {
 			normalisedStatus = Some(strconv.Itoa(normalisedCode))
 		}
-		return normalisedStatus, normalisedMessage, nil
+		return normalisedStatus, payload.Body, nil
 	}
+}
+
+// applyRules runs the selected map rules, then the deciding rule's normaliser if it has one.
+func (d *Decoder) applyRules(callbacks rules.Callbacks, selected script.Selected, side model.Side, payload script.Payload) (script.Payload, error) {
+	for _, action := range selected.Maps {
+		declared, err := d.bodyType(action.Types[1])
+		if err != nil {
+			return script.Payload{}, err
+		}
+		payload, err = callbacks.Map(action.Callback, script.PayloadCodec(declared), side, payload)
+		if err != nil {
+			return script.Payload{}, errors.WithStack(err)
+		}
+	}
+	if match, ok := selected.Action().(rules.ActionMatch); ok {
+		if index, normalises := match.Normalise.Get(); normalises {
+			declared, err := d.bodyType(match.Types[0])
+			if err != nil {
+				return script.Payload{}, err
+			}
+			payload, err = callbacks.Normalise(index, script.PayloadCodec(declared), payload)
+			if err != nil {
+				return script.Payload{}, errors.WithStack(err)
+			}
+		}
+	}
+	return payload, nil
+}
+
+// comparer checks the responses a compare rule pairs with the rule's function.
+func (d *Decoder) comparer(action rules.ActionCompare, selected script.Selected) engine.Comparer {
+	return func(ctx context.Context, reference, candidate engine.Content) (bool, error) {
+		payloads := []script.Payload{}
+		for _, content := range []engine.Content{reference, candidate} {
+			code, err := strconv.Atoi(content.Status.Default(""))
+			if err != nil {
+				return false, errors.Errorf("%s needs an HTTP status", describe(selected))
+			}
+			payloads = append(payloads, script.Payload{Status: Some(code), Body: content.Message})
+		}
+		index, ok := action.Callback.Get()
+		if !ok {
+			return false, errors.Errorf("%s has no compare function", describe(selected))
+		}
+		declared, err := d.bodyType(action.Types[0])
+		if err != nil {
+			return false, err
+		}
+		equivalent := false
+		err = d.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
+			var compareErr error
+			equivalent, compareErr = d.handle.Instance(evaluator).Ingress.Compare(index, script.PayloadCodec(declared), payloads[0], payloads[1])
+			return errors.WithStack(compareErr)
+		})
+		return equivalent, errors.Wrapf(err, "compare with %s", describe(selected))
+	}
+}
+
+// describe names the rule that decides a response.
+func describe(selected script.Selected) string {
+	if rule, ok := selected.Deciding.Get(); ok {
+		return "rule " + rule.Selector.String()
+	}
+	return "the mapping rules"
 }
 
 func (d *Decoder) decompress(header http.Header, body []byte) ([]byte, error) {
@@ -289,24 +376,24 @@ func (d *Decoder) unruled(method, path, rawQuery string, header http.Header) dec
 	return newDecoding(d, output, selected, method)
 }
 
-// matched decodes the responses a rule selects as its type. Their bodies are HTTP
+// matched decodes the responses a rule selects as declared. Their bodies are HTTP
 // JSON unless the request is gRPC or protobuf, whose messages need an object type.
-func (d *Decoder) matched(action script.ActionMatch, requested wire, method string) decoding {
+func (d *Decoder) matched(declared schema.Type, requested wire, method string) decoding {
 	selected := requested
 	if selected != wireGRPC && selected != wireProtobuf {
 		selected = wireHTTPJSON
 	}
-	switch action.Type.(type) {
+	switch declared.(type) {
 	case schema.StringType, *schema.ObjectType:
 	case schema.UnknownType, *schema.UnionType:
 		if selected != wireHTTPJSON {
-			return failedDecoding(errors.Errorf("protobuf responses cannot be decoded as %s", action.Type))
+			return failedDecoding(errors.Errorf("protobuf responses cannot be decoded as %s", declared))
 		}
 	case schema.NumberType, schema.BigIntType, schema.BooleanType, schema.EnumType, schema.NullableType, schema.ListType, schema.MapType,
 		schema.UnionMemberType:
-		return failedDecoding(errors.Errorf("responses cannot be decoded as %s", action.Type))
+		return failedDecoding(errors.Errorf("responses cannot be decoded as %s", declared))
 	}
-	return newDecoding(d, action.Type, selected, method)
+	return newDecoding(d, declared, selected, method)
 }
 
 // connectError returns the type of a Connect error body, which may be empty.

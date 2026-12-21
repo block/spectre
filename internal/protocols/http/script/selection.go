@@ -2,103 +2,122 @@ package script
 
 import (
 	"context"
-	"math"
 	"slices"
+	"strings"
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
+	"github.com/grafana/sobek"
 
 	"github.com/block/spectre/internal/comparison"
 	"github.com/block/spectre/internal/comparison/javascript"
-	"github.com/block/spectre/internal/schema"
+	"github.com/block/spectre/internal/comparison/rules"
 )
 
 // errScriptsNeeded reports that selecting a rule needs a script function, so it needs an evaluator.
 var errScriptsNeeded = errors.New("rule selection needs script functions")
 
-// SelectRule returns the first of rules that selects a response, and that the request matches by
-// pattern. It starts an evaluator only if a rule needs a script function.
-func SelectRule(ctx context.Context, scripts *comparison.Scripts, handle Handle, rules []Rule, request Request, response Response) (Option[Rule], error) {
-	selected, err := selectRule(rules, request, response, func() (Callbacks, error) { return newUnavailableCallbacks(), errScriptsNeeded })
+// Selected is what the rules select for one response: the map rules that apply in order, then
+// the first other rule that selects it, which decides. A response that no rule decides behaves as match.
+type Selected struct {
+	Maps     []rules.ActionMap
+	Deciding Option[Rule]
+}
+
+// Action is the deciding rule's action, or matching when no rule decides.
+func (s Selected) Action() rules.Action {
+	if rule, ok := s.Deciding.Get(); ok {
+		return rule.Action
+	}
+	return rules.ActionMatch{}
+}
+
+// SelectRules returns the rules that select a response to a request, whose patterns the request
+// is expected to match. It starts an evaluator only if a rule needs a script function.
+func SelectRules(ctx context.Context, scripts *comparison.Scripts, handle Handle, selectable []Rule, request Request, response Response) (Selected, error) {
+	selected, err := selectRules(selectable, request, response, func() (callbacks rules.Callbacks, err error) { return callbacks, errScriptsNeeded })
 	if !errors.Is(err, errScriptsNeeded) {
 		return selected, err
 	}
 	err = scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
 		var err error
-		selected, err = selectRule(rules, request, response, func() (Callbacks, error) { return handle.Instance(evaluator), nil })
+		selected, err = selectRules(selectable, request, response, func() (rules.Callbacks, error) { return handle.Instance(evaluator).Ingress, nil })
 		return err
 	})
 	return selected, errors.WithStack(err)
 }
 
-// selectRule selects a rule, asking script for the callbacks when a rule needs a function.
-func selectRule(rules []Rule, request Request, response Response, script func() (Callbacks, error)) (Option[Rule], error) {
-	for _, rule := range rules {
-		selected, err := selects(rule, request, response, script)
+// selectRules selects rules, asking script for the callbacks when a rule needs a function.
+func selectRules(selectable []Rule, request Request, response Response, script func() (rules.Callbacks, error)) (Selected, error) {
+	selected := Selected{}
+	for _, rule := range selectable {
+		chosen, err := selects(rule.Selector, request, response, script)
 		if err != nil {
-			return None[Rule](), err
+			return Selected{}, err
 		}
-		if selected {
-			return Some(rule), nil
+		if !chosen {
+			continue
 		}
+		if action, maps := rule.Action.(rules.ActionMap); maps {
+			selected.Maps = append(selected.Maps, action)
+			continue
+		}
+		selected.Deciding = Some(rule)
+		return selected, nil
 	}
-	return None[Rule](), nil
+	return selected, nil
 }
 
-func selects(rule Rule, request Request, response Response, script func() (Callbacks, error)) (bool, error) {
-	if _, scripted := rule.Request().(RequestScript); scripted {
+func selects(selector IngressSelector, request Request, response Response, script func() (rules.Callbacks, error)) (bool, error) {
+	if scripted, isScript := selector.Request.(RequestScript); isScript {
 		callbacks, err := script()
 		if err != nil {
 			return false, err
 		}
-		if selected, err := callbacks.SelectsRequest(rule, request); err != nil || !selected {
+		if chosen, err := selectsRequest(callbacks, selector, scripted, request); err != nil || !chosen {
 			return false, errors.WithStack(err)
 		}
 	}
-	requestHeader := func(callbacks Callbacks, name string, value Option[string]) (bool, error) {
-		return errors.WithStack2(callbacks.SelectsRequestHeader(rule, name, value))
-	}
-	if selected, err := selectsHeaders(rule, rule.RequestHeaders(), request.HeaderValue, requestHeader, script); err != nil || !selected {
+	if chosen, err := selectsHeaders(selector, requestHeaderKind, selector.RequestHeaders, request.HeaderValue, script); err != nil || !chosen {
 		return false, err
 	}
-	if selected, err := selectsStatus(rule, response.Status, script); err != nil || !selected {
+	if chosen, err := selectsStatus(selector, response.Status, script); err != nil || !chosen {
 		return false, err
 	}
-	responseHeader := func(callbacks Callbacks, name string, value Option[string]) (bool, error) {
-		return errors.WithStack2(callbacks.SelectsResponseHeader(rule, name, value))
-	}
-	return selectsHeaders(rule, rule.ResponseHeaders(), response.HeaderValue, responseHeader, script)
+	return selectsHeaders(selector, responseHeaderKind, selector.ResponseHeaders, response.HeaderValue, script)
 }
 
-func selectsStatus(rule Rule, status int, script func() (Callbacks, error)) (bool, error) {
-	switch selector := rule.Status().(type) {
+func selectsStatus(selector IngressSelector, status int, script func() (rules.Callbacks, error)) (bool, error) {
+	switch selected := selector.Status.(type) {
 	case StatusAny:
 		return true, nil
 	case StatusCodes:
-		return slices.Contains(selector.Codes, status), nil
+		return slices.Contains(selected.Codes, status), nil
 	case StatusScript:
 		callbacks, err := script()
 		if err != nil {
 			return false, err
 		}
-		return errors.WithStack2(callbacks.SelectsStatus(rule, status))
+		return selectsByFunction(callbacks, selector, statusKind, selected.Callback, func(runtime *sobek.Runtime) (sobek.Value, error) {
+			return runtime.ToValue(status), nil
+		})
 	}
-	return false, errors.Errorf("rule %s has an unknown status selector", rule)
+	return false, errors.Errorf("rule %s has an unknown status selector", selector)
 }
 
-// selectsHeaders reports whether a message satisfies every header selector.
-// lookup reads the message's joined header values, and evaluate runs a function.
+// selectsHeaders reports whether a message satisfies every header selector, where lookup reads
+// the message's joined header values.
 func selectsHeaders(
-	rule Rule,
+	selector IngressSelector,
+	kind rules.Kind,
 	headers []HeaderSelector,
 	lookup func(name string) Option[string],
-	evaluate func(callbacks Callbacks, name string, value Option[string]) (bool, error),
-	script func() (Callbacks, error),
+	script func() (rules.Callbacks, error),
 ) (bool, error) {
 	for _, header := range headers {
-		switch selector := header.(type) {
+		switch each := header.(type) {
 		case HeaderValue:
-			if !selector.Selects(lookup(selector.Name)) {
+			if !each.Selects(lookup(each.Name)) {
 				return false, nil
 			}
 		case HeaderScript:
@@ -106,80 +125,65 @@ func selectsHeaders(
 			if err != nil {
 				return false, err
 			}
-			if selected, err := evaluate(callbacks, selector.Name, lookup(selector.Name)); err != nil || !selected {
+			chosen, err := selectsByFunction(callbacks, selector, kind, each.Callback, func(runtime *sobek.Runtime) (sobek.Value, error) {
+				if present, found := lookup(each.Name).Get(); found {
+					return runtime.ToValue(present), nil
+				}
+				return sobek.Undefined(), nil
+			})
+			if err != nil || !chosen {
 				return false, err
 			}
 		default:
-			return false, errors.Errorf("rule %s has an unknown header selector", rule)
+			return false, errors.Errorf("rule %s has an unknown header selector", selector)
 		}
 	}
 	return true, nil
 }
 
-// NormaliseResponse applies a rule's normaliser to one response. A None status
-// or body is not compared, and a returned body must still be the rule's type.
-func NormaliseResponse(ctx context.Context, scripts *comparison.Scripts, handle Handle, rule Rule, status int, body Option[schema.Value]) (Option[int], Option[schema.Value], error) {
-	match, ok := rule.Action().(ActionMatch)
-	if !ok || !match.Normalises {
-		return Some(status), body, nil
-	}
-	code, err := schema.NewNumber(float64(status))
-	if err != nil {
-		return None[int](), None[schema.Value](), errors.WithStack(err)
-	}
-	members := map[string]schema.Value{"status": code}
-	if value, present := body.Get(); present {
-		members["body"] = value
-	}
-	argument, err := schema.NewObject(members)
-	if err != nil {
-		return None[int](), None[schema.Value](), errors.WithStack(err)
-	}
-	result := None[schema.Value]()
-	err = scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
-		var err error
-		result, err = handle.Instance(evaluator).NormaliseResponse(rule, argument)
-		return errors.WithStack(err)
+// selectsRequest reports whether a rule's request function accepts a request.
+func selectsRequest(callbacks rules.Callbacks, selector IngressSelector, scripted RequestScript, request Request) (bool, error) {
+	return selectsByFunction(callbacks, selector, requestKind, scripted.Callback, func(runtime *sobek.Runtime) (sobek.Value, error) {
+		headers := runtime.NewObject()
+		for name := range request.Header {
+			value, _ := request.HeaderValue(name).Get()
+			if err := headers.Set(strings.ToLower(name), value); err != nil {
+				return nil, errors.Wrap(err, "build request headers argument")
+			}
+		}
+		argument := runtime.NewObject()
+		for name, value := range map[string]sobek.Value{"method": runtime.ToValue(request.Method), "path": runtime.ToValue(request.Path), "headers": headers} {
+			if err := argument.Set(name, value); err != nil {
+				return nil, errors.Wrap(err, "build request argument")
+			}
+		}
+		return argument, nil
 	})
-	if err != nil {
-		return None[int](), None[schema.Value](), err
-	}
-	return normalisedResponse(match, result)
 }
 
-// normalisedResponse checks a normaliser's result: an object with at most a
-// status and a body of the rule's type.
-func normalisedResponse(match ActionMatch, result Option[schema.Value]) (Option[int], Option[schema.Value], error) {
-	value, _ := result.Get()
-	response, ok := value.(schema.ObjectValue)
-	if !ok {
-		return None[int](), None[schema.Value](), errors.New("response normaliser must return an object")
-	}
-	status := None[int]()
-	body := None[schema.Value]()
-	for _, key := range response.Keys() {
-		member, _ := response.Member(key)
-		switch key {
-		case "status":
-			number, isNumber := member.(schema.NumberValue)
-			code := number.Float()
-			if !isNumber || code != math.Trunc(code) || code < 100 || code > 599 {
-				return None[int](), None[schema.Value](), errors.New("normalised status must be an integer from 100 to 599")
-			}
-			status = Some(int(code))
-		case "body":
-			body = Some(member)
-		default:
-			return None[int](), None[schema.Value](), errors.Errorf("normalised response has an unknown member %q", key)
-		}
-	}
-	member, present := body.Get()
-	if !present {
-		return status, None[schema.Value](), nil
-	}
-	checked, err := schema.As(match.Type, member)
+// selectsByFunction calls the selector function of a kind at index with the argument that build makes.
+func selectsByFunction(
+	callbacks rules.Callbacks,
+	selector IngressSelector,
+	kind rules.Kind,
+	index int,
+	build func(runtime *sobek.Runtime) (sobek.Value, error),
+) (bool, error) {
+	callback, scope, err := callbacks.Function(kind, index)
 	if err != nil {
-		return None[int](), None[schema.Value](), errors.Wrap(err, "validate normalised body")
+		return false, errors.Wrapf(err, "rule %s", selector)
 	}
-	return status, Some(checked), nil
+	argument, err := build(scope.Runtime())
+	if err != nil {
+		return false, err
+	}
+	read := func(result sobek.Value) (bool, error) {
+		chosen, ok := result.Export().(bool)
+		if !ok {
+			return false, errors.Errorf("JavaScript selector of rule %s returned a value that is not a boolean", selector)
+		}
+		return chosen, nil
+	}
+	chosen, err := scope.Invoke(callback, "JavaScript selector of rule "+selector.String()+" threw an exception", read, argument)
+	return chosen, errors.WithStack(err)
 }

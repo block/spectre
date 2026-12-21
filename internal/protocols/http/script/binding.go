@@ -4,6 +4,7 @@ import (
 	_ "embed"
 
 	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 )
 
 //go:embed members.d.ts
@@ -18,8 +19,13 @@ type Handle = javascript.Handle[Declarations, Callbacks]
 
 // Declarations are what scripts declare through the HTTP binding.
 type Declarations struct {
-	// Rules are the ingress rules in declaration order.
-	Rules []Rule
+	// Ingress are the ingress rules in declaration order.
+	Ingress rules.Declared[IngressSelector, struct{}]
+}
+
+// Callbacks are the script functions of the declared rules in one evaluator's runtime.
+type Callbacks struct {
+	Ingress rules.Callbacks
 }
 
 // New returns the HTTP binding, which the script loader adds to its bindings, and the
@@ -30,8 +36,10 @@ func New() (javascript.Binding, Handle) {
 		membersDeclaration,
 		payloadsDeclaration,
 		map[string]javascript.TypeArguments{
-			"IngressHTTPRule." + matchMethod: javascript.TypeArgumentsBody,
-			"EgressHTTPRule." + matchMethod:  javascript.TypeArgumentsRequest,
+			"IngressHTTPRule." + rules.MapMethod:     javascript.TypeArgumentsEveryBody,
+			"IngressHTTPRule." + rules.MatchMethod:   javascript.TypeArgumentsBody,
+			"IngressHTTPRule." + rules.CompareMethod: javascript.TypeArgumentsBody,
+			"EgressHTTPRule." + matchMethod:          javascript.TypeArgumentsRequest,
 		},
 		define,
 	)

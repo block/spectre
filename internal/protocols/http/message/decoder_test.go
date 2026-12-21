@@ -18,6 +18,7 @@ import (
 	"github.com/block/spectre/internal/comparison"
 	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/descriptors"
+	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/http/message"
 	"github.com/block/spectre/internal/protocols/http/route"
 	"github.com/block/spectre/internal/protocols/http/script"
@@ -154,7 +155,7 @@ func TestUnresolvableResponsesFailToDecode(t *testing.T) {
 			plan := decoder.Responses(test.method, test.path, "", header)
 			assert.Equal(t, None[string](), plan.Ignored())
 
-			content := plan.Decode(t.Context(), connectResponse(`{}`))
+			content := plan.Decode(t.Context(), model.Reference, connectResponse(`{}`))
 
 			// The HTTP status still compares when the plan cannot decode the body.
 			failure := describe(t, content)
@@ -380,7 +381,7 @@ func buildDecoder(t *testing.T, set *descriptorpb.FileDescriptorSet, declaration
 	binding, handle := script.New()
 	loaded, err := comparison.New(t.Context(), config, []javascript.Binding{binding})
 	assert.NoError(t, err)
-	routes, err := route.NewMatcher(loaded.Endpoints(), handle.Declared(loaded.Program()).Rules)
+	routes, err := route.NewMatcher(loaded.Endpoints(), handle.Declared(loaded.Program()).Ingress.Rules)
 	assert.NoError(t, err)
 	return message.New(loaded, handle, set, routes, maxBodyBytes)
 }

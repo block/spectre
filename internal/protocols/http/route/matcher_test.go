@@ -62,5 +62,5 @@ func newMatcher(t *testing.T, body string) (*route.Matcher, error) {
 	binding, handle := script.New()
 	scripts, err := comparison.New(t.Context(), config, []javascript.Binding{binding})
 	assert.NoError(t, err)
-	return route.NewMatcher(scripts.Endpoints(), handle.Declared(scripts.Program()).Rules)
+	return route.NewMatcher(scripts.Endpoints(), handle.Declared(scripts.Program()).Ingress.Rules)
 }

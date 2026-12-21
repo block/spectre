@@ -1406,7 +1406,7 @@ The `spectre` module provides:
 
 | Function | Purpose |
 | --- | --- |
-| `ingress.http(select)` | Start a rule that decides how responses are compared. |
+| `ingress.http(select)` | Start a rule that maps, matches, compares, or ignores responses. |
 | `egress.http(pattern)` | Declare a dependency endpoint, as `<METHOD> <host>/<path>`. |
 | `ingress.event(type)` | Start a rule for a background job type whose runs are shadowed, as [Events](#events) describes. |
 | `egress.event(type)` | Start a rule for a background job type whose triggers pair. |
@@ -1463,10 +1463,11 @@ joined by `, `, equals a string, or that a function accepts; the function receiv
 `undefined` for a missing header. `.status(...)` narrows it to responses with the
 given codes, or whose status a function accepts, and `.responseHeader(name, ...)`
 to responses by a header as `.requestHeader` does. A rule may name several
-headers, and must match all of them. Rules apply in declaration order, and the
-first that selects a response decides how it is compared. Both sides share the
-request, but each selects a rule by its own status and headers, and responses no
-rule selects are decoded by their content type. A rule with only a pattern and
+headers, and must match all of them. Rules apply in declaration order. A `map` rule
+passes what it returns on to the later rules, and the first other rule that
+selects a response decides how it is compared. Both sides share the request, but
+each selects rules by its own status and headers, and responses no rule decides
+are compared as `match()` does, decoded by their content type. A rule with only a pattern and
 request header values that ignores a request skips it before either response
 arrives.
 
@@ -1479,7 +1480,16 @@ shape, or a named union of object types. Protobuf responses cannot be decoded as
 `gzip` or `aws-chunked` `Content-Encoding`, so `--comparison-max-body-bytes`
 does not limit it. Its normaliser receives the body as
 `{ size, sha256 }`, and differences are reported as `$.size` and `$.sha256`.
-`.ignore()` skips comparison, so the responses never quarantine the candidate:
+
+`.map<R, C>(mapping)` decodes the reference's response as `R` and the candidate's as
+`C`, and calls `mapping({ status, body }, side)` on each, where `side` is
+`"reference"` or `"candidate"`. It returns a `{ status, body }` of `C`, which the
+later rules see. When `R` and `C` are the same type, the function may take
+only the response. `.compare<T>(check)` decodes both responses as `T`, and
+`check(reference, candidate)` returns whether the candidate's is equivalent;
+`false` quarantines the candidate as divergent, and no other part of the responses
+is compared. `.ignore()` skips comparison, so the responses never quarantine the
+candidate:
 
 ```ts
 import { ingress, type Text } from "spectre";
@@ -1487,6 +1497,9 @@ import { ingress, type Text } from "spectre";
 ingress.http("GET /_status").ignore();
 // Compare only the status of server errors, whose bodies differ between stacks.
 ingress.http("/").status((status) => status >= 500).match<Text>(({ status }) => ({ status }));
+// Compare the count and not the order of a list.
+ingress.http("GET /v1/users").compare<ListUsersResponse>((reference, candidate) =>
+  reference.body?.users?.length === candidate.body?.users?.length);
 ingress.http("GET /v2/forecast").match<GetForecastV2Response>();
 ```
 
