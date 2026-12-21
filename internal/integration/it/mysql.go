@@ -25,6 +25,7 @@ import (
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
+	"github.com/block/spectre/internal/proxies"
 )
 
 const (
@@ -91,13 +92,27 @@ type Database struct {
 	authorities string
 	server      *sql.DB
 	watch       *watch
-	// seeded counts the statements that set the database up.
-	seeded map[string]uint64
+	// statements set the database up, and seeded counts them.
+	statements []string
+	seeded     map[string]uint64
 }
 
-// newDatabase creates the test's own database on the shared server, once the server
-// accepts connections, and runs statements in it.
-func newDatabase(t *testing.T, w *watch, statements []string) *Database {
+// newDatabase is a database, set up by statements, that Start creates when it opens the socket.
+func newDatabase(statements []string) *Database {
+	return &Database{statements: statements}
+}
+
+// open creates the database, and opens the handles that reach it through the proxy's listeners.
+func (d *Database) open(t *testing.T, w *watch, listeners proxies.Listeners) proxyFlags {
+	t.Helper()
+	d.create(t, w)
+	reference, candidate := openStreams(t, listeners, mysqlProtocol, mysqlSocket)
+	return d.connect(reference, candidate)
+}
+
+// create creates the test's own database on the shared server, once the server accepts
+// connections, and runs the statements in it.
+func (d *Database) create(t *testing.T, w *watch) {
 	t.Helper()
 	address := startMySQL(t, w)
 	server := openMySQL(t, address, "")
@@ -117,15 +132,13 @@ func newDatabase(t *testing.T, w *watch, statements []string) *Database {
 		assert.NoError(t, err, "run %s", statement)
 	}
 	seed := openMySQL(t, address, database)
-	for _, statement := range statements {
+	for _, statement := range d.statements {
 		_, err := seed.ExecContext(t.Context(), statement)
 		assert.NoError(t, err, "run %s", statement)
 	}
-	return &Database{
-		Name: database, t: t, address: address, authorities: authorities(t), server: server, watch: w, user: database,
-		passwordFile: filepath.Join(t.TempDir(), "password"),
-		seeded:       digests(t, server, database),
-	}
+	d.Name, d.t, d.address, d.authorities, d.server, d.watch, d.user = database, t, address, authorities(t), server, w, database
+	d.passwordFile = filepath.Join(t.TempDir(), "password")
+	d.seeded = digests(t, server, database)
 }
 
 // authorities copies the certificate authorities that the shared server generated

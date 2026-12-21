@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -16,6 +15,8 @@ import (
 	"go.jetify.com/typeid"
 
 	"github.com/block/spectre/internal/engine"
+	"github.com/block/spectre/internal/protocols"
+	"github.com/block/spectre/internal/proxies"
 )
 
 // EventServices is where the test reports events as the reference, and receives runs as the candidate.
@@ -25,8 +26,19 @@ type EventServices struct {
 	candidate string
 }
 
-func newEventServices(t *testing.T, reference, candidate net.Listener) *EventServices {
-	return &EventServices{t: t, reference: baseURL(reference), candidate: baseURL(candidate)}
+// newEventServices is an event socket that Start opens.
+func newEventServices() *EventServices {
+	return &EventServices{}
+}
+
+// open opens the event listeners. The socket has no target, as the test plays both services.
+func (e *EventServices) open(t *testing.T, _ *watch, listeners proxies.Listeners) proxyFlags {
+	t.Helper()
+	reference, candidate := openStreams(t, listeners, eventProtocol, eventSocket)
+	e.t, e.reference, e.candidate = t, baseURL(reference), baseURL(candidate)
+	return proxyFlags{sockets: map[string]protocols.Socket{eventSocket: {
+		Policy: protocols.Pair, Protocol: eventProtocol, Reference: reference.Addr().String(), Candidate: candidate.Addr().String(),
+	}}}
 }
 
 // Run is one run that the candidate receives.
