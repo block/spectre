@@ -53,6 +53,34 @@ declare module "spectre" {
     readonly __spectreBytes: never;
   }
 
+  /** The side of a mirror that traffic came from. */
+  export type Side = "reference" | "candidate";
+  /** Maps either side's payload to the candidate's type. When the types differ, TypeScript narrows the payload by the side. */
+  export type Mapping<R, C> = [R, C] extends [C, R]
+    ? (payload: C, side: Side) => C
+    : (...args: [payload: R, side: "reference"] | [payload: C, side: "candidate"]) => C;
+
+  /**
+   * The actions of a protocol whose rules read payloads P. Every rule must end with one action.
+   * Map returns Mapped, normalise returns Identity, and compare takes Check.
+   */
+  export interface Rule<P, Mapped = P, Identity = P, Check = (reference: P, candidate: P) => boolean> {
+    /** Maps each side's selected payloads, then applies the later rules to the result. */
+    map(mapping: (payload: P, side: Side) => Mapped): void;
+    /** Pairs and compares the selected traffic by its payload, or by what normalise returns for it. */
+    match(normalise?: (payload: P) => Identity): void;
+    /** Pairs the selected traffic by the rule's selector, then checks the paired payloads by the check. */
+    compare(check: Check): void;
+    /** Never pairs or compares the selected traffic. */
+    ignore(): void;
+  }
+  /** The actions of an egress rule, which may also be optional. Self is the protocol's rule. */
+  export interface EgressRule<Self, P, Mapped = P, Identity = P, Check = (reference: P, candidate: P) => boolean>
+    extends Rule<P, Mapped, Identity, Check> {
+    /** Lets the candidate leave out the reference's selected traffic. Requires a deciding action, never map. */
+    optional(): Self;
+  }
+
   /** The proxied service's inbound endpoints. Each protocol adds its own members. */
   export interface Ingress {}
   /** The service's outbound calls to its dependencies. Each protocol adds its own members. */

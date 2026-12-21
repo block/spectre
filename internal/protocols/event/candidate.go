@@ -12,6 +12,7 @@ import (
 	"go.jetify.com/typeid"
 
 	"github.com/block/spectre/internal/baggage"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
@@ -28,7 +29,7 @@ const keepaliveInterval = 15 * time.Second
 // results. The candidate never starts work itself.
 type candidateService struct {
 	mapper *mapper
-	rules  rules
+	rules  eventRules
 	// streams admits the candidate's run streams, outside its in-flight limit, and its results.
 	streams *proxy.Candidates
 	// quarantiner quarantines on ingress a candidate that reports a handled event.
@@ -41,7 +42,7 @@ type candidateService struct {
 }
 
 func newCandidateService(
-	mapper *mapper, rules rules, streams *proxy.Candidates, quarantiner engine.Quarantiner, egress protocols.Side, runs *runs,
+	mapper *mapper, rules eventRules, streams *proxy.Candidates, quarantiner engine.Quarantiner, egress protocols.Side, runs *runs,
 ) *candidateService {
 	return &candidateService{mapper: mapper, rules: rules, streams: streams, quarantiner: quarantiner, egress: egress, runs: runs}
 }
@@ -121,7 +122,6 @@ func (c *candidateService) report(writer http.ResponseWriter, request *http.Requ
 	}
 	logger.FromContext(ctx).DebugContext(ctx, "Candidate reported an event",
 		"event", logger.EventCorrelation, "kind", report.Kind, "type", report.Type, "attributes", report.Attributes)
-	route := model.Route(report.Type) //nolint:typeboundary // the request carries the type as a plain string
 	if report.Kind == kindHandle {
 		c.quarantiner.Quarantine(ctx, reason(model.QuarantineUnmatched, model.Ingress, report.Type,
 			"the candidate reported an event it handled, which only the reference reports"))
@@ -145,25 +145,58 @@ func (c *candidateService) report(writer http.ResponseWriter, request *http.Requ
 	// The candidate never waits for the reference's trigger: egress quarantines it if none pairs.
 	c.triggers.Go(func() {
 		defer finish()
-		c.pair(work, id, route, payload)
+		c.pair(work, id, report.Type, payload)
 	})
 	writer.WriteHeader(http.StatusNoContent)
 }
 
 // pair waits for the reference's trigger that the candidate's pairs with. Egress quarantines
 // the candidate when none does, unless the mirror stopped its work.
-func (c *candidateService) pair(ctx context.Context, id Option[engine.RequestID], route model.Route, payload schema.Value) {
-	decision, err := c.egress.Candidate.ProcessRequest(ctx, id, route, None[string](), func(context.Context) (schema.Value, error) {
-		return c.mapper.typed(payload, c.rules.comparedType(route))
+func (c *candidateService) pair(ctx context.Context, id Option[engine.RequestID], eventType string, payload schema.Value) {
+	if _, ignored := c.rules.deciding(selection{Direction: model.Egress, Side: model.Candidate, EventType: eventType}).Action.(rules.ActionIgnore); ignored {
+		c.egress.Quarantiner.Quarantine(ctx, reason(model.QuarantineUnmatched, model.Egress, eventType,
+			"the candidate triggered an event whose rule ignores the reference's"))
+		return
+	}
+	var prepared pairing
+	route := model.Route(eventType) //nolint:typeboundary // Routes are event types.
+	decision, err := c.egress.Candidate.ProcessRequest(ctx, id, route, None[string](), func(ctx context.Context) (schema.Value, error) {
+		var err error
+		prepared, err = c.mapper.trigger(ctx, model.Candidate, eventType, payload)
+		return prepared.Identity, err
 	})
 	if err != nil {
 		return
 	}
 	switch decision := decision.(type) {
 	case engine.DecisionIntercept:
-		decision.Raw.Release()
-	case engine.DecisionForward, engine.DecisionAnswer:
+		defer decision.Raw.Release()
+		c.check(ctx, eventType, prepared, decision.Raw)
+	case engine.DecisionForward:
 		logger.FromContext(ctx).ErrorContext(ctx, "Egress did not intercept a candidate trigger", "decision", decision)
+	}
+}
+
+// check quarantines the candidate when a compare rule rejects its trigger, as the reference's
+// paired trigger that egress replays.
+func (c *candidateService) check(ctx context.Context, eventType string, prepared pairing, replayed engine.Raw) {
+	compare, compares := prepared.Action.(rules.ActionCompare)
+	if !compares {
+		return
+	}
+	reference, ok := replayed.(*referenceTrigger)
+	if !ok {
+		logger.FromContext(ctx).ErrorContext(ctx, "Egress replayed an unexpected trigger", "replayed", replayed)
+		return
+	}
+	accepted, err := c.mapper.acceptsTrigger(ctx, compare, reference.Payload, prepared.Payload)
+	switch {
+	case err != nil:
+		c.egress.Quarantiner.Quarantine(ctx, reason(model.QuarantineUnable, model.Egress, eventType,
+			errors.Wrap(err, "compare triggers").Error()))
+	case !accepted:
+		c.egress.Quarantiner.Quarantine(ctx, reason(model.QuarantineDivergent, model.Egress, eventType,
+			"the candidate's trigger differs from the reference's"))
 	}
 }
 

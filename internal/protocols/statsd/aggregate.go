@@ -7,6 +7,7 @@ import (
 	"github.com/alecthomas/errors"
 
 	"github.com/block/spectre/internal/protocols/statsd/metric"
+	"github.com/block/spectre/internal/protocols/statsd/scripted"
 )
 
 // sketchAccuracy is the relative error of a distribution's percentiles.
@@ -62,6 +63,27 @@ func (a *aggregate) add(sample metric.Sample, scale float64) {
 // overflowed reports whether a scaled value was too large for the sketch.
 func (a *aggregate) overflowed() bool {
 	return a.untracked
+}
+
+// statistics are the statistics that the values' class has. Percentiles of values that were too
+// large for the sketch are left out.
+func (a *aggregate) statistics() scripted.Statistics {
+	statistics := scripted.Statistics{}
+	for _, statistic := range metric.Statistics() {
+		if a.reports(statistic) {
+			statistics[statistic] = a.statistic(statistic)
+		}
+	}
+	return statistics
+}
+
+// reports whether the values have a statistic, which percentiles of values too large for the sketch do not.
+func (a *aggregate) reports(statistic metric.Statistic) bool {
+	if !statistic.Fits(a.class) {
+		return false
+	}
+	_, percentile := statistic.Rank()
+	return !percentile || !a.untracked
 }
 
 // statistic is one of the window's statistics of the values.

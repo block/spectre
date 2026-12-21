@@ -22,11 +22,11 @@ func TestMatcherReadsDeclarationsFromScripts(t *testing.T) {
 	`)
 	assert.NoError(t, err)
 
-	assert.Equal(t, []route.Request{{Pattern: "GET weather.example/items/{id}", Type: "test.Query"}}, matcher.Requests())
-	request, wildcards, matched := matcher.Request("GET", "weather.example", "/items/one")
-	assert.True(t, matched)
-	assert.Equal(t, "GET weather.example/items/{id}", request.Pattern)
-	assert.Equal(t, map[string]string{"id": "one"}, wildcards)
+	selected := matcher.Requests("GET", "weather.example", "/items/one")
+	assert.Equal(t, 1, len(selected))
+	assert.Equal(t, `http("GET weather.example/items/{id}")`, selected[0].Rule.Selector.String())
+	assert.Equal(t, map[string]string{"id": "one"}, selected[0].Wildcards)
+	assert.Equal(t, 0, len(matcher.Requests("POST", "weather.example", "/items/one")))
 	rules, ignored := matcher.Responses("GET", "/ignored", nil)
 	assert.Equal(t, 0, len(rules))
 	assert.Equal(t, Some(`rule http("GET /ignored") ignores the request`), ignored)
@@ -41,7 +41,7 @@ func TestMatcherRejectsInvalidPatterns(t *testing.T) {
 		expected string
 	}{
 		"IngressPattern": {script: `spectre.ingress.http("GET /{id").match<test.Query>();`, expected: `declare ingress rule http("GET /{id")`},
-		"EgressPattern":  {script: `spectre.egress.http("GET weather.example/{id").match<test.Query>();`, expected: `declare egress endpoint "GET weather.example/{id"`},
+		"EgressPattern":  {script: `spectre.egress.http("GET weather.example/{id").match<test.Query>();`, expected: `declare egress rule http("GET weather.example/{id")`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := newMatcher(t, test.script)
@@ -62,5 +62,6 @@ func newMatcher(t *testing.T, body string) (*route.Matcher, error) {
 	binding, handle := script.New()
 	scripts, err := comparison.New(t.Context(), config, []javascript.Binding{binding})
 	assert.NoError(t, err)
-	return route.NewMatcher(scripts.Endpoints(), handle.Declared(scripts.Program()).Rules)
+	declared := handle.Declared(scripts.Program())
+	return route.NewMatcher(declared.Egress.Rules, declared.Ingress.Rules)
 }

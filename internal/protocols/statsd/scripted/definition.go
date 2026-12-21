@@ -4,173 +4,152 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 	"github.com/grafana/sobek"
 
 	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/protocols/statsd/metric"
 )
 
-// The rule object and its methods, as scripts name them.
+// The rule interface and the tag method, as scripts name them.
 const (
-	ruleObject    = "EgressStatsDRule"
-	tagMethod     = "tag"
-	mapMethod     = "map"
-	compareMethod = "compare"
-	ignoreMethod  = "ignore"
-	// qualifiedCompare prefixes the comparison's errors.
-	qualifiedCompare = "spectre." + ruleObject + "." + compareMethod
+	prefix    = "EgressStatsD"
+	tagMethod = "tag"
+	// qualifiedTag prefixes the tag method's errors.
+	qualifiedTag = "spectre." + prefix + "Rule." + tagMethod
 )
 
-// definition defines the StatsD binding's members in one runtime.
-type definition struct {
-	scope     *javascript.Scope
-	runtime   *sobek.Runtime
-	declared  *Declarations
-	callbacks *runtimeCallbacks
-}
-
-func define(scope *javascript.Scope) (javascript.Members[Declarations, Callbacks], error) {
-	return newDefinition(scope).members()
-}
-
-func newDefinition(scope *javascript.Scope) *definition {
-	return &definition{scope: scope, runtime: scope.Runtime(), declared: &Declarations{}, callbacks: newRuntimeCallbacks(scope)}
-}
-
-// members defines egress.statsd and returns it.
-func (d *definition) members() (javascript.Members[Declarations, Callbacks], error) {
-	statsd := d.runtime.ToValue(func(call sobek.FunctionCall) sobek.Value {
-		const qualified = "egress.statsd"
-		if len(call.Arguments) != 1 {
-			panic(d.runtime.NewTypeError("spectre.%s requires a pattern", qualified))
-		}
-		pattern := d.scope.StringArgument(call, 0, qualified, "pattern")
-		if _, err := PatternExpression(pattern); err != nil {
-			panic(d.runtime.NewTypeError("spectre.%s: %v", qualified, err))
-		}
-		return d.rule(Selector{Pattern: pattern})
+// define defines egress.statsd, whose rules are the shared rules with a tag modifier.
+func define(scope *javascript.Scope) (javascript.Members[Declared, rules.Callbacks], error) {
+	builder := rules.NewBuilder(scope, rules.Options[Selector, Comparison]{
+		Prefix:    prefix,
+		Optional:  true,
+		Tolerance: Some(readComparison),
+		Modifiers: Some(tagModifier),
 	})
-	return javascript.Members[Declarations, Callbacks]{
-		Egress: Some(statsd),
-		Declared: func() Declarations {
-			return Declarations{Rules: slices.Clone(d.declared.Rules)}
-		},
-		Instance: newCallbacks(d.callbacks),
+	statsd := builder.Start("egress.statsd", "pattern", func(pattern string) (Selector, error) {
+		_, err := PatternExpression(pattern)
+		return Selector{Pattern: pattern}, err
+	})
+	return javascript.Members[Declared, rules.Callbacks]{
+		Egress:   Some(statsd),
+		Declared: builder.Declared,
+		Instance: builder.Callbacks(),
 	}, nil
 }
 
-// rule is the object that narrows selector and declares what happens to what it selects.
-func (d *definition) rule(selector Selector) sobek.Value {
-	object := d.runtime.NewObject()
-	d.defineMethod(object, tagMethod, func(call sobek.FunctionCall) sobek.Value {
-		const qualified = ruleObject + "." + tagMethod
+// tagModifier adds the tag method, which narrows the rule to metrics whose tag matches.
+func tagModifier(builder *rules.Builder[Selector, Comparison], object *sobek.Object, selector Selector) {
+	runtime := builder.Scope().Runtime()
+	builder.Method(object, prefix+"Rule", tagMethod, func(call sobek.FunctionCall) sobek.Value {
 		if len(call.Arguments) != 2 {
-			panic(d.runtime.NewTypeError("spectre.%s requires a name and a value or function", qualified))
+			panic(runtime.NewTypeError("%s requires a name and a value or function", qualifiedTag))
 		}
-		name := d.scope.StringArgument(call, 0, qualified, "name")
+		name := builder.Scope().StringArgument(call, 0, prefix+"Rule."+tagMethod, "name")
 		var tag TagSelector
 		if value, isString := call.Argument(1).Export().(string); isString {
 			tag = TagValue{Name: name, Value: value}
-		} else if callback, isFunction := sobek.AssertFunction(call.Argument(1)); isFunction {
-			tag = TagScript{Name: name, Callback: len(d.callbacks.selects)}
-			d.callbacks.selects = append(d.callbacks.selects, callback)
+		} else if function, isFunction := sobek.AssertFunction(call.Argument(1)); isFunction {
+			tag = TagScript{Name: name, Callback: builder.Function(TagFunction, function)}
 		} else {
-			panic(d.runtime.NewTypeError("spectre.%s requires a string or a function", qualified))
+			panic(runtime.NewTypeError("%s requires a string or a function", qualifiedTag))
 		}
-		narrowed := Selector{Pattern: selector.Pattern, Tags: append(slices.Clone(selector.Tags), tag)}
-		return d.rule(narrowed)
+		return builder.Narrowed(object, Selector{Pattern: selector.Pattern, Tags: append(slices.Clone(selector.Tags), tag)})
 	})
-	d.defineMethod(object, mapMethod, func(call sobek.FunctionCall) sobek.Value {
-		mapping, isFunction := sobek.AssertFunction(call.Argument(0))
-		if len(call.Arguments) != 1 || !isFunction {
-			panic(d.runtime.NewTypeError("spectre.%s.%s requires a function", ruleObject, mapMethod))
-		}
-		d.declare(Rule{Selector: selector, Action: ActionMap{Callback: len(d.callbacks.mappings)}})
-		d.callbacks.mappings = append(d.callbacks.mappings, mapping)
-		return sobek.Undefined()
-	})
-	d.defineMethod(object, compareMethod, func(call sobek.FunctionCall) sobek.Value {
-		if len(call.Arguments) != 1 {
-			panic(d.runtime.NewTypeError("spectre.%s.%s requires a comparison", ruleObject, compareMethod))
-		}
-		d.declare(Rule{Selector: selector, Action: ActionCompare{Comparison: d.comparison(call.Argument(0))}})
-		return sobek.Undefined()
-	})
-	d.defineMethod(object, ignoreMethod, func(call sobek.FunctionCall) sobek.Value {
-		if len(call.Arguments) != 0 {
-			panic(d.runtime.NewTypeError("spectre.%s.%s takes no arguments", ruleObject, ignoreMethod))
-		}
-		d.declare(Rule{Selector: selector, Action: ActionIgnore{}})
-		return sobek.Undefined()
-	})
-	return object
 }
 
-func (d *definition) declare(rule Rule) {
-	d.declared.Rules = append(d.declared.Rules, rule)
-}
-
-// comparison reads a MetricComparison object.
-func (d *definition) comparison(value sobek.Value) Comparison {
-	if sobek.IsUndefined(value) || sobek.IsNull(value) {
-		panic(d.runtime.NewTypeError(qualifiedCompare + " requires a comparison"))
+// readComparison reads a MetricComparison object.
+func readComparison(value sobek.Value) (Comparison, error) {
+	object, isObject := value.(*sobek.Object)
+	if !isObject {
+		return Comparison{}, errors.New("requires a function or a comparison")
 	}
-	object := value.ToObject(d.runtime)
+	names := statisticNames()
+	if key, unknown := unknownKey(object, names); unknown {
+		return Comparison{}, errors.Errorf("does not compare %q; it compares %s", key, strings.Join(names, ", "))
+	}
+	comparison := Comparison{}
+	for _, statistic := range metric.Statistics() {
+		property, defined := definedProperty(object, string(statistic)).Get()
+		if !defined {
+			continue
+		}
+		tolerance, err := readTolerance(string(statistic), property)
+		if err != nil {
+			return Comparison{}, err
+		}
+		comparison.Checks = append(comparison.Checks, Check{Statistic: statistic, Tolerance: tolerance})
+	}
+	if len(comparison.Checks) == 0 {
+		return Comparison{}, errors.Errorf("requires at least one of %s", strings.Join(names, ", "))
+	}
+	return comparison, nil
+}
+
+// statisticNames are the names of the statistics that a comparison may name.
+func statisticNames() []string {
 	statistics := metric.Statistics()
 	names := make([]string, 0, len(statistics))
 	for _, statistic := range statistics {
 		names = append(names, string(statistic))
 	}
-	for _, key := range object.Keys() {
-		if !slices.Contains(names, key) {
-			panic(d.runtime.NewTypeError(qualifiedCompare+" does not compare %q; it compares %s", key, strings.Join(names, ", ")))
-		}
-	}
-	comparison := Comparison{}
-	for _, statistic := range statistics {
-		if property := object.Get(string(statistic)); property != nil && !sobek.IsUndefined(property) {
-			comparison.Checks = append(comparison.Checks, Check{Statistic: statistic, Tolerance: d.tolerance(string(statistic), property)})
-		}
-	}
-	if len(comparison.Checks) == 0 {
-		panic(d.runtime.NewTypeError(qualifiedCompare+" requires at least one of %s", strings.Join(names, ", ")))
-	}
-	return comparison
+	return names
 }
 
-// tolerance reads a statistic's Tolerance object, whose absent properties are 0.
-func (d *definition) tolerance(statistic string, value sobek.Value) Tolerance {
+// unknownKey is the first of an object's keys that is not one of allowed.
+func unknownKey(object *sobek.Object, allowed []string) (key string, unknown bool) {
+	for _, key := range object.Keys() {
+		if !slices.Contains(allowed, key) {
+			return key, true
+		}
+	}
+	return "", false
+}
+
+// definedProperty is an object's property, if it has one that is not undefined.
+func definedProperty(object *sobek.Object, name string) Option[sobek.Value] {
+	property := object.Get(name)
+	if property != nil && !sobek.IsUndefined(property) {
+		return Some(property)
+	}
+	return None[sobek.Value]()
+}
+
+// readTolerance reads a statistic's Tolerance object, whose absent properties are 0.
+func readTolerance(statistic string, value sobek.Value) (Tolerance, error) {
 	object, isObject := value.(*sobek.Object)
 	if !isObject {
-		panic(d.runtime.NewTypeError(qualifiedCompare+" %s requires a tolerance", statistic))
+		return Tolerance{}, errors.Errorf("%s requires a tolerance", statistic)
 	}
 	properties := []string{"upper", "lower", "slack"}
-	for _, key := range object.Keys() {
-		if !slices.Contains(properties, key) {
-			panic(d.runtime.NewTypeError(qualifiedCompare+" %s does not take %q; it takes upper, lower and slack", statistic, key))
-		}
+	if key, unknown := unknownKey(object, properties); unknown {
+		return Tolerance{}, errors.Errorf("%s does not take %q; it takes upper, lower and slack", statistic, key)
 	}
-	number := func(property string) float64 {
-		read := object.Get(property)
-		if read == nil || sobek.IsUndefined(read) {
-			return 0
+	read := make(map[string]float64, len(properties))
+	for _, property := range properties {
+		bound, defined := definedProperty(object, property).Get()
+		if !defined {
+			continue
 		}
-		number, isNumber := read.Export().(float64)
-		if integer, isInteger := read.Export().(int64); isInteger {
-			number, isNumber = float64(integer), true
+		number, err := readBound(statistic, property, bound)
+		if err != nil {
+			return Tolerance{}, err
 		}
-		if !isNumber || number < 0 {
-			panic(d.runtime.NewTypeError(qualifiedCompare+" %s %s must be a number of at least 0", statistic, property))
-		}
-		return number
+		read[property] = number
 	}
-	return Tolerance{Upper: number("upper"), Lower: number("lower"), Slack: number("slack")}
+	return Tolerance{Upper: read["upper"], Lower: read["lower"], Slack: read["slack"]}, nil
 }
 
-// defineMethod binds one object method, panicking if sobek rejects it.
-func (d *definition) defineMethod(object *sobek.Object, method string, fn func(sobek.FunctionCall) sobek.Value) {
-	if err := object.Set(method, fn); err != nil {
-		panic(d.runtime.NewTypeError("define spectre.%s.%s: %v", ruleObject, method, err))
+// readBound reads one of a tolerance's numbers.
+func readBound(statistic, property string, value sobek.Value) (float64, error) {
+	number, isNumber := value.Export().(float64)
+	if integer, isInteger := value.Export().(int64); isInteger {
+		number, isNumber = float64(integer), true
 	}
+	if !isNumber || number < 0 {
+		return 0, errors.Errorf("%s %s must be a number of at least 0", statistic, property)
+	}
+	return number, nil
 }

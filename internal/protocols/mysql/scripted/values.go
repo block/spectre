@@ -6,6 +6,8 @@ import (
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 	"github.com/grafana/sobek"
+
+	"github.com/block/spectre/internal/comparison/rules"
 )
 
 func valuesValue(runtime *sobek.Runtime, values []Option[string]) sobek.Value {
@@ -13,7 +15,7 @@ func valuesValue(runtime *sobek.Runtime, values []Option[string]) sobek.Value {
 	for _, value := range values {
 		elements = append(elements, nullable(runtime, value))
 	}
-	return arrayValue(runtime, elements)
+	return rules.Array(runtime, elements)
 }
 
 func rowsValue(runtime *sobek.Runtime, rows []Row) sobek.Value {
@@ -25,16 +27,7 @@ func rowsValue(runtime *sobek.Runtime, rows []Row) sobek.Value {
 		}
 		elements = append(elements, object)
 	}
-	return arrayValue(runtime, elements)
-}
-
-// arrayValue returns a JavaScript array of the elements.
-func arrayValue(runtime *sobek.Runtime, elements []sobek.Value) sobek.Value {
-	array := runtime.NewArray()
-	for index, element := range elements {
-		_ = array.Set(strconv.Itoa(index), element) //nolint:errcheck // Arrays accept any index.
-	}
-	return array
+	return rules.Array(runtime, elements)
 }
 
 func nullable(runtime *sobek.Runtime, value Option[string]) sobek.Value {
@@ -57,30 +50,61 @@ func statementValues(arguments []sobek.Value) ([]Option[string], error) {
 	return values, nil
 }
 
-// readRows reads a script's array of row objects.
-func readRows(value sobek.Value) ([]Row, error) {
+// arrayElements reads a script array's elements. What names them in the error for a value that is not an array.
+func arrayElements(value sobek.Value, what string) ([]sobek.Value, error) {
 	array, ok := value.(*sobek.Object)
 	if !ok || array.ClassName() != "Array" {
-		return nil, errors.New("rows must be an array")
+		return nil, errors.Errorf("%s must be an array", what)
 	}
 	length := array.Get("length").ToInteger()
-	rows := make([]Row, 0, length)
+	elements := make([]sobek.Value, 0, length)
 	for index := range length {
-		object, isObject := array.Get(strconv.FormatInt(index, 10)).(*sobek.Object)
-		if !isObject || object.ClassName() != "Object" {
-			return nil, errors.New("each row must be an object")
-		}
-		row := Row{}
-		for _, label := range object.Keys() {
-			text, err := sqlText(object.Get(label))
-			if err != nil {
-				return nil, errors.Wrapf(err, "row field %q", label)
-			}
-			row[label] = text
+		elements = append(elements, array.Get(strconv.FormatInt(index, 10)))
+	}
+	return elements, nil
+}
+
+// readValues reads a script's array of statement values.
+func readValues(value sobek.Value) ([]Option[string], error) {
+	elements, err := arrayElements(value, "values")
+	if err != nil {
+		return nil, err
+	}
+	return statementValues(elements)
+}
+
+// readRows reads a script's array of row objects.
+func readRows(value sobek.Value) ([]Row, error) {
+	elements, err := arrayElements(value, "rows")
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]Row, 0, len(elements))
+	for _, element := range elements {
+		row, err := readRow(element)
+		if err != nil {
+			return nil, err
 		}
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+// readRow reads a script's row object.
+func readRow(value sobek.Value) (Row, error) {
+	object, isObject := value.(*sobek.Object)
+	if !isObject || object.ClassName() != "Object" {
+		return nil, errors.New("each row must be an object")
+	}
+	row := Row{}
+	for _, label := range object.Keys() {
+		text, err := sqlText(object.Get(label))
+		if err != nil {
+			return nil, errors.Wrapf(err, "row field %q", label)
+		}
+		row[label] = text
+	}
+	return row, nil
 }
 
 // sqlText is a script value as MySQL's text protocol sends it, with null as NULL.

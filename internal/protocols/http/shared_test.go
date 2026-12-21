@@ -17,7 +17,6 @@ import (
 	httpprotocol "github.com/block/spectre/internal/protocols/http"
 	"github.com/block/spectre/internal/protocols/http/script"
 	"github.com/block/spectre/internal/proxy"
-	"github.com/block/spectre/internal/schema"
 	"github.com/block/spectre/internal/spool"
 	"github.com/block/spectre/internal/state"
 )
@@ -68,15 +67,14 @@ func (s *shared) runtime(nodes Option[[]state.KindNode]) protocols.Runtime {
 		Schema:  s.Engine.Schema(),
 		Scripts: s.Engine.Scripts(),
 		Ingress: Some(protocols.Side{
-			Reference:      s.Engine.IngressReference(script.Protocol),
-			Candidate:      s.Engine.IngressCandidate(script.Protocol),
-			Bypassed:       s.Engine.Bypassed(model.Ingress, script.Protocol),
-			Candidates:     s.IngressCandidates,
-			Quarantiner:    s.IngressCandidates,
-			Health:         health.New(http.NotFoundHandler()),
-			Nodes:          nodes,
-			Spools:         s.Spools,
-			SourceResponse: func(model.Route) Option[schema.TypeRef] { return None[schema.TypeRef]() },
+			Reference:   s.Engine.IngressReference(script.Protocol),
+			Candidate:   s.Engine.IngressCandidate(script.Protocol),
+			Bypassed:    s.Engine.Bypassed(model.Ingress, script.Protocol),
+			Candidates:  s.IngressCandidates,
+			Quarantiner: s.IngressCandidates,
+			Health:      health.New(http.NotFoundHandler()),
+			Nodes:       nodes,
+			Spools:      s.Spools,
 		}),
 		Egress: Some(protocols.Side{
 			Reference:   s.Engine.EgressReference(script.Protocol),
@@ -86,9 +84,6 @@ func (s *shared) runtime(nodes Option[[]state.KindNode]) protocols.Runtime {
 			Quarantiner: s.EgressCandidates,
 			Health:      health.New(http.NotFoundHandler()),
 			Spools:      s.Spools,
-			SourceResponse: func(route model.Route) Option[schema.TypeRef] {
-				return s.Engine.EgressSourceResponse(script.Protocol, route)
-			},
 		}),
 	}
 }

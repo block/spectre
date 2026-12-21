@@ -11,6 +11,7 @@ import (
 	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/engine"
+	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/http/message"
 	"github.com/block/spectre/internal/protocols/http/script"
 	"github.com/block/spectre/internal/schema"
@@ -129,7 +130,7 @@ func TestDecodesConnectGetResponses(t *testing.T) {
 	assert.Equal(t, None[string](), plan.Ignored())
 
 	assert.Equal(t, decoded{status: Some("200"), message: typed("test.v1.Response", responseValue(map[string]any{"stable": "same"}))},
-		describe(t, plan.Decode(t.Context(), connectResponse(`{"stable":"same"}`))))
+		describe(t, plan.Decode(t.Context(), model.Reference, connectResponse(`{"stable":"same"}`))))
 }
 
 func TestDecodesResponseStatus(t *testing.T) {
@@ -275,7 +276,7 @@ func TestDecodeFailuresOmitPayloadValues(t *testing.T) {
 			if test.contentType != "" {
 				header.Set("Content-Type", test.contentType)
 			}
-			content := decoder.Responses(test.method, test.path, "", header).Decode(t.Context(), test.response)
+			content := decoder.Responses(test.method, test.path, "", header).Decode(t.Context(), model.Reference, test.response)
 			assert.Equal(t, test.expected, describe(t, content))
 		})
 	}
@@ -320,17 +321,16 @@ func TestRulesSelectEachResponse(t *testing.T) {
 		contentType string
 		response    message.Response
 		expected    decoded
-		rule        string
+		normalises  bool
 	}{
 		"StatusRule": {
 			method: http.MethodGet, path: "/v1/forecast", response: httpResponse(http.StatusInternalServerError, "text/html", "<html></html>"),
-			expected: decoded{status: Some("500"), message: Some(typedValue{declared: "string", value: "<html></html>"})},
-			rule:     `http("/").status(500)`,
+			expected:   decoded{status: Some("500"), message: Some(typedValue{declared: "string", value: "<html></html>"})},
+			normalises: true,
 		},
 		"RouteRule": {
 			method: http.MethodGet, path: "/v1/forecast", response: httpResponse(http.StatusOK, "application/json", body),
 			expected: decoded{status: Some("200"), message: forecast},
-			rule:     `http("GET /v1/forecast")`,
 		},
 		"HeaderIgnores": {
 			method: http.MethodGet, path: "/v1/forecast", response: withHeader(httpResponse(http.StatusOK, "application/json", body), "X-Skip", "yes"),
@@ -339,7 +339,6 @@ func TestRulesSelectEachResponse(t *testing.T) {
 		"HeaderDiffers": {
 			method: http.MethodGet, path: "/v1/forecast", response: withHeader(httpResponse(http.StatusOK, "application/json", body), "X-Skip", "no"),
 			expected: decoded{status: Some("200"), message: forecast},
-			rule:     `http("GET /v1/forecast")`,
 		},
 		"FunctionsIgnore": {
 			method: http.MethodGet, path: "/v2/forecast", response: httpResponse(http.StatusServiceUnavailable, "text/plain", "down"),
@@ -348,13 +347,12 @@ func TestRulesSelectEachResponse(t *testing.T) {
 		"FunctionsReject": {
 			method: http.MethodGet, path: "/v2/forecast", response: httpResponse(http.StatusOK, "application/json", body),
 			expected: decoded{status: Some("200"), message: forecast},
-			rule:     `http("GET /v2/forecast")`,
 		},
 		"AnyMethod": {
 			method: http.MethodPost, path: "/test.v1.Service/Get", contentType: "application/json",
-			response: httpResponse(http.StatusInternalServerError, "text/html", "<html></html>"),
-			expected: decoded{status: Some("500"), message: Some(typedValue{declared: "string", value: "<html></html>"})},
-			rule:     `http("/").status(500)`,
+			response:   httpResponse(http.StatusInternalServerError, "text/html", "<html></html>"),
+			expected:   decoded{status: Some("500"), message: Some(typedValue{declared: "string", value: "<html></html>"})},
+			normalises: true,
 		},
 		"NoRuleSelects": {
 			method: http.MethodPost, path: "/test.v1.Service/Get", contentType: "application/json",
@@ -367,13 +365,12 @@ func TestRulesSelectEachResponse(t *testing.T) {
 		},
 		"EmptyText": {
 			method: http.MethodHead, path: "/v1/forecast", response: httpResponse(http.StatusInternalServerError, "text/html", ""),
-			expected: decoded{status: Some("500")},
-			rule:     `http("/").status(500)`,
+			expected:   decoded{status: Some("500")},
+			normalises: true,
 		},
 		"TextNotUTF8": {
 			method: http.MethodGet, path: "/v1/forecast", response: httpResponse(http.StatusInternalServerError, "text/html", "\xff"),
 			expected: decoded{status: Some("500"), failure: "Text body is not UTF-8"},
-			rule:     `http("/").status(500)`,
 		},
 		"Unknown": {
 			method: http.MethodGet, path: "/v3/forecast", response: httpResponse(http.StatusOK, "application/json", `{"any":[1,"two"]}`),
@@ -381,13 +378,11 @@ func TestRulesSelectEachResponse(t *testing.T) {
 				declared: "unknown",
 				value:    map[string]any{"any": []any{1.0, "two"}},
 			})},
-			rule: `http("GET /v3/forecast")`,
 		},
 		"UnknownProtobuf": {
 			method: http.MethodPost, path: "/test.v1.Service/Find", contentType: "application/x-protobuf",
 			response: protobufResponse(responseProto("first", "", nil)),
 			expected: decoded{status: Some("200"), failure: "protobuf responses cannot be decoded as unknown"},
-			rule:     `http("POST /test.v1.Service/Find")`,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -398,10 +393,10 @@ func TestRulesSelectEachResponse(t *testing.T) {
 			plan := decoder.Responses(test.method, test.path, "", header)
 			assert.Equal(t, None[string](), plan.Ignored())
 
-			content := plan.Decode(t.Context(), test.response)
+			content := plan.Decode(t.Context(), model.Reference, test.response)
 
 			assert.Equal(t, test.expected, describe(t, content))
-			assert.Equal(t, test.rule != "", content.Normalise.Ok())
+			assert.Equal(t, test.normalises, content.Normalise.Ok())
 		})
 	}
 }
@@ -455,15 +450,15 @@ func TestDecodesDigestedResponses(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			content := decoder.Responses(test.method, test.path, "", http.Header{}).Decode(t.Context(), test.response)
+			content := decoder.Responses(test.method, test.path, "", http.Header{}).Decode(t.Context(), model.Reference, test.response)
 
 			assert.Equal(t, test.expected, describe(t, content))
 		})
 	}
 	assert.True(t, decoder.Responses(http.MethodGet, "/download", "", http.Header{}).Digests())
 	assert.False(t, decoder.Responses(http.MethodGet, "/text", "", http.Header{}).Digests())
-	assert.False(t, decoder.Responses(http.MethodGet, "/download", "", http.Header{}).Select(t.Context(), http.StatusOK, http.Header{}).ReadsBody())
-	assert.True(t, decoder.Responses(http.MethodGet, "/text", "", http.Header{}).Select(t.Context(), http.StatusOK, http.Header{}).ReadsBody())
+	assert.False(t, decoder.Responses(http.MethodGet, "/download", "", http.Header{}).Select(t.Context(), model.Reference, http.StatusOK, http.Header{}).ReadsBody())
+	assert.True(t, decoder.Responses(http.MethodGet, "/text", "", http.Header{}).Select(t.Context(), model.Reference, http.StatusOK, http.Header{}).ReadsBody())
 }
 
 func TestRulesDecodeUnionResponses(t *testing.T) {
@@ -500,7 +495,7 @@ func TestRulesDecodeUnionResponses(t *testing.T) {
 			if test.contentType != "" {
 				header.Set("Content-Type", test.contentType)
 			}
-			content := decoder.Responses(test.method, test.path, "", header).Decode(t.Context(), test.response)
+			content := decoder.Responses(test.method, test.path, "", header).Decode(t.Context(), model.Reference, test.response)
 
 			assert.Equal(t, test.expected, describe(t, content))
 		})
@@ -538,7 +533,7 @@ func TestRulesNormaliseResponses(t *testing.T) {
 		},
 		"NormaliserNeedsHTTPStatus": {
 			method: http.MethodPost, path: "/test.v1.Service/Find", contentType: "application/grpc",
-			response: grpcResponse(t, nil, false), failure: `rule http("POST /test.v1.Service/Find") needs an HTTP status`,
+			response: grpcResponse(t, nil, false), failure: `status "grpc-status 0" is not an HTTP status`,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -546,7 +541,7 @@ func TestRulesNormaliseResponses(t *testing.T) {
 			if test.contentType != "" {
 				header.Set("Content-Type", test.contentType)
 			}
-			content := decoder.Responses(test.method, test.path, "", header).Decode(t.Context(), test.response)
+			content := decoder.Responses(test.method, test.path, "", header).Decode(t.Context(), model.Reference, test.response)
 			normalise, ok := content.Normalise.Get()
 			assert.True(t, ok)
 
@@ -563,15 +558,111 @@ func TestRulesNormaliseResponses(t *testing.T) {
 	}
 }
 
-func TestRulesWithoutNormalisersKeepResponses(t *testing.T) {
-	decoder := newDecoder(t, `spectre.ingress.http("GET /plain").match<spectre.Text>();`)
+func TestMapRulesApplyToEachSideBeforeTheDecidingRule(t *testing.T) {
+	decoder := newDecoder(t, `
+		spectre.ingress.http("GET /mapped").map<spectre.Text, spectre.Text>(({ status, body }, side) => ({ status, body: side + ":" + body }));
+		spectre.ingress.http("GET /mapped").match<spectre.Text>(({ status, body }) => ({ status, body: body + "!" }));
+	`)
+	for name, side := range map[string]model.Side{"Reference": model.Reference, "Candidate": model.Candidate} {
+		t.Run(name, func(t *testing.T) {
+			content := decoder.Responses(http.MethodGet, "/mapped", "", http.Header{}).Decode(t.Context(), side, httpResponse(http.StatusOK, "text/plain", "same"))
+			status, normalised, err := content.Normalise.MustGet()(t.Context())
 
-	content := decoder.Responses(http.MethodGet, "/plain", "", http.Header{}).Decode(t.Context(), httpResponse(http.StatusCreated, "text/plain", "same"))
-	status, normalised, err := content.Normalise.MustGet()(t.Context())
+			assert.NoError(t, err)
+			assert.False(t, content.Compare.Ok())
+			assert.Equal(t, Some("200"), status)
+			assert.Equal(t, Some(typedValue{declared: "string", value: string(side) + ":same!"}), typedValues(t, normalised))
+		})
+	}
+}
+
+func TestMappedStatusSelectsLaterRules(t *testing.T) {
+	for name, test := range map[string]struct {
+		mapping  string
+		deciding string
+		status   int
+		ignored  bool
+		compared bool
+	}{
+		"SelectsIgnore":         {mapping: "({ body }) => ({ status: 200, body })", deciding: "status(200).ignore()", status: 201, ignored: true},
+		"RejectsOriginalStatus": {mapping: "({ body }) => ({ status: 201, body })", deciding: "status(200).ignore()", status: 200},
+		"SelectsCompare":        {mapping: "({ body }) => ({ status: 200, body })", deciding: "status(200).compare<spectre.Text>(() => true)", status: 201, compared: true},
+		"RemovedStatus":         {mapping: "({ body }) => ({ body })", deciding: "status(() => true).ignore()", status: 200},
+	} {
+		t.Run(name, func(t *testing.T) {
+			decoder := newDecoder(t, `
+				spectre.ingress.http("GET /mapped").map<spectre.Text, spectre.Text>(`+test.mapping+`);
+				spectre.ingress.http("GET /mapped").`+test.deciding+`;
+				spectre.ingress.http("GET /mapped").match<spectre.Text>();
+			`)
+			content := decoder.Responses(http.MethodGet, "/mapped", "", http.Header{}).Decode(t.Context(), model.Reference, httpResponse(test.status, "text/plain", "same"))
+			assert.Equal(t, struct{ Ignored, Compared, Failed bool }{test.ignored, test.compared, false},
+				struct{ Ignored, Compared, Failed bool }{content.Ignored.Ok(), content.Compare.Ok(), content.Failure.Ok()})
+		})
+	}
+}
+
+func TestIgnoringAfterMapCannotHideMappingFailure(t *testing.T) {
+	decoder := newDecoder(t, `
+		spectre.ingress.http("GET /mapped").map<spectre.Text, spectre.Text>(() => { throw new Error("mapping failed"); });
+		spectre.ingress.http("GET /mapped").ignore();
+	`)
+	content := decoder.Responses(http.MethodGet, "/mapped", "", http.Header{}).Decode(t.Context(), model.Reference, httpResponse(http.StatusOK, "text/plain", "same"))
+	assert.False(t, content.Ignored.Ok())
+	_, _, err := content.Normalise.MustGet()(t.Context())
+	assert.EqualError(t, err, "map function threw an exception")
+}
+
+func TestCompareRulesCheckBothResponses(t *testing.T) {
+	decoder := newDecoder(t, `spectre.ingress.http("GET /checked").compare<spectre.Text>((reference, candidate) => reference.body?.length === candidate.body?.length);`)
+	plan := decoder.Responses(http.MethodGet, "/checked", "", http.Header{})
+	reference := plan.Decode(t.Context(), model.Reference, httpResponse(http.StatusOK, "text/plain", "one"))
+	for name, test := range map[string]struct {
+		candidate string
+		equal     bool
+	}{
+		"SameLength":      {candidate: "two", equal: true},
+		"DifferentLength": {candidate: "three", equal: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := plan.Decode(t.Context(), model.Candidate, httpResponse(http.StatusOK, "text/plain", test.candidate))
+
+			equal, err := reference.Compare.MustGet()(t.Context(), reference, candidate)
+
+			assert.NoError(t, err)
+			assert.Equal(t, test.equal, equal)
+		})
+	}
+}
+
+func TestCompareRulesCheckMappedResponsesWithoutStatus(t *testing.T) {
+	decoder := newDecoder(t, `
+		spectre.ingress.http("GET /checked").map<spectre.Text, spectre.Text>(({ body }) => ({ body }));
+		spectre.ingress.http("GET /checked").compare<spectre.Text>((reference, candidate) => reference.status === undefined && reference.body === candidate.body);
+	`)
+	plan := decoder.Responses(http.MethodGet, "/checked", "", http.Header{})
+	normalised := func(side model.Side, status int) engine.Content {
+		content := plan.Decode(t.Context(), side, httpResponse(status, "text/plain", "same"))
+		var err error
+		content.Status, content.Message, err = content.Normalise.MustGet()(t.Context())
+		assert.NoError(t, err)
+		return content
+	}
+	reference, candidate := normalised(model.Reference, http.StatusOK), normalised(model.Candidate, http.StatusCreated)
+
+	equal, err := reference.Compare.MustGet()(t.Context(), reference, candidate)
 
 	assert.NoError(t, err)
-	assert.Equal(t, Some("201"), status)
-	assert.Equal(t, content.Message, normalised)
+	assert.True(t, equal)
+}
+
+func TestRulesWithoutNormalisersLeaveResponses(t *testing.T) {
+	decoder := newDecoder(t, `spectre.ingress.http("GET /plain").match<spectre.Text>();`)
+
+	content := decoder.Responses(http.MethodGet, "/plain", "", http.Header{}).Decode(t.Context(), model.Reference, httpResponse(http.StatusCreated, "text/plain", "same"))
+
+	assert.False(t, content.Normalise.Ok())
+	assert.Equal(t, Some("201"), content.Status)
 }
 
 func TestRequestHeaderRulesIgnoreRequestsUpFront(t *testing.T) {
@@ -594,7 +685,7 @@ func TestRequestHeaderRulesIgnoreRequestsUpFront(t *testing.T) {
 			assert.Equal(t, test.expected, decoder.Responses(http.MethodGet, test.path, "", header).Ignored())
 		})
 	}
-	content := decoder.Responses(http.MethodGet, "/v2/forecast", "", http.Header{"X-Synthetic": {"true"}}).Decode(t.Context(), httpResponse(http.StatusOK, "text/plain", "ok"))
+	content := decoder.Responses(http.MethodGet, "/v2/forecast", "", http.Header{"X-Synthetic": {"true"}}).Decode(t.Context(), model.Reference, httpResponse(http.StatusOK, "text/plain", "ok"))
 	assert.Equal(t, decoded{status: Some("200"), ignored: Some(`rule http("GET /v2/forecast").requestHeader("X-Synthetic", <function>) ignores the response`)}, describe(t, content))
 }
 
@@ -705,7 +796,7 @@ func assertDecodes(t *testing.T, decoder *message.Decoder, method, path, content
 	if contentType != "" {
 		header.Set("Content-Type", contentType)
 	}
-	content := decoder.Responses(method, path, "", header).Decode(t.Context(), response)
+	content := decoder.Responses(method, path, "", header).Decode(t.Context(), model.Reference, response)
 	actual := describe(t, content)
 	if err, failed := content.Failure.Get(); failed && expected.failure != "" {
 		assert.Contains(t, err.Error(), expected.failure)

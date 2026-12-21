@@ -39,11 +39,11 @@ func New(config Config, handle script.Handle, runtime protocols.Runtime, socket 
 		return nil, err
 	}
 	declared := handle.Declared(runtime.Scripts.Program())
-	if err := checkMappings(runtime.Schema, declared); err != nil {
+	declaredRules := newRules(declared)
+	if err := checkTypes(runtime.Schema, declaredRules.types()); err != nil {
 		return nil, err
 	}
-	mapper := newMapper(runtime.Scripts, handle, runtime.Schema)
-	declaredRules := newRules(declared)
+	mapper := newMapper(runtime.Scripts, handle, runtime.Schema, declaredRules)
 	shadowed := newRuns(mapper, ingress, config.RunTimeout, config.RunQueue)
 	return &Server{
 		socket: socket.Name,
@@ -81,27 +81,11 @@ func checkSide(side protocols.Side) error {
 	return nil
 }
 
-// checkMappings fails startup for a mapping whose types the schema lacks.
-func checkMappings(loaded *schema.Schema, declared script.Declarations) error {
-	mappings := []Option[script.Mapping]{}
-	for _, handled := range declared.Handled {
-		mappings = append(mappings, handled.Payload.Map)
-		if result, ok := handled.Result.Get(); ok {
-			mappings = append(mappings, result.Map)
-		}
-	}
-	for _, event := range declared.Triggered {
-		mappings = append(mappings, event.Payload.Map)
-	}
-	for _, declaredMapping := range mappings {
-		mapping, ok := declaredMapping.Get()
-		if !ok {
-			continue
-		}
-		for _, typeName := range []schema.TypeRef{mapping.From, mapping.To} {
-			if _, err := loaded.Type(typeName); err != nil {
-				return errors.Wrap(err, "resolve event mapping")
-			}
+// checkTypes fails startup for a rule whose types the schema lacks.
+func checkTypes(loaded *schema.Schema, named []schema.TypeRef) error {
+	for _, typeName := range named {
+		if _, err := loaded.Type(typeName); err != nil {
+			return errors.Wrap(err, "resolve event rule type")
 		}
 	}
 	return nil

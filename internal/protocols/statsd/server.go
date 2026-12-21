@@ -39,7 +39,7 @@ func (s *server) Serve(ctx context.Context, listeners protocols.Listeners) error
 	candidate, hasCandidate := listeners.Datagrams[protocols.CandidateListener(s.socket.Name)]
 	observers := map[model.Side]func([]byte){model.Reference: unobserved, model.Candidate: unobserved}
 	comparing := None[*comparator]()
-	if hasReference && hasCandidate && s.resolver.declared() {
+	if hasReference && hasCandidate && s.resolver.hasRules() {
 		compare, err := newComparator(ctx, s.config, s.resolver, s.quarantiner, s.quarantines)
 		if err != nil {
 			return err

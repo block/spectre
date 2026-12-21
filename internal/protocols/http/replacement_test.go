@@ -49,16 +49,36 @@ func TestAnswersReplacingRequestFromSourceReference(t *testing.T) {
 	assert.NoError(t, proto.Unmarshal([]byte(candidate.Body), answer))
 	assert.Equal(t, "Bob", answer.GetUser().GetName())
 	assert.Equal(t, int32(1), calls.Load())
-	type answerRecord struct {
-		Event  string `json:"event"`
-		Route  string `json:"route"`
-		Source string `json:"source"`
-	}
-	assert.Equal(t, []answerRecord{{Event: "correlation", Route: "POST " + usersHost + getUser, Source: "POST " + usersHost + listUsers}},
-		logRecords[answerRecord](t, harness.Logs, "Candidate request was answered from a reference response"))
-	// The source reference was not claimed, so a candidate request to the source still pairs with it.
+	// The claimed source reference answers nothing else, so a candidate request to the source finds none.
 	source := sendProto(t, harness.Candidate.Addr().String(), listUsers, &samplepb.ListUsersRequest{Ids: []string{"bob"}})
-	assert.Equal(t, reference.Body, source.Body)
+	assert.Equal(t, http.StatusBadGateway, source.Status)
+}
+
+func TestChecksClaimedSourceWithCompareRule(t *testing.T) {
+	upstream := newUpstream(t, func(writer http.ResponseWriter, _ *http.Request) {
+		body, err := proto.Marshal(&samplepb.ListUsersResponse{Users: []*samplepb.User{{Id: "bob", Name: "Bob"}}, TotalCount: 1})
+		assert.NoError(t, err)
+		writer.Header().Set("Content-Type", "application/x-protobuf")
+		_, _ = writer.Write(body)
+	})
+	harness := newUsersHarness(t, upstream, `
+spectre.egress.http("POST `+usersHost+listUsers+`").compare<ListUsersRequest>(
+  (reference, candidate) => candidate.ids.every((id) => reference.ids.includes(id)),
+);
+spectre.egress.http("POST `+usersHost+getUser+`")
+  .replaces<ListUsersRequest, ListUsersResponse>("POST `+usersHost+listUsers+`")
+  .using<GetUserRequest, GetUserResponse>((request, claims) => {
+    const reference = claims[0]({ ids: ["unrelated"] });
+    return { user: reference.users[0] };
+  });
+`)
+	harness.Start(t)
+
+	sendProto(t, harness.Reference.Addr().String(), listUsers, &samplepb.ListUsersRequest{Ids: []string{"bob"}})
+	candidate := sendProto(t, harness.Candidate.Addr().String(), getUser, &samplepb.GetUserRequest{Id: "bob"})
+
+	assert.Equal(t, http.StatusBadGateway, candidate.Status)
+	assert.Contains(t, harness.QuarantineReason(t), "request differences: ~ $")
 }
 
 func TestQuarantinesUnanswerableReplacingRequest(t *testing.T) {
@@ -72,7 +92,7 @@ func TestQuarantinesUnanswerableReplacingRequest(t *testing.T) {
 	candidate := sendProto(t, harness.Candidate.Addr().String(), getUser, &samplepb.GetUserRequest{Id: "bob"})
 
 	assert.Equal(t, http.StatusBadGateway, candidate.Status)
-	assert.Contains(t, harness.QuarantineReason(t), "decode source reference response: response has status 503")
+	assert.Contains(t, harness.QuarantineReason(t), "decode the reference response to POST "+usersHost+listUsers+": response has status 503")
 }
 
 func TestQuarantinesReplacingRequestWhenDecodedSourceExceedsBudget(t *testing.T) {
@@ -98,6 +118,20 @@ func TestQuarantinesReplacingRequestWhenDecodedSourceExceedsBudget(t *testing.T)
 // newReplacingHarness answers GetUser from ListUsers references.
 func newReplacingHarness(t *testing.T, upstream string) *harness {
 	t.Helper()
+	return newUsersHarness(t, upstream, `
+spectre.egress.http("POST `+usersHost+listUsers+`").match<ListUsersRequest>();
+spectre.egress.http("POST `+usersHost+getUser+`")
+  .replaces<ListUsersRequest, ListUsersResponse>("POST `+usersHost+listUsers+`")
+  .using<GetUserRequest, GetUserResponse>((request, claims) => {
+    const reference = claims[0]({ ids: [request.id] });
+    return { user: reference.users.find((user) => user.id === request.id) };
+  });
+`)
+}
+
+// newUsersHarness declares the egress rules in script for the users dependency.
+func newUsersHarness(t *testing.T, upstream, declarations string) *harness {
+	t.Helper()
 	harness := newHarness(t, upstream)
 	harness.Config.Destinations = map[string]string{usersHost: upstream}
 	schemaDir, descriptorsDir := writeDescriptorSet(t, &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{
@@ -111,14 +145,7 @@ func newReplacingHarness(t *testing.T, upstream string) *harness {
 	assert.NoError(t, os.WriteFile(filepath.Join(scripts, "users.ts"), []byte(`
 import * as spectre from "spectre";
 import type { GetUserRequest, GetUserResponse, ListUsersRequest, ListUsersResponse } from "spectre.sample.v1";
-spectre.egress.http("POST `+usersHost+listUsers+`").match<ListUsersRequest>();
-spectre.egress.http("POST `+usersHost+getUser+`")
-  .replaces<ListUsersRequest, ListUsersResponse>("POST `+usersHost+listUsers+`")
-  .using<GetUserRequest, GetUserResponse>(
-    (request) => ({ ids: [request.id] }),
-    (request, reference) => ({ user: reference.users.find((user) => user.id === request.id) }),
-  );
-`), 0o600))
+`+declarations), 0o600))
 	harness.Engine.Comparison.ScriptsDir = scripts
 	return harness
 }

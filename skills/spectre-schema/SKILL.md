@@ -15,7 +15,10 @@ Keep it out of `spectre/schema/`, which cannot redeclare the module.
 - Skip a route that cannot be compared with `ingress.http("<METHOD> /<path>").ignore()`.
   Ignored routes never quarantine the candidate. Ask the user whether to ignore
   the health check, such as `GET /_status`.
-- Rules apply in order, and the first that selects a response decides. Narrow a
+- Rules apply in order. A `.map<R, C>(mapping)` rule passes its result on, and the
+  first other rule that selects a response decides. Use
+  `.compare<T>((reference, candidate) => boolean)` when equivalent responses need
+  not be equal. Narrow a
   rule by request header with `.requestHeader("X-Synthetic", "true")`, by status
   with `.status(500)` or `.status((status) => status >= 500)`, and by response
   header with `.responseHeader("Content-Type", (type) => type?.startsWith("text/html") ?? false)`.
@@ -26,12 +29,16 @@ Keep it out of `spectre/schema/`, which cannot redeclare the module.
   `ingress.http("/").status(500).match<Text>(({ status }) => ({ status }))` first.
 - Type each dependency call with `egress.http("<METHOD> <host>/<path>").match<Request>()`,
   so egress can pair the candidate's call with the reference's. Keep one script
-  per dependency.
+  per dependency. Egress rules apply in declaration order, and a call no rule
+  decides pairs by its exact path, query, and body. `match` takes an optional
+  function that normalises the request, `map<R, C>` changes it before later
+  rules, `compare<Request>((reference, candidate) => boolean)` pairs by route
+  alone and checks the two, and `ignore()` leaves the reference's call unpaired.
 - When the candidate reads, from one read-only endpoint, data that the reference
   read from another, declare that the call replaces the reference's with
-  `egress.http(pattern).replaces<SourceRequest, SourceResponse>(source).using<Request, Response>(request, response)`.
-  `request` maps the candidate's request to the source request it pairs with, and
-  `response` builds the answer from the reference's source response.
+  `egress.http(pattern).replaces<SourceRequest, SourceResponse>(source).using<Request, Response>((request, claims) => response)`.
+  Each claim takes a source request, waits for the reference's equivalent call,
+  and returns its response.
 - When the candidate may legitimately skip a call the reference makes, such as
   one whose data it already has, mark the endpoint
   `egress.http(pattern).optional().match<Request>()`. A reference call no

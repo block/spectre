@@ -81,7 +81,6 @@ func newKafka(protocol model.Protocol, payloads string) kafka {
 				must(object.Set("handle", func(call sobek.FunctionCall) sobek.Value {
 					typeName := schema.TypeRef(call.Argument(0).String())
 					handler, _ := sobek.AssertFunction(call.Argument(1))
-					scope.DeclareEndpoint(javascript.NewEndpoint(model.Ingress, protocol, name, typeName, false))
 					declared.topics = append(declared.topics, name)
 					declared.types = append(declared.types, typeName)
 					instance.handlers = append(instance.handlers, handler)
@@ -99,8 +98,8 @@ func newKafka(protocol model.Protocol, payloads string) kafka {
 			}
 			return javascript.Members[kafkaDeclared, *kafkaInstance]{
 				Ingress: Some(runtime.ToValue(topic)),
-				Declared: func() kafkaDeclared {
-					return *declared
+				Declared: func() (kafkaDeclared, error) {
+					return *declared, nil
 				},
 				Instance: instance,
 			}, nil
@@ -132,7 +131,6 @@ func TestBindingDeclaresAndInstantiates(t *testing.T) {
 		bodies:    []string{"spectre.Text", "unknown", "test.v1.User"},
 		describes: []int{0},
 	}, broker.handle.Declared(program))
-	assert.Equal(t, []endpoint{{"kafka", "orders", "test.v1.User"}}, endpoints(program, model.Ingress))
 	_, err = program.Schema().Type("spectre.kafka.Record")
 	assert.NoError(t, err)
 
@@ -197,12 +195,6 @@ func TestBindingTypeChecksScripts(t *testing.T) {
 			body:     `spectre.ingress.kafka("orders").handle<unknown>((message) => message);`,
 			message:  "error TS",
 		},
-		"DuplicateEndpoint": {
-			bindings: []javascript.Binding{broker.binding},
-			body: `spectre.ingress.kafka("orders").handle<v1.User>((message) => message);
-				spectre.ingress.kafka("orders").handle<v1.User>((message) => message);`,
-			message: `duplicate endpoint "orders"`,
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := kafkaProgram(t, test.bindings, test.body)
@@ -264,7 +256,7 @@ func TestReEvaluationMustReproduceBindingDeclarations(t *testing.T) {
 		"unstable", "", "", nil,
 		func(*javascript.Scope) (javascript.Members[int, struct{}], error) {
 			runs++
-			return javascript.Members[int, struct{}]{Declared: func() int { return runs }}, nil
+			return javascript.Members[int, struct{}]{Declared: func() (int, error) { return runs, nil }}, nil
 		},
 	)
 	program, err := kafkaProgram(t, []javascript.Binding{binding}, ``)
@@ -326,7 +318,7 @@ func newTimed() (javascript.Binding, javascript.Handle[struct{}, *timedInstance]
 			}))
 			return javascript.Members[struct{}, *timedInstance]{
 				Ingress:  Some[sobek.Value](object),
-				Declared: func() struct{} { return struct{}{} },
+				Declared: func() (struct{}, error) { return struct{}{}, nil },
 				Instance: instance,
 			}, nil
 		},

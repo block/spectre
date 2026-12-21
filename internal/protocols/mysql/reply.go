@@ -25,18 +25,33 @@ type savedReply struct {
 	reply normaliser.Reply
 	// transaction is the reference transaction the reply names, if it is the first unit of one.
 	transaction Option[transactionID]
-	budget      *proxy.Budget
-	size        int
-	release     sync.Once
+	// statement is the reference's statement, which compare rules check the candidate's against.
+	statement Option[normaliser.Statement]
+	budget    *proxy.Budget
+	size      int
+	release   sync.Once
 }
 
 // reserveReply claims a reply's memory from budget, and reports whether it fits.
-func reserveReply(budget *proxy.Budget, reply normaliser.Reply) (*savedReply, bool) {
-	size := replySize(reply)
+func reserveReply(budget *proxy.Budget, reply normaliser.Reply, statement Option[normaliser.Statement]) (*savedReply, bool) {
+	size := replySize(reply) + statementSize(statement)
 	if !budget.Reserve(size) {
 		return nil, false
 	}
-	return &savedReply{reply: reply, budget: budget, size: size}, true
+	return &savedReply{reply: reply, statement: statement, budget: budget, size: size}, true
+}
+
+// statementSize estimates the memory a saved statement holds.
+func statementSize(statement Option[normaliser.Statement]) int {
+	saved, ok := statement.Get()
+	if !ok {
+		return 0
+	}
+	size := replyBytes + len(saved.Database) + 2*len(saved.Query.SQL)
+	for _, value := range saved.Values {
+		size += valueBytes + len(value.Default(""))
+	}
+	return size
 }
 
 // name records the reference transaction that the reply is the first unit of, if any.
@@ -49,9 +64,9 @@ func (s *savedReply) names() Option[transactionID] {
 	return s.transaction
 }
 
-// value is the saved reply.
-func (s *savedReply) value() normaliser.Reply { //nolint:ireturn // Replies are a sum type.
-	return s.reply
+// claimed is the saved reply, with the reference's statement if it is kept.
+func (s *savedReply) claimed() normaliser.Claimed {
+	return normaliser.Claimed{Reply: s.reply, Statement: s.statement}
 }
 
 // Release returns the reply's memory to the budget.

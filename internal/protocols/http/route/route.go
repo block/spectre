@@ -160,3 +160,10 @@ func (p *Pattern) Match(requestMethod, requestHost, requestPath string) (matched
 	_, _, matched = p.routes.Match(requestMethod, requestHost, requestPath)
 	return matched
 }
+
+// Capture reports whether a request matches the pattern, and returns its path wildcards;
+// requestPath must be escaped.
+func (p *Pattern) Capture(requestMethod, requestHost, requestPath string) (wildcards map[string]string, matched bool) {
+	_, wildcards, matched = p.routes.Match(requestMethod, requestHost, requestPath)
+	return wildcards, matched
+}

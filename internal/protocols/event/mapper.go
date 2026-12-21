@@ -8,67 +8,220 @@ import (
 
 	"github.com/block/spectre/internal/comparison"
 	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
+	"github.com/block/spectre/internal/engine"
+	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/event/script"
 	"github.com/block/spectre/internal/schema"
 )
 
-// mapper types event payloads and results, and runs the scripts' mapping functions.
+// ignoredResult explains why a run result is never compared.
+const ignoredResult = "the rule does not compare run results"
+
+// mapper resolves events and run results by the rules, and runs the rules' functions.
 type mapper struct {
 	scripts *comparison.Scripts
 	handle  script.Handle
 	schema  *schema.Schema
+	rules   eventRules
 }
 
-func newMapper(scripts *comparison.Scripts, handle script.Handle, loaded *schema.Schema) *mapper {
-	return &mapper{scripts: scripts, handle: handle, schema: loaded}
+func newMapper(scripts *comparison.Scripts, handle script.Handle, loaded *schema.Schema, declared eventRules) *mapper {
+	return &mapper{scripts: scripts, handle: handle, schema: loaded, rules: declared}
 }
 
-// typed checks a value as typeName, or leaves it untyped without one.
-func (m *mapper) typed(value schema.Value, typeName Option[schema.TypeRef]) (schema.Value, error) {
-	name, ok := typeName.Get()
-	if !ok {
-		return value, nil
+// run calls fn with a direction's rule functions in a fresh evaluator, which it skips when the
+// direction's rules call none.
+func (m *mapper) run(ctx context.Context, direction model.Direction, fn func(callbacks rules.Callbacks) error) error {
+	if !m.rules.scripted(direction) {
+		var none rules.Callbacks
+		return fn(none)
 	}
-	declared, err := m.schema.Type(name)
+	return errors.WithStack(m.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
+		callbacks := m.handle.Instance(evaluator)
+		if direction == model.Ingress {
+			return fn(callbacks.Ingress)
+		}
+		return fn(callbacks.Egress)
+	}))
+}
+
+// typed checks a value as typeName.
+func (m *mapper) typed(value schema.Value, typeName schema.TypeRef) (schema.Value, error) {
+	declared, err := m.schema.Type(typeName)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
 	checked, err := schema.As(declared, value)
-	return checked, errors.Wrapf(err, "decode %s", name)
+	return checked, errors.Wrapf(err, "decode %s", typeName)
 }
 
-// mapValue runs a mapping function in a fresh evaluator.
-func (m *mapper) mapValue(ctx context.Context, mapping script.Mapping, value schema.Value) (schema.Value, error) {
-	var mapped schema.Value
-	err := m.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
-		var mapErr error
-		mapped, mapErr = m.handle.Instance(evaluator).Map(mapping, value)
-		return errors.WithStack(mapErr)
+// typedAs checks a value as the type a rule was declared with, if it has one.
+func (m *mapper) typedAs(types []schema.TypeRef, value schema.Value) (schema.Value, error) {
+	if len(types) == 0 {
+		return value, nil
+	}
+	return m.typed(value, types[0])
+}
+
+// codec checks the values that functions take as the type read, and what they return as write.
+func (m *mapper) codec(read, write schema.TypeRef) rules.Codec[schema.Value] {
+	return rules.CheckedCodec(
+		func(payload schema.Value) (schema.Value, error) { return m.typed(payload, read) },
+		func(payload schema.Value) (schema.Value, error) { return m.typed(payload, write) },
+	)
+}
+
+// resolve applies the map rules that select a payload from side, and finds the rule that decides.
+func (m *mapper) resolve(callbacks rules.Callbacks, chosen selection, payload schema.Value) (rules.Resolved[script.Selector, schema.Value], error) {
+	selects := m.rules.selects(chosen)
+	execution := rules.Execution[script.Selector, schema.Value]{
+		Selects: func(selector script.Selector, _ schema.Value) (bool, error) { return selects(selector), nil },
+		Map: func(action rules.ActionMap, side model.Side, payload schema.Value) (schema.Value, error) {
+			read, write := action.Types[0], action.Types[1]
+			if side == model.Candidate {
+				read = write
+			}
+			return callbacks.Map(action.Callback, m.codec(read, write), side, payload)
+		},
+		Prepare: Some(func(action rules.Action, payload schema.Value) (schema.Value, error) {
+			return m.typedAs(actionTypes(action), payload)
+		}),
+		Normalise: Some(func(action rules.ActionMatch, payload schema.Value) (schema.Value, error) {
+			index, _ := action.Normalise.Get()
+			return callbacks.Normalise(index, m.codec(action.Types[0], action.Types[0]), payload)
+		}),
+	}
+	resolved, err := m.rules.plan(chosen.Direction).Execute(execution, chosen.Side, payload)
+	return resolved, errors.WithStack(err)
+}
+
+// pair says what the deciding rule of resolved makes of its payload.
+func pair(resolved rules.Resolved[script.Selector, schema.Value]) (pairing, error) {
+	paired := pairing{Action: resolved.Action(), Optional: resolved.Optional()}
+	switch paired.Action.(type) {
+	case rules.ActionMatch:
+		paired.Payload, paired.Identity = resolved.Payload, resolved.Identity
+		return paired, nil
+	case rules.ActionCompare:
+		paired.Payload, paired.Identity = resolved.Payload, schema.NewNull()
+		return paired, nil
+	case rules.ActionIgnore:
+		return paired, nil
+	case rules.ActionMap, rules.ActionCombine, rules.ActionSplit:
+	}
+	return pairing{}, errors.Errorf("event rule has an unexpected action %T", paired.Action)
+}
+
+// trigger is what the rules make of a trigger's payload from side.
+func (m *mapper) trigger(ctx context.Context, side model.Side, eventType string, payload schema.Value) (pairing, error) {
+	var paired pairing
+	err := m.run(ctx, model.Egress, func(callbacks rules.Callbacks) error {
+		resolved, err := m.resolve(callbacks, selection{Direction: model.Egress, Side: side, EventType: eventType}, payload)
+		if err != nil {
+			return err
+		}
+		paired, err = pair(resolved)
+		return err
 	})
-	return mapped, errors.WithStack(err)
+	return paired, err
 }
 
-// reference is a reference value in the candidate's terms, typed as it compares.
-func (m *mapper) reference(ctx context.Context, comparison script.Comparison, value schema.Value) (schema.Value, error) {
-	if mapping, maps := comparison.Map.Get(); maps {
-		return m.mapValue(ctx, mapping, value)
+// accepts reports whether a compare rule's function accepts the candidate's payload as the reference's.
+func (m *mapper) accepts(callbacks rules.Callbacks, action rules.ActionCompare, reference, candidate schema.Value) (bool, error) {
+	check, ok := action.Callback.Get()
+	if !ok || len(action.Types) == 0 {
+		return false, errors.New("compare rule has no function")
 	}
-	return m.typed(value, Some(comparison.Compared))
+	return errors.WithStack2(callbacks.Compare(check, m.codec(action.Types[0], action.Types[0]), reference, candidate))
 }
 
-// referenceResult is the reference's run result in the candidate's terms. Without a declared
-// comparison, it is JSON of any shape.
-func (m *mapper) referenceResult(ctx context.Context, comparison Option[script.Comparison], value schema.Value) (schema.Value, error) {
-	if declared, ok := comparison.Get(); ok {
-		return m.reference(ctx, declared, value)
-	}
-	return value, nil
+// acceptsTrigger reports whether a compare rule accepts the candidate's trigger as the reference's.
+func (m *mapper) acceptsTrigger(ctx context.Context, action rules.ActionCompare, reference, candidate schema.Value) (accepted bool, err error) {
+	err = m.run(ctx, model.Egress, func(callbacks rules.Callbacks) error {
+		accepted, err = m.accepts(callbacks, action, reference, candidate)
+		return err
+	})
+	return accepted, err
 }
 
-// candidateResult is the candidate's run result, typed as it compares.
-func (m *mapper) candidateResult(comparison Option[script.Comparison], value schema.Value) (schema.Value, error) {
-	if declared, ok := comparison.Get(); ok {
-		return m.typed(value, Some(declared.Compared))
+// deliver is the payload that the candidate receives of a run, in its terms.
+func (m *mapper) deliver(ctx context.Context, translation Option[script.Translation], payload schema.Value) (schema.Value, error) {
+	translate, ok := translation.Get()
+	if !ok {
+		return payload, nil
 	}
-	return value, nil
+	var delivered schema.Value
+	err := m.run(ctx, model.Ingress, func(callbacks rules.Callbacks) error {
+		function, scope, err := callbacks.Function(script.TranslateFunction, translate.Callback)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		from, err := m.typed(payload, translate.From)
+		if err != nil {
+			return err
+		}
+		translated, err := scope.Call(function, from)
+		if err != nil {
+			return errors.Wrapf(err, "translate %s to %s", translate.From, translate.To)
+		}
+		result, returned := translated.Get()
+		if !returned {
+			return errors.Errorf("JavaScript function translating %s to %s returned undefined", translate.From, translate.To)
+		}
+		delivered, err = m.typed(result, translate.To)
+		return err
+	})
+	return delivered, err
+}
+
+// referenceResult is the content of the reference's run result as ingress compares it.
+func (m *mapper) referenceResult(ctx context.Context, eventType string, result schema.Value) engine.Content {
+	var content engine.Content
+	err := m.run(ctx, model.Ingress, func(callbacks rules.Callbacks) error {
+		paired, err := m.resolvePair(callbacks, selection{Direction: model.Ingress, Side: model.Reference, EventType: eventType}, result)
+		content = paired.content()
+		return err
+	})
+	return failed(content, err)
+}
+
+// candidateResult is the content of the candidate's run result as ingress compares it. A compare
+// rule checks it against the reference's result, and the result reports false when the check fails.
+func (m *mapper) candidateResult(ctx context.Context, eventType string, reference, result schema.Value) (content engine.Content, accepted bool) {
+	accepted = true
+	err := m.run(ctx, model.Ingress, func(callbacks rules.Callbacks) error {
+		paired, err := m.resolvePair(callbacks, selection{Direction: model.Ingress, Side: model.Candidate, EventType: eventType}, result)
+		content = paired.content()
+		if err != nil {
+			return err
+		}
+		compare, compares := paired.Action.(rules.ActionCompare)
+		if !compares {
+			return nil
+		}
+		expected, err := m.resolvePair(callbacks, selection{Direction: model.Ingress, Side: model.Reference, EventType: eventType}, reference)
+		if err != nil {
+			return err
+		}
+		accepted, err = m.accepts(callbacks, compare, expected.Payload, paired.Payload)
+		return err
+	})
+	return failed(content, err), accepted
+}
+
+func (m *mapper) resolvePair(callbacks rules.Callbacks, chosen selection, result schema.Value) (pairing, error) {
+	resolved, err := m.resolve(callbacks, chosen, result)
+	if err != nil {
+		return pairing{}, err
+	}
+	return pair(resolved)
+}
+
+// failed is the content of a result that could not be read, if err says so.
+func failed(content engine.Content, err error) engine.Content {
+	if err != nil {
+		return engine.Content{Failure: Some(err)}
+	}
+	return content
 }

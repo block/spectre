@@ -29,23 +29,23 @@ func (s *Scope) Schema() *schema.Schema {
 	return s.schema
 }
 
-// DeclareEndpoint records an endpoint that the engine pairs by. Called from a script
-// function, it throws a TypeError for an endpoint the scripts already declared.
-func (s *Scope) DeclareEndpoint(endpoint Endpoint) {
-	s.registry.declareEndpoint(endpoint)
-}
-
-// DeclareReplacement records a replacement that the engine pairs by, with the script
-// functions that map its requests and build its responses.
-func (s *Scope) DeclareReplacement(replacement Replacement, request, response sobek.Callable) {
-	s.registry.declareReplacement(replacement, replacementCallbacks{request: request, response: response})
-}
-
 // Call runs a script callback under the evaluator's timeout, converting values as JSON.
 // An undefined result is None. It is available once the scripts have been evaluated.
 func (s *Scope) Call(callback sobek.Callable, arguments ...schema.Value) (Option[schema.Value], error) {
 	defer s.registry.count()()
 	return s.registry.call(callback, arguments)
+}
+
+// Value copies a value into the runtime, so a script function can take it. It is available once
+// the scripts have been evaluated.
+func (s *Scope) Value(value schema.Value) (sobek.Value, error) {
+	return s.registry.value(value)
+}
+
+// Read detaches a value that a script function returned, as JSON of type unknown. It is available
+// once the scripts have been evaluated.
+func (s *Scope) Read(value sobek.Value) (schema.Value, error) {
+	return s.registry.read(value)
 }
 
 // Invoke calls a script callback with runtime values and reads its result, which can run getters, under

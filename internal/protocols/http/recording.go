@@ -13,6 +13,7 @@ import (
 
 	"github.com/block/spectre/internal/protocols/http/message"
 	"github.com/block/spectre/internal/proxy"
+	"github.com/block/spectre/internal/schema"
 	"github.com/block/spectre/internal/spool"
 )
 
@@ -39,6 +40,8 @@ type recording struct {
 	incomplete error
 	// digester hashes the body once the response starts, if the recording digests it.
 	digester Option[*message.Digester]
+	// origin is the reference request that the response answers, when the rules paired it.
+	origin Option[*origin]
 }
 
 // newRecording records into body, which it releases.
@@ -98,6 +101,25 @@ func (r *recording) finish(trailer nethttp.Header, err error) {
 		return
 	}
 	_ = r.body.Close()
+}
+
+// answers records the reference request that the response answers.
+func (r *recording) answers(request Option[*origin]) {
+	r.origin = request
+}
+
+// request is the reference request that the response answers, when the rules paired it.
+func (r *recording) request() Option[*origin] {
+	return r.origin
+}
+
+// referencePayload is the reference's request as its rule declares it.
+func (r *recording) referencePayload(ctx context.Context) (schema.Value, error) {
+	origin, ok := r.origin.Get()
+	if !ok {
+		return nil, errors.New("recorded response has no request")
+	}
+	return origin.referencePayload(ctx)
 }
 
 // Release frees the recorded body once every replay of it has finished.

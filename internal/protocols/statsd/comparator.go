@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/DataDog/sketches-go/ddsketch/mapping"
+	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
@@ -185,7 +187,7 @@ func (c *comparator) judge(ctx context.Context, now time.Time) {
 			clear(c.streaks)
 			continue
 		}
-		if reason, failed := c.verdict(settled).Get(); failed {
+		if reason, failed := c.verdict(ctx, settled).Get(); failed {
 			c.quarantine(ctx, reason)
 			return
 		}
@@ -194,8 +196,12 @@ func (c *comparator) judge(ctx context.Context, now time.Time) {
 
 // verdict extends each series' failing run with the window, and returns the first failure that
 // quarantines: a rule that cannot judge a series at once, a difference once it persists.
-func (c *comparator) verdict(settled *window) Option[model.QuarantineReason] {
-	for _, judged := range settled.judge(c.totals, c.config.MinTotal) {
+func (c *comparator) verdict(ctx context.Context, settled *window) Option[model.QuarantineReason] {
+	judgements, err := c.judgements(ctx, settled)
+	if err != nil {
+		return Some(c.during(model.QuarantineReason{Kind: model.QuarantineUnable, Detail: err.Error()}, streak{failures: 1, from: settled.started()}))
+	}
+	for _, judged := range judgements {
 		reason, failed := judged.reason.Get()
 		switch {
 		case !failed:
@@ -215,6 +221,18 @@ func (c *comparator) verdict(settled *window) Option[model.QuarantineReason] {
 		}
 	}
 	return None[model.QuarantineReason]()
+}
+
+// judgements judges the window, in an evaluator of the rules' functions when it needs one.
+func (c *comparator) judgements(ctx context.Context, settled *window) (judgements []judgement, err error) {
+	if !settled.scripted() {
+		return settled.judge(c.totals, c.config.MinTotal, None[rules.Callbacks]()), nil
+	}
+	err = c.resolver.run(ctx, func(callbacks rules.Callbacks) error {
+		judgements = settled.judge(c.totals, c.config.MinTotal, Some(callbacks))
+		return nil
+	})
+	return judgements, errors.Wrap(err, "StatsD compare functions")
 }
 
 // during says which windows the reason's failure ran over.

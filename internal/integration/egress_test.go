@@ -165,3 +165,24 @@ func TestUnmatchedCandidateCallToOptionalEndpointQuarantines(t *testing.T) {
 	m.ExpectQuarantine(it.UnmatchedEgress("GET forecasts.example/v1/forecasts/{location}", "no matching reference request within 500ms"))
 	m.Dependency(forecastsHost).ExpectReceived("/v1/forecasts/paris", 0)
 }
+
+func TestEgressMapPairsCallsThatDifferInCase(t *testing.T) {
+	m := it.Start(t,
+		it.Scripts(`
+			import { egress } from "spectre";
+			import type { FetchForecastRequest } from "forecasts";
+
+			egress.http("GET forecasts.example/v1/forecasts/{location}").map<FetchForecastRequest, FetchForecastRequest>(
+				(request) => ({ location: request.location.toLowerCase() }),
+			);
+			egress.http("GET forecasts.example/v1/forecasts/{location}").match<FetchForecastRequest>();
+		`),
+		it.Reference(sampleService()),
+		it.Candidate(sampleService()),
+		it.Dependency(forecastsHost, forecastProvider),
+	)
+
+	m.ReferenceEgress.Get(forecastsHost, "/v1/forecasts/london").ExpectStatus(http.StatusOK)
+	m.CandidateEgress.Get(forecastsHost, "/v1/forecasts/LONDON").ExpectStatus(http.StatusOK)
+	m.Dependency(forecastsHost).ExpectReceived("/v1/forecasts/london", 1)
+}

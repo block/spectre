@@ -334,32 +334,20 @@ func TestEgressQuarantinesUnreplayableRequests(t *testing.T) {
 }
 
 func TestEgressQuarantinesUnclaimedReferenceAfterWindow(t *testing.T) {
-	for name, test := range map[string]struct {
-		script   string
-		protocol model.Protocol
-		route    model.Route
-		forward  func(h *harness, t *testing.T, route model.Route, request func(ctx context.Context) (schema.Value, error)) engine.Exchange
-	}{
-		"Reference":       {script: fakeScript, protocol: fake, route: "query", forward: (*harness).forward},
-		"SourceReference": {script: replacementScript, protocol: fake, route: listRoute, forward: (*harness).forward},
-	} {
-		t.Run(name, func(t *testing.T) {
-			h := newScriptHarness(t, test.script, 20*time.Millisecond)
-			raw := newRaw("reference")
-			exchange := test.forward(h, t, test.route, query(t, queryType, "london", ""))
-			h.engine.EgressReference(test.protocol).ProcessResponse(h.ctx, exchange, listed(t, raw))
+	h := newHarness(t, 20*time.Millisecond)
+	raw := newRaw("reference")
+	exchange := h.forward(t, "query", query(t, queryType, "london", ""))
+	h.engine.EgressReference(fake).ProcessResponse(h.ctx, exchange, engine.Response{Raw: raw})
 
-			awaitRelease(t, raw)
+	awaitRelease(t, raw)
 
-			assert.Equal(t, []model.QuarantineReason{{
-				Kind:    model.QuarantineUnmatched,
-				Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: test.protocol, Route: test.route}),
-				Detail:  "no matching candidate request within 20ms",
-			}}, h.quarantine.Recorded())
-			_, err := h.engine.EgressCandidate(test.protocol).ProcessRequest(h.ctx, Some(h.requestID), test.route, notIgnored, query(t, queryType, "london", ""))
-			assert.EqualError(t, err, "no matching reference request within 20ms")
-		})
-	}
+	assert.Equal(t, []model.QuarantineReason{{
+		Kind:    model.QuarantineUnmatched,
+		Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: fake, Route: "query"}),
+		Detail:  "no matching candidate request within 20ms",
+	}}, h.quarantine.Recorded())
+	_, err := h.engine.EgressCandidate(fake).ProcessRequest(h.ctx, Some(h.requestID), "query", notIgnored, query(t, queryType, "london", ""))
+	assert.EqualError(t, err, "no matching reference request within 20ms")
 }
 
 func TestEgressNearMatchesReferenceThatArrivesWhileCandidateWaits(t *testing.T) {
@@ -418,49 +406,6 @@ func TestEgressNeverNearMatchesAcrossMirroredRequests(t *testing.T) {
 	outcome := <-h.candidateIn(t, Some(newRequestID()), query(t, queryType, "paris", ""))
 
 	assert.EqualError(t, outcome.err, "no matching reference request within 50ms")
-}
-
-const optionalScript = `
-import * as spectre from "spectre";
-import type * as v1 from "test.v1";
-spectre.egress.fake("POST fake.example/list").optional().match<v1.Query>();
-spectre.egress.fake("POST fake.example/get").optional().replaces<v1.Query, v1.Response>("POST fake.example/list").using<v1.Query, v1.Response>(
-  (request) => ({ value: request.value }),
-  (request, reference) => ({ value: reference.value + "/" + request.value }),
-);
-spectre.field<v1.Query, "trace">(() => undefined);
-`
-
-func TestEgressReleasesUnclaimedOptionalReferenceWithoutQuarantine(t *testing.T) {
-	for name, route := range map[string]model.Route{"Source": listRoute, "Replacing": getRoute} {
-		t.Run(name, func(t *testing.T) {
-			h := newScriptHarness(t, optionalScript, 20*time.Millisecond)
-			raw := newRaw("reference")
-			exchange := h.forward(t, route, query(t, queryType, "london", ""))
-			h.engine.EgressReference(fake).ProcessResponse(h.ctx, exchange, listed(t, raw))
-
-			awaitRelease(t, raw)
-
-			assert.Equal(t, nil, h.quarantine.Reasons())
-			assert.Equal(t, []map[string]any{{
-				"level": "INFO", "msg": "Candidate left out an optional reference request",
-				"event": "correlation", "protocol": "fake", "route": string(route),
-			}}, h.records(t, "Candidate left out an optional reference request"))
-		})
-	}
-}
-
-func TestEgressQuarantinesUnmatchedCandidateToOptionalEndpoint(t *testing.T) {
-	h := newScriptHarness(t, optionalScript, 20*time.Millisecond)
-
-	_, err := h.engine.EgressCandidate(fake).ProcessRequest(h.ctx, Some(h.requestID), listRoute, notIgnored, query(t, queryType, "london", ""))
-
-	assert.EqualError(t, err, "no matching reference request within 20ms")
-	assert.Equal(t, []model.QuarantineReason{{
-		Kind:    model.QuarantineUnmatched,
-		Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: fake, Route: listRoute}),
-		Detail:  "no matching reference request within 20ms",
-	}}, h.quarantine.Recorded())
 }
 
 // optionalReference sends a reference request that its server marks optional, and waits until it is hashed.

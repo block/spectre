@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -132,28 +131,6 @@ func TestRejectsInvalidScripts(t *testing.T) {
 	}
 }
 
-func TestRejectsEndpointsAbsentFromSchema(t *testing.T) {
-	for name, test := range map[string]struct {
-		typeName string
-		pattern  string
-	}{
-		"Missing":   {typeName: "test.v1.Missing", pattern: "GET weather.example/v1/forecast"},
-		"Operation": {typeName: "test.v1.Service.Get", pattern: "GET weather.example/v1/forecast"},
-		"NotAName":  {typeName: "not a name", pattern: "GET weather.example/v1/forecast"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			// The cast skips type checking, so the type reaches the schema check.
-			config := newConfig(t, map[string]string{
-				"weather.ts": module(`(spectre.egress.fake("` + test.pattern + `").match as any)("` + test.typeName + `");`),
-			})
-			_, err := comparison.New(t.Context(), config, bindings())
-			assert.Error(t, err)
-			assert.Contains(t, err.Error(), `resolve endpoint "`+test.pattern+`"`)
-			assert.Contains(t, err.Error(), `type "`+test.typeName+`" is not declared`)
-		})
-	}
-}
-
 func TestLoadsEveryScriptAsOneSet(t *testing.T) {
 	scripts := newScriptsFromFiles(t, map[string]string{
 		"users/user.ts": module(`
@@ -168,12 +145,6 @@ func TestLoadsEveryScriptAsOneSet(t *testing.T) {
 		"helpers/strings.ts": `export const lower = (value: string) => value.toLowerCase();`,
 		"README.md":          "Not a script.",
 	})
-	endpoints := []string{}
-	for _, endpoint := range scripts.Endpoints() {
-		endpoints = append(endpoints, fmt.Sprintf("%s %s %q %q", endpoint.Direction(), endpoint.Protocol(), endpoint.Pattern(), endpoint.Type()))
-	}
-	assert.Equal(t, []string{`egress fake "GET weather.example/v1/forecast" "test.v1.Query"`}, endpoints)
-
 	differences, truncated, err := scripts.Compare(t.Context(),
 		instance(t, scripts, response, `{"stable":"SAME","owner":{"name":"ALICE"}}`),
 		instance(t, scripts, response, `{"stable":"same","owner":{"name":"alice"}}`))
@@ -555,7 +526,7 @@ func TestInterruptsRunawayNormaliser(t *testing.T) {
 	_, _, err = scripts.Compare(t.Context(), payload, payload)
 	assert.IsError(t, err, context.DeadlineExceeded)
 
-	_, err = scripts.Hash(t.Context(), "identity", "reference", payload)
+	_, err = hashOf(t.Context(), scripts, "identity", "reference", payload)
 	assert.IsError(t, err, context.DeadlineExceeded)
 }
 
@@ -624,7 +595,7 @@ func TestLogsHashNormalisationWithoutNormalisers(t *testing.T) {
 	scripts, err := comparison.New(ctx, newConfig(t, map[string]string{"test.ts": module("")}), bindings())
 	assert.NoError(t, err)
 
-	_, err = scripts.Hash(ctx, "identity", "candidate", instance(t, scripts, query, `{"location":"london"}`))
+	_, err = hashOf(ctx, scripts, "identity", "candidate", instance(t, scripts, query, `{"location":"london"}`))
 
 	assert.NoError(t, err)
 	assert.Contains(t, output.String(), `"level":"DEBUG","msg":"Payload normalisation completed","message":"test.v1.Query","side":"candidate","normalisers":0`)
@@ -639,7 +610,7 @@ func TestHashesIdentityAndCanonicalJSON(t *testing.T) {
 	scripts := newScripts(t, queryScript)
 	identity := "fake POST weather.example/v1/search"
 
-	hash, err := scripts.Hash(t.Context(), identity, "reference", instance(t, scripts, query, `{"trace":"ignored","location":"london","days":3}`))
+	hash, err := hashOf(t.Context(), scripts, identity, "reference", instance(t, scripts, query, `{"trace":"ignored","location":"london","days":3}`))
 
 	assert.NoError(t, err)
 	expected := sha256.Sum256([]byte(identity + "\x00" + `{"days":3,"location":"london"}`))
@@ -694,18 +665,23 @@ func TestHashIsStable(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			left, err := scripts.Hash(t.Context(), test.left.identity, "reference", instance(t, scripts, test.left.typeName, test.left.payload))
+			left, err := hashOf(t.Context(), scripts, test.left.identity, "reference", instance(t, scripts, test.left.typeName, test.left.payload))
 			assert.NoError(t, err)
-			right, err := scripts.Hash(t.Context(), test.right.identity, "candidate", instance(t, scripts, test.right.typeName, test.right.payload))
+			right, err := hashOf(t.Context(), scripts, test.right.identity, "candidate", instance(t, scripts, test.right.typeName, test.right.payload))
 			assert.NoError(t, err)
 			assert.Equal(t, test.equal, left == right)
 		})
 	}
 }
 
-// bindings are the script bindings of the fake protocol, which declares endpoints and replacements.
+// bindings are the script bindings of the fake protocol.
 func bindings() []javascript.Binding {
 	return []javascript.Binding{javascripttest.Binding()}
+}
+
+func hashOf(ctx context.Context, scripts *comparison.Scripts, identity string, side model.Side, payload schema.Value) (comparison.Hash, error) {
+	hash, _, err := scripts.Identify(ctx, identity, side, payload)
+	return hash, err
 }
 
 func newConfig(t *testing.T, scripts map[string]string) comparison.Config {

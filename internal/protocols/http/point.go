@@ -28,6 +28,8 @@ type responseDecoder struct {
 	content decodeFunc
 	// hashes reports whether recordings must hash their bodies for the content.
 	hashes bool
+	// origin is the reference request that responses answer, which recordings keep.
+	origin Option[*origin]
 }
 
 func newResponseDecoder(content decodeFunc, hashes bool) responseDecoder {
@@ -39,6 +41,23 @@ func noDecode() responseDecoder {
 	return newResponseDecoder(func(context.Context, *recording) engine.Content {
 		return engine.Content{Failure: Some(errors.New("response is not compared"))}
 	}, false)
+}
+
+// withOrigin keeps the reference request on each recording.
+func (d responseDecoder) withOrigin(request *origin) responseDecoder {
+	d.origin = Some(request)
+	return d
+}
+
+// withDigests makes recordings hash their bodies, whatever the decoding needs.
+func (d responseDecoder) withDigests(hashes bool) responseDecoder {
+	d.hashes = d.hashes || hashes
+	return d
+}
+
+// attach keeps the reference request on a recording that the decoder decodes.
+func (d responseDecoder) attach(recorded *recording) {
+	recorded.answers(d.origin)
 }
 
 func (d responseDecoder) decode(ctx context.Context, recorded *recording) engine.Content {
@@ -92,10 +111,6 @@ func (p *point) respond(writer nethttp.ResponseWriter, request *nethttp.Request,
 		return p.forward(writer, request, decision, upstream, decode)
 	case engine.DecisionIntercept:
 		p.replay(writer, request, decision.Raw)
-	case engine.DecisionAnswer:
-		// Only egress candidates are answered, and they encode answers themselves.
-		logger.FromContext(request.Context()).ErrorContext(request.Context(), "Answer decision reached a point that cannot encode it")
-		writer.WriteHeader(nethttp.StatusBadGateway)
 	}
 	return false
 }
@@ -115,6 +130,7 @@ func (p *point) forward(writer nethttp.ResponseWriter, request *nethttp.Request,
 		return cancelled
 	}
 	recorded := newRecording(p.spools.Create(), p.limit, decode.digests())
+	decode.attach(recorded)
 	reported := false
 	// ReverseProxy panics to abort a response, so report before the panic continues.
 	defer func() {

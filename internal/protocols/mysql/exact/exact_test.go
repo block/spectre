@@ -22,16 +22,16 @@ func TestReferenceOffersTheReplyUnderTheStatementAndDatabase(t *testing.T) {
 	session := exact.New().NewSession()
 	rows := normaliser.Rows{Columns: []normaliser.Column{{Name: "id"}}, Rows: [][]normaliser.Value{{Some("7")}}}
 
-	units, err := session.Reference(t.Context(), normaliser.UseDatabase{Name: "shop"}, normaliser.OK{})
+	offer, err := session.Reference(t.Context(), normaliser.UseDatabase{Name: "shop"}, normaliser.OK{})
 	assert.NoError(t, err)
-	assert.Equal(t, []normaliser.Unit(nil), units)
-	units, err = session.Reference(t.Context(), statement(" select id FROM orders"), rows)
+	assert.Equal(t, normaliser.Offer{}, offer)
+	offer, err = session.Reference(t.Context(), statement(" select id FROM orders"), rows)
 	assert.NoError(t, err)
-	assert.Equal(t, []normaliser.Unit{{
+	assert.Equal(t, normaliser.Offer{Units: []normaliser.Unit{{
 		Route: "select `id` from `orders`",
 		Key:   normaliser.Key{Database: "shop", Statement: "SELECT `id` FROM `orders`"},
 		Reply: rows,
-	}}, units)
+	}}}, offer)
 }
 
 func TestReferenceKeepsTheDatabaseThatCouldNotBeSelected(t *testing.T) {
@@ -39,21 +39,21 @@ func TestReferenceKeepsTheDatabaseThatCouldNotBeSelected(t *testing.T) {
 
 	_, err := session.Reference(t.Context(), normaliser.UseDatabase{Name: "missing"}, normaliser.Error{Code: 1049})
 	assert.NoError(t, err)
-	units, err := session.Reference(t.Context(), statement("COMMIT"), normaliser.OK{})
+	offer, err := session.Reference(t.Context(), statement("COMMIT"), normaliser.OK{})
 	assert.NoError(t, err)
-	assert.Equal(t, []normaliser.Unit{{
+	assert.Equal(t, normaliser.Offer{Units: []normaliser.Unit{{
 		Route: "commit",
 		Key:   normaliser.Key{Database: "", Statement: "COMMIT"},
 		Reply: normaliser.OK{},
-	}}, units)
+	}}}, offer)
 }
 
 func TestCandidateReplaysTheClaimedReply(t *testing.T) {
 	session := exact.New().NewSession()
 	claims := []claim{}
-	replay := func(_ context.Context, route model.Route, key normaliser.Key) (normaliser.Reply, error) {
+	replay := func(_ context.Context, route model.Route, key normaliser.Key) (normaliser.Claimed, error) {
 		claims = append(claims, claim{route: route, key: key})
-		return normaliser.OK{AffectedRows: 1}, nil
+		return normaliser.Claimed{Reply: normaliser.OK{AffectedRows: 1}}, nil
 	}
 
 	reply, err := session.Candidate(t.Context(), normaliser.UseDatabase{Name: "shop"}, replay)
@@ -74,21 +74,21 @@ func TestCandidateReplaysTheClaimedReply(t *testing.T) {
 func TestUseStatementsSelectTheDatabase(t *testing.T) {
 	reference, candidate := exact.New().NewSession(), exact.New().NewSession()
 	keys := []normaliser.Key{}
-	replay := func(_ context.Context, _ model.Route, key normaliser.Key) (normaliser.Reply, error) {
+	replay := func(_ context.Context, _ model.Route, key normaliser.Key) (normaliser.Claimed, error) {
 		keys = append(keys, key)
-		return normaliser.OK{}, nil
+		return normaliser.Claimed{Reply: normaliser.OK{}}, nil
 	}
 
 	for _, use := range []string{
 		"USE tenant_a", "use `tenant``b`;", " USE  shop ",
 		"USE /* setup */ tenant_c", "USE tenant_d; -- trailing\n", "/* tag */ USE `tenant/*e*/` # note",
 	} {
-		units, err := reference.Reference(t.Context(), statement(use), normaliser.OK{})
+		offer, err := reference.Reference(t.Context(), statement(use), normaliser.OK{})
 		assert.NoError(t, err)
-		assert.Equal(t, []normaliser.Unit(nil), units)
-		units, err = reference.Reference(t.Context(), statement("SELECT 1"), normaliser.OK{})
+		assert.Equal(t, normaliser.Offer{}, offer)
+		offer, err = reference.Reference(t.Context(), statement("SELECT 1"), normaliser.OK{})
 		assert.NoError(t, err)
-		keys = append(keys, units[0].Key)
+		keys = append(keys, offer.Units[0].Key)
 		reply, err := candidate.Candidate(t.Context(), statement(use), replay)
 		assert.NoError(t, err)
 		assert.Equal(t, normaliser.Reply(normaliser.OK{}), reply)
@@ -157,9 +157,9 @@ func TestStatementsThatDifferDoNotPair(t *testing.T) {
 func TestStatementsThatDoNotParseAreNotPaired(t *testing.T) {
 	session := exact.New().NewSession()
 	unparsed := statement("SELEKT 1")
-	units, err := session.Reference(t.Context(), unparsed, normaliser.OK{})
+	offer, err := session.Reference(t.Context(), unparsed, normaliser.OK{})
 	assert.NoError(t, err)
-	assert.Equal(t, 0, len(units))
+	assert.Equal(t, 0, len(offer.Units))
 	_, err = session.Candidate(t.Context(), unparsed, nil)
 	reason := unparsed.(normaliser.UnparsedQuery).Reason
 	assert.Equal(t, error(normaliser.UnsupportedError{Route: "statement", Reason: reason}), err)
@@ -172,18 +172,18 @@ func TestFailedUseStatementsKeepTheDatabase(t *testing.T) {
 	assert.NoError(t, err)
 	_, err = session.Reference(t.Context(), statement("USE missing"), normaliser.Error{Code: 1049})
 	assert.NoError(t, err)
-	units, err := session.Reference(t.Context(), statement("SELECT 1"), normaliser.OK{})
+	offer, err := session.Reference(t.Context(), statement("SELECT 1"), normaliser.OK{})
 	assert.NoError(t, err)
-	assert.Equal(t, normaliser.Key{Database: "shop", Statement: "SELECT 1"}, units[0].Key)
+	assert.Equal(t, normaliser.Key{Database: "shop", Statement: "SELECT 1"}, offer.Units[0].Key)
 }
 
 // keyOf is the key a reference statement offers its reply under.
 func keyOf(t *testing.T, sql string) normaliser.Key {
 	t.Helper()
-	units, err := exact.New().NewSession().Reference(t.Context(), statement(sql), normaliser.OK{})
+	offer, err := exact.New().NewSession().Reference(t.Context(), statement(sql), normaliser.OK{})
 	assert.NoError(t, err)
-	assert.Equal(t, 1, len(units))
-	return units[0].Key
+	assert.Equal(t, 1, len(offer.Units))
+	return offer.Units[0].Key
 }
 
 // statement is the first statement of a text command as the proxy hands it over, parsed.

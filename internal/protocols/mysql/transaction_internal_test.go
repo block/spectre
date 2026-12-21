@@ -218,13 +218,13 @@ func TestOptionalStatementsLeadingATransactionNameNothing(t *testing.T) {
 		key      normaliser.Key
 		optional bool
 	}{{lookup, true}, {read, false}, {write, false}} {
-		_, units, err := reference.scope(inside, None[engine.RequestID](), statement.optional, func(Option[engine.RequestID]) []normaliser.Unit {
-			return []normaliser.Unit{{Key: statement.key}}
+		_, units, err := reference.scope(inside, None[engine.RequestID](), func(Option[engine.RequestID]) []normaliser.Unit {
+			return []normaliser.Unit{{Key: statement.key, Optional: statement.optional}}
 		})
 		assert.NoError(t, err)
 		scoped[statement.key.Statement] = units[0]
 	}
-	assert.True(t, scoped[lookup.Statement].optional)
+	assert.True(t, scoped[lookup.Statement].Optional)
 	assert.False(t, scoped[lookup.Statement].names.Ok())
 
 	for name, keys := range map[string][]normaliser.Key{

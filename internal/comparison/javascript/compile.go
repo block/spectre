@@ -233,7 +233,12 @@ func typeArguments(checker *ts.Checker, call spectreCall, spectre spectreFiles) 
 			continue
 		}
 		arguments := TypeArgumentsSchema
-		if index == 0 {
+		switch {
+		case call.arguments == TypeArgumentsEveryBody:
+			arguments = TypeArgumentsBody
+		case call.arguments == TypeArgumentsEveryRequest:
+			arguments = TypeArgumentsRequest
+		case index == 0:
 			arguments = call.arguments
 		}
 		name, err := bodyTypeName(resolved, arguments, spectre)

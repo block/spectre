@@ -105,9 +105,14 @@ func (p pattern) expand(columns []normaliser.Column) (pattern, error) {
 	return expanded, expanded.checkLabels()
 }
 
-// matches reports whether a statement with the digest matches the pattern.
-func (p pattern) matches(statement string) bool {
-	return p.digest == statement
+// selectedBy reports whether a selector selects the pattern's statements.
+func (p pattern) selectedBy(selector Selector) bool {
+	return selector.Selects(p.digest)
+}
+
+// String is the pattern as a script wrote it.
+func (p pattern) String() string {
+	return p.text
 }
 
 // route groups the statements of the pattern, whichever side runs them.

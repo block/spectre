@@ -11,7 +11,7 @@ import (
 
 	"github.com/block/spectre/internal/comparison"
 	"github.com/block/spectre/internal/comparison/javascript"
-	"github.com/block/spectre/internal/model"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/protocols/http/script"
 	"github.com/block/spectre/internal/schema"
 )
@@ -102,44 +102,31 @@ func writeFiles(t *testing.T, files map[string]string) string {
 	return dir
 }
 
-type endpoint struct {
-	protocol model.Protocol
-	pattern  string
-	typeName schema.TypeRef
-}
-
-func endpoints(program *javascript.Program, direction model.Direction) []endpoint {
-	declared := []endpoint{}
-	for _, value := range program.Endpoints(direction) {
-		declared = append(declared, endpoint{value.Protocol(), value.Pattern(), value.Type()})
-	}
-	return declared
-}
-
 type rule struct {
 	declared string
-	action   script.Action
+	action   rules.Action
 }
 
-func rules(program *javascript.Program, handle script.Handle) []rule {
+func declaredRules(program *javascript.Program, handle script.Handle) []rule {
 	declared := []rule{}
-	for _, value := range handle.Declared(program).Rules {
-		declared = append(declared, rule{value.String(), value.Action()})
+	for _, value := range handle.Declared(program).Ingress.Rules {
+		declared = append(declared, rule{value.Selector.String(), value.Action})
 	}
 	return declared
 }
 
-// unknownValue decodes JSON as a value of type unknown, which is what normalisers return.
-func unknownValue(t *testing.T, data string) schema.Value {
-	t.Helper()
-	return typed(t, schema.UnknownType{}, data)
+type egressRule struct {
+	declared string
+	optional bool
+	action   rules.Action
 }
 
-func typed(t *testing.T, declared schema.Type, data string) schema.Value {
-	t.Helper()
-	value, err := schema.Decode(declared, []byte(data))
-	assert.NoError(t, err)
-	return value
+func declaredEgress(program *javascript.Program, handle script.Handle) []egressRule {
+	declared := []egressRule{}
+	for _, value := range handle.Declared(program).Egress.Rules {
+		declared = append(declared, egressRule{value.Selector.String(), value.Optional, value.Action})
+	}
+	return declared
 }
 
 func objectType(t *testing.T, program *javascript.Program, name schema.TypeRef) *schema.ObjectType {
@@ -147,10 +134,4 @@ func objectType(t *testing.T, program *javascript.Program, name schema.TypeRef) 
 	declared, err := program.Schema().Type(name)
 	assert.NoError(t, err)
 	return declared
-}
-
-// objectValue decodes JSON as a value of the named object type.
-func objectValue(t *testing.T, program *javascript.Program, name schema.TypeRef, data string) schema.Value {
-	t.Helper()
-	return typed(t, objectType(t, program, name), data)
 }

@@ -26,7 +26,6 @@ import (
 	"github.com/block/spectre/internal/protocols/event"
 	"github.com/block/spectre/internal/protocols/event/script"
 	"github.com/block/spectre/internal/proxy"
-	"github.com/block/spectre/internal/schema"
 	"github.com/block/spectre/internal/state"
 )
 
@@ -61,15 +60,25 @@ const toJob = (args: VerifySiretWorker): VerifySiretJob => ({
   legalEntityToken: args.legal_entity_token,
   merchantExists: args.merchant_exists,
 });
+const sameDay = (reference: Tick, candidate: Tick) => reference.at.slice(0, 10) === candidate.at.slice(0, 10);
 
 ingress.event("VerifySiretWorker")
   .pairs("VerifySiretJob")
   .payload<VerifySiretWorker, VerifySiretJob>(toJob)
-  .result<WorkerResult, JobResult>((result) => ({ verified: result.ok }));
+  .map<WorkerResult, JobResult>((result, side) => side === "reference" ? { verified: result.ok } : result);
+ingress.event("VerifySiretWorker").match<JobResult>();
 ingress.event("RefreshRates").match<Tick>();
+ingress.event("CompareRates").compare<Tick>(sameDay);
+ingress.event("IgnoredRates").ignore();
 
-egress.event("VerifySiretWorker").pairs("VerifySiretJob").payload<VerifySiretWorker, VerifySiretJob>(toJob);
+egress.event("VerifySiretWorker")
+  .pairs("VerifySiretJob")
+  .map<VerifySiretWorker, VerifySiretJob>((payload, side) => side === "reference" ? toJob(payload) : payload);
+egress.event("VerifySiretWorker").match<VerifySiretJob>();
 egress.event("RecordAudit").optional().match<Tick>();
+egress.event("CompareAudit").compare<Tick>(sameDay);
+egress.event("IgnoredAudit").ignore();
+egress.event("DayAudit").match<Tick>((payload) => ({ at: payload.at.slice(0, 10) }));
 `
 
 const (
@@ -87,13 +96,19 @@ type mirror struct {
 	ingressCandidates *proxy.Candidates
 	egressCandidates  *proxy.Candidates
 	requests          *proxy.RequestCounter
+	calls             *proxy.CallCounter
 }
 
 func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Duration) *mirror {
 	t.Helper()
+	return newMirrorWith(t, proactScript, nodes, runTimeout)
+}
+
+func newMirrorWith(t *testing.T, source string, nodes Option[[]state.KindNode], runTimeout time.Duration) *mirror {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	scripts, schemaDir := t.TempDir(), t.TempDir()
-	assert.NoError(t, os.WriteFile(filepath.Join(scripts, "events.ts"), []byte(proactScript), 0o600))
+	assert.NoError(t, os.WriteFile(filepath.Join(scripts, "events.ts"), []byte(source), 0o600))
 	assert.NoError(t, os.WriteFile(filepath.Join(schemaDir, "proact.d.ts"), []byte(proactSchema), 0o600))
 	config := engine.NewConfig()
 	config.Comparison.ScriptsDir = scripts
@@ -106,23 +121,22 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 	ingressCandidates := proxy.NewCandidates(ingressConfig, model.Ingress, quarantine)
 	egressCandidates := proxy.NewCandidates(proxy.NewCandidatesConfig(), model.Egress, quarantine)
 	provider := event.NewProvider()
-	requests := proxy.NewRequestCounter()
+	requests, calls := proxy.NewRequestCounter(), proxy.NewCallCounter()
 	pairing, err := engine.NewEngine(ctx, config, []javascript.Binding{provider.Scripts()}, ingressCandidates, egressCandidates,
-		None[engine.CallCounter](), Some[engine.RequestCounter](requests))
+		Some[engine.CallCounter](calls), Some[engine.RequestCounter](requests))
 	assert.NoError(t, err)
-	noSource := func(model.Route) Option[schema.TypeRef] { return None[schema.TypeRef]() }
 	runtime := protocols.Runtime{
 		Schema:  pairing.Schema(),
 		Scripts: pairing.Scripts(),
 		Ingress: Some(protocols.Side{
 			Reference: pairing.IngressReference(script.Protocol), Candidate: pairing.IngressCandidate(script.Protocol),
 			Bypassed: pairing.Bypassed(model.Ingress, script.Protocol), Candidates: ingressCandidates, Quarantiner: ingressCandidates,
-			Health: health.New(http.NotFoundHandler()), Nodes: nodes, SourceResponse: noSource,
+			Health: health.New(http.NotFoundHandler()), Nodes: nodes,
 		}),
 		Egress: Some(protocols.Side{
 			Reference: pairing.EgressReference(script.Protocol), Candidate: pairing.EgressCandidate(script.Protocol),
 			Bypassed: pairing.Bypassed(model.Egress, script.Protocol), Candidates: egressCandidates, Quarantiner: egressCandidates,
-			Health: health.New(http.NotFoundHandler()), SourceResponse: noSource,
+			Health: health.New(http.NotFoundHandler()),
 		}),
 		Sockets: map[string]protocols.Socket{"events": {
 			Policy: protocols.Pair, Protocol: script.Protocol, Candidate: "127.0.0.1:0", Reference: "127.0.0.1:0",
@@ -154,6 +168,7 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 		ingressCandidates: ingressCandidates,
 		egressCandidates:  egressCandidates,
 		requests:          requests,
+		calls:             calls,
 	}
 }
 
@@ -269,23 +284,59 @@ func next(t *testing.T, runs <-chan run) run {
 	}
 }
 
+// await calls condition with a growing delay until it holds, and fails the test after a timeout.
+func await(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for delay := time.Millisecond; !condition(); delay = min(2*delay, 50*time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		select {
+		case <-time.After(delay):
+		case <-t.Context().Done():
+			t.Fatalf("test ended while waiting for %s", what)
+		}
+	}
+}
+
 // quarantine waits for the quarantine, which both directions share.
 func (m *mirror) quarantine(t *testing.T) model.Quarantine {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if quarantine, ok := m.ingressCandidates.QuarantineStatus().Get(); ok {
-			return quarantine
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("candidate was never quarantined")
-	return model.Quarantine{}
+	var found model.Quarantine
+	await(t, "a quarantine", func() bool {
+		quarantine, ok := m.ingressCandidates.QuarantineStatus().Get()
+		found = quarantine
+		return ok
+	})
+	return found
 }
 
 func (m *mirror) assertNotQuarantined(t *testing.T) {
 	t.Helper()
 	assert.False(t, m.ingressCandidates.QuarantineStatus().Ok())
+}
+
+// assertCompared waits until ingress has compared the results of a run of eventType, and checks
+// that the comparison did not quarantine the candidate. Ingress counts a run after its comparison.
+func (m *mirror) assertCompared(t *testing.T, eventType string) {
+	t.Helper()
+	await(t, "the run's comparison", func() bool { return m.calls.Calls().Routes[model.Route(eventType)] > 0 })
+	m.assertNotQuarantined(t)
+}
+
+// probe is the event type of the unpaired triggers that assertTriggersSettled reports.
+const probe = "Probe"
+
+// assertTriggersSettled reports a trigger that nothing pairs with, which quarantines the candidate
+// once the earlier triggers' match windows have passed, and checks that only it did.
+func (m *mirror) assertTriggersSettled(t *testing.T, id engine.RequestID) {
+	t.Helper()
+	assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, probe, tick, Some(id)))
+	assert.Equal(t, model.QuarantineReason{
+		Kind:    model.QuarantineUnmatched,
+		Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: script.Protocol, Route: probe}),
+	}, m.quarantine(t).Reason, assert.Exclude[string]())
 }
 
 // assertJSON compares JSON by value, because encoding sorts object keys.
@@ -394,10 +445,72 @@ func TestRunResultsCompare(t *testing.T) {
 				assert.Equal(t, expected, m.quarantine(t).Reason, assert.Exclude[string]())
 				return
 			}
-			time.Sleep(400 * time.Millisecond)
-			m.assertNotQuarantined(t)
+			m.assertCompared(t, "VerifySiretWorker")
 		})
 	}
+}
+
+func TestRunResultsOfOtherRules(t *testing.T) {
+	tests := []struct {
+		name      string
+		eventType string
+		payload   string
+		reference string
+		candidate string
+		expected  Option[model.QuarantineReason]
+	}{
+		{
+			name: "CompareAcceptsResults", eventType: "CompareRates", payload: tick,
+			reference: `{"at":"2026-11-24T01:00:00Z"}`, candidate: `{"at":"2026-11-24T05:00:00Z"}`,
+		},
+		{
+			name: "CompareRejectsResults", eventType: "CompareRates", payload: tick,
+			reference: `{"at":"2026-11-24T01:00:00Z"}`, candidate: `{"at":"2026-11-25T01:00:00Z"}`,
+			expected: Some(model.QuarantineReason{
+				Kind:    model.QuarantineDivergent,
+				Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: script.Protocol, Route: "CompareRates"}),
+			}),
+		},
+		{name: "IgnoreDoesNotCompareResults", eventType: "IgnoredRates", payload: tick, reference: `{"ok":true}`, candidate: `{"ok":false}`},
+		{name: "UndecidedResultsCompareAsMatch", eventType: "RefreshRates", payload: tick, reference: tick, candidate: tick},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			m := newMirror(t, None[[]state.KindNode](), runTimeout)
+			runs := m.receive(t)
+			id := m.handle(t, test.eventType, test.payload)
+			assert.Equal(t, test.eventType, next(t, runs).Type)
+			assert.Equal(t, http.StatusNoContent, result(t, m.reference, id, test.reference))
+			assert.Equal(t, http.StatusNoContent, result(t, m.candidate, id, test.candidate))
+			if expected, ok := test.expected.Get(); ok {
+				assert.Equal(t, expected, m.quarantine(t).Reason, assert.Exclude[string]())
+				return
+			}
+			m.assertCompared(t, test.eventType)
+		})
+	}
+}
+
+// compareScript declares only compare rules, which call script functions that nothing else needs.
+const compareScript = `import { egress, ingress } from "spectre";
+import type { Tick } from "proact";
+
+const sameDay = (reference: Tick, candidate: Tick) => reference.at.slice(0, 10) === candidate.at.slice(0, 10);
+ingress.event("CompareRates").compare<Tick>(sameDay);
+egress.event("CompareAudit").compare<Tick>(sameDay);
+`
+
+func TestCompareRulesRunTheirFunctionsAlone(t *testing.T) {
+	m := newMirrorWith(t, compareScript, None[[]state.KindNode](), runTimeout)
+	runs := m.receive(t)
+	id := m.handle(t, "CompareRates", tick)
+	next(t, runs)
+	assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "CompareAudit", `{"at":"2026-11-24T01:00:00Z"}`, Some(id)))
+	assert.Equal(t, http.StatusNoContent, m.trigger(t, m.candidate, "CompareAudit", `{"at":"2026-11-24T05:00:00Z"}`, Some(id)))
+	assert.Equal(t, http.StatusNoContent, result(t, m.reference, id, `{"at":"2026-11-24T01:00:00Z"}`))
+	assert.Equal(t, http.StatusNoContent, result(t, m.candidate, id, `{"at":"2026-11-24T05:00:00Z"}`))
+	m.assertCompared(t, "CompareRates")
+	m.assertTriggersSettled(t, id)
 }
 
 func TestRunResultIsRejected(t *testing.T) {
@@ -432,9 +545,16 @@ func TestRunExpires(t *testing.T) {
 		id := m.handle(t, "RefreshRates", tick)
 		next(t, runs)
 		assert.Equal(t, http.StatusNoContent, result(t, m.candidate, id, `{}`))
-		time.Sleep(400 * time.Millisecond)
+		// The next run expires after this one, and the candidate reports no result for it, so
+		// the candidate is quarantined once both have expired. Only the second may have caused it.
+		later := m.handle(t, "CompareRates", tick)
+		next(t, runs)
+		assert.Equal(t, http.StatusNoContent, result(t, m.reference, later, tick))
+		assert.Equal(t, model.QuarantineReason{
+			Kind:    model.QuarantineUnable,
+			Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: script.Protocol, Route: "CompareRates"}),
+		}, m.quarantine(t).Reason, assert.Exclude[string]())
 		assert.Equal(t, http.StatusNotFound, result(t, m.reference, id, `{}`))
-		m.assertNotQuarantined(t)
 	})
 }
 
@@ -493,6 +613,61 @@ func TestTriggers(t *testing.T) {
 			}),
 		},
 		{
+			name: "CompareAcceptsPayloadsTheFunctionAccepts",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "CompareAudit", `{"at":"2026-11-24T01:00:00Z"}`, id))
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.candidate, "CompareAudit", `{"at":"2026-11-24T05:00:00Z"}`, id))
+			},
+		},
+		{
+			name: "CompareRejectsPayloadsTheFunctionRejects",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "CompareAudit", `{"at":"2026-11-24T01:00:00Z"}`, id))
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.candidate, "CompareAudit", `{"at":"2026-11-25T01:00:00Z"}`, id))
+			},
+			expected: Some(model.QuarantineReason{
+				Kind:    model.QuarantineDivergent,
+				Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: script.Protocol, Route: "CompareAudit"}),
+			}),
+		},
+		{
+			name: "NormalisedPayloadsPairByWhatNormaliseReturns",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "DayAudit", `{"at":"2026-11-24T01:00:00Z"}`, id))
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.candidate, "DayAudit", `{"at":"2026-11-24T05:00:00Z"}`, id))
+			},
+		},
+		{
+			name: "UndeclaredTypesPairByPayload",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "SendEmail", `{"to":"a"}`, id))
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.candidate, "SendEmail", `{"to":"a"}`, id))
+			},
+		},
+		{
+			name: "IgnoredReferenceTriggerIsNotPaired",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "IgnoredAudit", tick, id))
+			},
+		},
+		{
+			name: "IgnoredCandidateTriggerQuarantines",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "IgnoredAudit", tick, id))
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.candidate, "IgnoredAudit", tick, id))
+			},
+			expected: Some(model.QuarantineReason{
+				Kind:    model.QuarantineUnmatched,
+				Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: script.Protocol, Route: "IgnoredAudit"}),
+			}),
+		},
+		{
 			name: "CandidateTriggerOutsideRequest",
 			trigger: func(t *testing.T, m *mirror, _ Option[engine.RequestID]) {
 				t.Helper()
@@ -515,8 +690,7 @@ func TestTriggers(t *testing.T) {
 				assert.Equal(t, expected, m.quarantine(t).Reason, assert.Exclude[string]())
 				return
 			}
-			time.Sleep(400 * time.Millisecond)
-			m.assertNotQuarantined(t)
+			m.assertTriggersSettled(t, id)
 		})
 	}
 }

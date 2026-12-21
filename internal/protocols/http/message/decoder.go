@@ -6,16 +6,21 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
+	"github.com/grafana/sobek"
 	"google.golang.org/protobuf/types/descriptorpb"
 
 	"github.com/block/spectre/internal/comparison"
+	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/engine"
+	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/http/codec"
 	"github.com/block/spectre/internal/protocols/http/route"
 	"github.com/block/spectre/internal/protocols/http/rpc"
@@ -44,21 +49,59 @@ func New(scripts *comparison.Scripts, handle script.Handle, set *descriptorpb.Fi
 	if err != nil {
 		return nil, errors.Wrap(err, "configure wire decoding")
 	}
-	for _, declared := range routes.Requests() {
-		if exactRequest(declared.Type) {
-			continue // Wildcards only select these endpoints, and bind nothing.
+	d := &Decoder{schema: loaded, operations: operations, codec: wire, routes: routes, scripts: scripts, handle: handle, maxBodyBytes: maxBodyBytes}
+	if err := d.checkBindings(handle.Declared(scripts.Program()).Egress.Rules); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+// checkBindings checks that every wildcard of a rule's pattern binds a field of the type that the
+// rule decodes requests as. Rules after a map rule may decode nothing from the wire, so are not checked.
+func (d *Decoder) checkBindings(egress []script.EgressRule) error {
+	mapped := false
+	for _, rule := range egress {
+		_, maps := rule.Action.(rules.ActionMap)
+		if mapped && !maps {
+			continue
 		}
-		root, err := loaded.Type(declared.Type)
-		if err != nil {
-			return nil, errors.Wrapf(err, "resolve endpoint %q", declared.Pattern)
-		}
-		for _, name := range route.Wildcards(declared.Pattern) {
-			if _, err := resolveBinding(root, name, false); err != nil {
-				return nil, errors.Wrapf(err, "bind endpoint %q wildcard %q", declared.Pattern, name)
+		mapped = mapped || maps
+		for _, name := range decodedTypes(rule.Action) {
+			if err := d.checkBinding(rule, name); err != nil {
+				return err
 			}
 		}
 	}
-	return &Decoder{schema: loaded, operations: operations, codec: wire, routes: routes, scripts: scripts, handle: handle, maxBodyBytes: maxBodyBytes}, nil
+	return nil
+}
+
+// checkBinding checks that every wildcard of a rule's pattern binds a field of the type name.
+func (d *Decoder) checkBinding(rule script.EgressRule, name schema.TypeRef) error {
+	if exactRequest(requestTypeName(name)) {
+		return nil // Wildcards only select these requests, and bind nothing.
+	}
+	root, err := d.schema.Type(name)
+	if err != nil {
+		return errors.Wrapf(err, "resolve %s", rule.Selector)
+	}
+	for _, wildcard := range route.Wildcards(rule.Selector.Pattern) {
+		if _, err := resolveBinding(root, wildcard, false); err != nil {
+			return errors.Wrapf(err, "bind %s wildcard %q", rule.Selector, wildcard)
+		}
+	}
+	return nil
+}
+
+// decodedTypes are the types that a rule decodes requests as: both of a map rule's, and otherwise the one
+// that a request is first decoded as.
+func decodedTypes(action rules.Action) []schema.TypeRef {
+	if action, maps := action.(rules.ActionMap); maps {
+		return action.Types
+	}
+	if name, decodes := requestTypeOf(action, model.Reference).Get(); decodes {
+		return []schema.TypeRef{name}
+	}
+	return nil
 }
 
 // Request is one captured dependency request.
@@ -81,34 +124,33 @@ type Request struct {
 	Digest Option[Digest]
 }
 
-// Request decodes a dependency request as its declared type, or as its RPC
-// method's input. An error means the request cannot be identified.
-func (d *Decoder) Request(request Request) (schema.Value, error) {
+// decodeRequestAs decodes a request as the named type, with the path wildcards of the rule that
+// declared it. With no name, as an RPC method's input.
+func (d *Decoder) decodeRequestAs(request Request, name Option[schema.TypeRef], wildcards map[string]string) (schema.Value, error) {
 	if request.Overflow {
 		return nil, errors.New("request exceeds the comparison size limit")
 	}
-	endpoint, wildcards, declared := d.routes.Request(request.Method, request.Host, request.Path)
-	if declared && exactRequest(endpoint.Type) {
-		return d.decodeExactRequest(endpoint.Type, request)
+	declared, isDeclared := name.Get()
+	if isDeclared && exactRequest(declared) {
+		return d.decodeExactRequest(declared, request)
 	}
 	selected, err := requestWire(request.Header.Get("Content-Type"))
-	if declared && selected != wireGRPC && selected != wireProtobuf {
+	if isDeclared && selected != wireGRPC && selected != wireProtobuf {
 		selected, err = wireHTTPJSON, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	name := endpoint.Type
-	if !declared {
+	if !isDeclared {
 		operation, err := d.conventionalMethod(request.Path)
 		if err != nil {
 			return nil, err
 		}
-		name = operation.Request
+		declared = operation.Request
 	}
-	root, err := d.schema.Type(name)
+	root, err := d.schema.Type(declared)
 	if err != nil {
-		return nil, errors.Wrap(err, "endpoint type is unusable")
+		return nil, errors.Wrap(err, "request type is unusable")
 	}
 	instance, err := d.decodeRequest(root, selected, request, wildcards)
 	if err != nil {
@@ -117,11 +159,15 @@ func (d *Decoder) Request(request Request) (schema.Value, error) {
 	return instance, nil
 }
 
-// DigestsRequest reports whether a request pairs by its body's digest, so the body
-// must be hashed whole rather than captured.
-func (d *Decoder) DigestsRequest(method, host, path string) bool {
-	endpoint, _, declared := d.routes.Request(method, host, path)
-	return declared && endpoint.Type == script.BytesRequest
+// requestTypeName is the schema type that requests of a type name from a script decode as.
+func requestTypeName(name schema.TypeRef) schema.TypeRef {
+	switch name {
+	case javascript.TextTypeName:
+		return script.TextRequest
+	case javascript.BytesTypeName:
+		return script.BytesRequest
+	}
+	return name
 }
 
 // exactRequest reports whether an endpoint pairs requests by their exact path, query,
@@ -168,8 +214,8 @@ func (d *Decoder) decodeExactRequest(name schema.TypeRef, request Request) (sche
 	return errors.WithStack2(schema.As(declared, object))
 }
 
-// SourceResponse decodes a successful response to a dependency request with method and header as name,
-// for replacements to read. Any other response is a failure.
+// SourceResponse decodes a successful response to a dependency request with method and header as the
+// type named by a script, for replacements to read. Any other response is a failure.
 func (d *Decoder) SourceResponse(method string, header http.Header, name schema.TypeRef, response Response) engine.Content {
 	status := Some(strconv.Itoa(response.StatusCode))
 	if response.StatusCode != http.StatusOK {
@@ -179,11 +225,11 @@ func (d *Decoder) SourceResponse(method string, header http.Header, name schema.
 	if err != nil {
 		requested = wireHTTPJSON
 	}
-	declared, err := d.schema.Type(name)
+	declared, err := d.bodyType(name)
 	if err != nil {
-		return engine.Content{Status: status, Failure: Some(errors.Wrap(err, "endpoint type is unusable"))}
+		return engine.Content{Status: status, Failure: Some(errors.Wrap(err, "response type is unusable"))}
 	}
-	content := d.matched(script.ActionMatch{Type: declared}, requested, method).decode(response)
+	content := d.matched(declared, requested, method).decode(response)
 	if _, decoded := content.Message.Get(); decoded || content.Failure.Ok() {
 		return content
 	}
@@ -224,7 +270,7 @@ func (d *Decoder) Responses(method, path, rawQuery string, header http.Header) R
 	if excludedRequestPath(path) {
 		return ignoredResponsePlan(d, request, "gRPC namespace is excluded from response comparison")
 	}
-	rules, ignored := d.routes.Responses(method, path, header)
+	selectable, ignored := d.routes.Responses(method, path, header)
 	if reason, ok := ignored.Get(); ok {
 		return ignoredResponsePlan(d, request, reason)
 	}
@@ -232,35 +278,74 @@ func (d *Decoder) Responses(method, path, rawQuery string, header http.Header) R
 	if operation, streaming := d.streamingMethod(path); streaming {
 		return unsupportedResponsePlan(d, request, "streaming RPC comparison is not supported: "+operation)
 	}
-	requested, err := requestWire(header.Get("Content-Type"))
-	if err != nil {
-		requested = wireHTTPJSON
+	return newResponsePlan(d, request, selectable, d.unruled(method, path, rawQuery, header))
+}
+
+// firstResponse selects the codec for the first stage before a response body is captured.
+func (d *Decoder) firstResponse(ctx context.Context, plan rules.Plan[script.IngressSelector], request script.Request, response script.Response) (Option[script.Rule], error) {
+	return errors.WithStack2(script.First(ctx, d.scripts, d.handle, plan, request, response))
+}
+
+// runIngress runs a response pipeline with one evaluator's rule functions.
+func (d *Decoder) runIngress(ctx context.Context, run func(callbacks rules.Callbacks) error) error {
+	return errors.WithStack(d.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
+		return run(d.handle.Instance(evaluator).Ingress)
+	}))
+}
+
+// bodyType returns the type that bodies decode as for a type name that a rule was called with.
+func (d *Decoder) bodyType(name schema.TypeRef) (schema.Type, error) {
+	switch name {
+	case javascript.TextTypeName:
+		return schema.StringType{}, nil
+	case javascript.BytesTypeName:
+		name = script.Digest
+	case javascript.UnknownTypeName:
+		return schema.UnknownType{}, nil
 	}
-	return newResponsePlan(d, request, rules, requested, d.unruled(method, path, rawQuery, header))
+	declared, err := d.schema.Named(name)
+	return declared, errors.WithStack(err)
 }
 
-// selectRule returns the first of rules that selects a response.
-func (d *Decoder) selectRule(ctx context.Context, rules []script.Rule, request script.Request, response script.Response) (Option[script.Rule], error) {
-	return errors.WithStack2(script.SelectRule(ctx, d.scripts, d.handle, rules, request, response))
+// mappedStatus is a response's HTTP status, which a map rule may have removed.
+func mappedStatus(status Option[string]) (Option[int], error) {
+	text, ok := status.Get()
+	if !ok {
+		return None[int](), nil
+	}
+	code, err := strconv.Atoi(text)
+	if err != nil {
+		return None[int](), errors.Errorf("status %q is not an HTTP status", text)
+	}
+	return Some(code), nil
 }
 
-// normaliser applies rule's response normaliser to a response with status and message.
-// Only HTTP statuses are numbers, so any other status cannot be normalised.
-func (d *Decoder) normaliser(rule script.Rule, status Option[string], message Option[schema.Value]) engine.Normaliser {
-	return func(ctx context.Context) (Option[string], Option[schema.Value], error) {
-		code, err := strconv.Atoi(status.Default(""))
+// comparer checks the responses a compare rule pairs with the rule's function.
+func (d *Decoder) comparer(action rules.ActionCompare, description string) engine.Comparer {
+	return func(ctx context.Context, reference, candidate engine.Content) (bool, error) {
+		payloads := []script.Payload{}
+		for _, content := range []engine.Content{reference, candidate} {
+			code, err := mappedStatus(content.Status)
+			if err != nil {
+				return false, errors.Wrap(err, description)
+			}
+			payloads = append(payloads, script.Payload{Status: code, Body: content.Message})
+		}
+		index, ok := action.Callback.Get()
+		if !ok {
+			return false, errors.Errorf("%s has no compare function", description)
+		}
+		declared, err := d.bodyType(action.Types[0])
 		if err != nil {
-			return None[string](), None[schema.Value](), errors.Errorf("rule %s needs an HTTP status", rule)
+			return false, err
 		}
-		normalisedCode, normalisedMessage, err := script.NormaliseResponse(ctx, d.scripts, d.handle, rule, code, message)
-		if err != nil {
-			return None[string](), None[schema.Value](), errors.Wrapf(err, "normalise response with rule %s", rule)
-		}
-		normalisedStatus := None[string]()
-		if normalisedCode, present := normalisedCode.Get(); present {
-			normalisedStatus = Some(strconv.Itoa(normalisedCode))
-		}
-		return normalisedStatus, normalisedMessage, nil
+		equivalent := false
+		err = d.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
+			var compareErr error
+			equivalent, compareErr = d.handle.Instance(evaluator).Ingress.Compare(index, script.PayloadCodec(declared), payloads[0], payloads[1])
+			return errors.WithStack(compareErr)
+		})
+		return equivalent, errors.Wrapf(err, "compare with %s", description)
 	}
 }
 
@@ -289,24 +374,24 @@ func (d *Decoder) unruled(method, path, rawQuery string, header http.Header) dec
 	return newDecoding(d, output, selected, method)
 }
 
-// matched decodes the responses a rule selects as its type. Their bodies are HTTP
+// matched decodes the responses a rule selects as declared. Their bodies are HTTP
 // JSON unless the request is gRPC or protobuf, whose messages need an object type.
-func (d *Decoder) matched(action script.ActionMatch, requested wire, method string) decoding {
+func (d *Decoder) matched(declared schema.Type, requested wire, method string) decoding {
 	selected := requested
 	if selected != wireGRPC && selected != wireProtobuf {
 		selected = wireHTTPJSON
 	}
-	switch action.Type.(type) {
+	switch declared.(type) {
 	case schema.StringType, *schema.ObjectType:
 	case schema.UnknownType, *schema.UnionType:
 		if selected != wireHTTPJSON {
-			return failedDecoding(errors.Errorf("protobuf responses cannot be decoded as %s", action.Type))
+			return failedDecoding(errors.Errorf("protobuf responses cannot be decoded as %s", declared))
 		}
 	case schema.NumberType, schema.BigIntType, schema.BooleanType, schema.EnumType, schema.NullableType, schema.ListType, schema.MapType,
 		schema.UnionMemberType:
-		return failedDecoding(errors.Errorf("responses cannot be decoded as %s", action.Type))
+		return failedDecoding(errors.Errorf("responses cannot be decoded as %s", declared))
 	}
-	return newDecoding(d, action.Type, selected, method)
+	return newDecoding(d, declared, selected, method)
 }
 
 // connectError returns the type of a Connect error body, which may be empty.
@@ -461,4 +546,172 @@ func (d *Decoder) decodePayload(declared schema.Type, selected wire, header http
 func decodeJSON(data []byte) (schema.Value, error) {
 	payload, err := schema.Decode(schema.UnknownType{}, data)
 	return payload, errors.Wrap(err, "decode JSON")
+}
+
+// Pair says how a request that a replacement builds pairs, for the first rule that decides requests to
+// pattern. The request is a value that a script returned, which the rule's type must accept.
+func (d *Decoder) Pair(callbacks rules.Callbacks, pattern string, request schema.Value) (Pairing, error) {
+	for _, rule := range d.handle.Declared(d.scripts.Program()).Egress.Rules {
+		if rule.Selector.Pattern != pattern {
+			continue
+		}
+		switch action := rule.Action.(type) {
+		case rules.ActionMap:
+			continue
+		case rules.ActionIgnore:
+			return Pairing{}, errors.Errorf("%s ignores its requests, so they cannot be paired", rule.Selector)
+		case rules.ActionMatch:
+			return d.pairMatch(callbacks, rule, action, request)
+		case rules.ActionCompare:
+			return d.pairCompare(rule, action, request)
+		case rules.ActionCombine, rules.ActionSplit:
+			return Pairing{}, errors.Errorf("%s is itself replaced, so it cannot be a source or a target", rule.Selector)
+		}
+	}
+	return Pairing{}, errors.Errorf("no rule declares %s", script.EgressSelector{Pattern: pattern})
+}
+
+// pairMatch says how a request pairs by a match rule, which pairs by the payload its normalise function makes.
+func (d *Decoder) pairMatch(callbacks rules.Callbacks, rule script.EgressRule, action rules.ActionMatch, request schema.Value) (Pairing, error) {
+	payload, err := d.requestAs(action.Types[0], request)
+	if err != nil {
+		return Pairing{}, err
+	}
+	paired, err := d.normalise(callbacks, rule.Selector, action, payload)
+	if err != nil {
+		return Pairing{}, err
+	}
+	return Pairing{Route: model.Route(rule.Selector.Pattern), Payload: payload, Paired: paired, Optional: rule.Optional}, nil
+}
+
+// normalise is what a match rule's normalise function makes of a request, which is the request
+// itself when the rule has none.
+func (d *Decoder) normalise(callbacks rules.Callbacks, selector script.EgressSelector, action rules.ActionMatch, payload schema.Value) (schema.Value, error) {
+	normalise, normalises := action.Normalise.Get()
+	if !normalises {
+		return payload, nil
+	}
+	paired, err := callbacks.Normalise(normalise, d.requestCodec(action.Types[0]), payload)
+	return paired, errors.Wrapf(err, "normalise request with %s", selector)
+}
+
+// pairCompare says how a request pairs by a compare rule, which pairs every request with its checked reference.
+func (d *Decoder) pairCompare(rule script.EgressRule, action rules.ActionCompare, request schema.Value) (Pairing, error) {
+	payload, err := d.requestAs(action.Types[0], request)
+	if err != nil {
+		return Pairing{}, err
+	}
+	return Pairing{Route: model.Route(rule.Selector.Pattern), Payload: payload, Paired: schema.NewNull(), Compare: Some(action), Optional: rule.Optional}, nil
+}
+
+// replyAs checks a value against the response type named by a script. Text responses are strings.
+func (d *Decoder) replyAs(name schema.TypeRef, value schema.Value) (schema.Value, error) {
+	declared, err := d.bodyType(name)
+	if err != nil {
+		return nil, err
+	}
+	checked, err := schema.As(declared, value)
+	return checked, errors.Wrapf(err, "response is not a %s", name)
+}
+
+// SourceReply is the type that replacements read the reference's responses to requests matching
+// pattern as, if any replacement claims them.
+func (d *Decoder) SourceReply(pattern string) Option[schema.TypeRef] {
+	for _, rule := range d.handle.Declared(d.scripts.Program()).Egress.Rules {
+		if action, combines := rule.Action.(rules.ActionCombine); combines && slices.Contains(action.Sources, pattern) {
+			return Some(action.Types[1])
+		}
+	}
+	return None[schema.TypeRef]()
+}
+
+// Accepts reports whether a compare rule's check accepts the candidate's request as the reference's.
+func (d *Decoder) Accepts(ctx context.Context, action rules.ActionCompare, reference, candidate schema.Value) (bool, error) {
+	index, checked := action.Callback.Get()
+	if !checked {
+		return true, nil
+	}
+	accepted := false
+	err := d.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
+		var err error
+		accepted, err = d.handle.Instance(evaluator).Egress.Compare(index, d.requestCodec(action.Types[0]), reference, candidate)
+		return errors.WithStack(err)
+	})
+	return accepted, errors.WithStack(err)
+}
+
+// Combine answers the candidate's request payload with the response that a replacement's using function
+// builds from the reference's replies to the sources, which claim waits for.
+func (d *Decoder) Combine(ctx context.Context, action rules.ActionCombine, payload schema.Value, claim Claim) (schema.Value, error) {
+	var combined schema.Value
+	err := d.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
+		callbacks := d.handle.Instance(evaluator).Egress
+		claims := make([]rules.Claim, 0, len(action.Sources))
+		for _, source := range action.Sources {
+			claims = append(claims, func(scope *javascript.Scope, arguments []sobek.Value) (sobek.Value, error) {
+				if len(arguments) != 1 {
+					return nil, errors.Errorf("a claim of %s takes one request", source)
+				}
+				built, err := scope.Read(arguments[0])
+				if err != nil {
+					return nil, errors.WithStack(err)
+				}
+				pairing, err := d.Pair(callbacks, source, built)
+				if err != nil {
+					return nil, err
+				}
+				reply, err := claim(ctx, source, pairing, action.Types[1])
+				if err != nil {
+					return nil, err
+				}
+				return scope.Value(reply)
+			})
+		}
+		var err error
+		combined, err = callbacks.Combine(action.Callback, d.requestCodec(action.UsingTypes[0]), d.replyCodec(action.UsingTypes[1]), payload, claims)
+		return errors.WithStack(err)
+	})
+	return combined, errors.WithStack(err)
+}
+
+// Requests plans the dependency requests to a method, host and escaped path.
+func (d *Decoder) Requests(method, host, path string) RequestPlan {
+	selected := d.routes.Requests(method, host, path)
+	if operation, streaming := d.streamingMethod(path); streaming {
+		return newRequestPlan(d, selected, false, Some("streaming RPC comparison is not supported: "+operation))
+	}
+	_, err := d.conventionalMethod(path)
+	return newRequestPlan(d, selected, err == nil, None[string]())
+}
+
+// runEgress runs fn with the egress rules' functions in a fresh evaluator, unless scripted is false
+// and no function can be called.
+func (d *Decoder) runEgress(ctx context.Context, scripted bool, fn func(callbacks rules.Callbacks) error) error {
+	if !scripted {
+		var none rules.Callbacks
+		return fn(none)
+	}
+	return errors.WithStack(d.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
+		return fn(d.handle.Instance(evaluator).Egress)
+	}))
+}
+
+// requestCodec reads payloads that functions return as the request type named by a script.
+func (d *Decoder) requestCodec(name schema.TypeRef) rules.Codec[schema.Value] {
+	return rules.CheckedCodec(rules.Unchecked, func(payload schema.Value) (schema.Value, error) { return d.requestAs(name, payload) })
+}
+
+// replyCodec reads payloads that functions return as the response type named by a script.
+func (d *Decoder) replyCodec(name schema.TypeRef) rules.Codec[schema.Value] {
+	return rules.CheckedCodec(rules.Unchecked, func(payload schema.Value) (schema.Value, error) { return d.replyAs(name, payload) })
+}
+
+// requestAs checks a value against the request type named by a script.
+func (d *Decoder) requestAs(name schema.TypeRef, value schema.Value) (schema.Value, error) {
+	declared, err := d.schema.Type(requestTypeName(name))
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	checked, err := schema.As(declared, value)
+	return checked, errors.Wrapf(err, "request is not a %s", name)
 }

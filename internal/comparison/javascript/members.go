@@ -11,7 +11,7 @@ type Members[D, I any] struct {
 	// Ingress and Egress are installed as ingress.<protocol> and egress.<protocol>.
 	Ingress Option[sobek.Value]
 	Egress  Option[sobek.Value]
-	// Declared returns what scripts have declared so far. D must hold no runtime values.
-	Declared func() D
+	// Declared returns what scripts declared, or why it is incomplete. D must hold no runtime values.
+	Declared func() (D, error)
 	Instance I
 }

@@ -12,7 +12,6 @@ import (
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols"
-	"github.com/block/spectre/internal/protocols/event/script"
 	"github.com/block/spectre/internal/schema"
 )
 
@@ -57,9 +56,10 @@ func newRuns(mapper *mapper, ingress protocols.Side, timeout time.Duration, queu
 
 // run is one shadowed run. runs.mu guards its flags and the candidate's waiting result.
 type run struct {
-	id       engine.RequestID
-	event    script.Handled
-	delivery delivery
+	id engine.RequestID
+	// eventType is the reference's event type.
+	eventType string
+	delivery  delivery
 	// base carries the reference handle's logger, and is never cancelled.
 	base context.Context
 	// reference and candidate are the run's exchanges at the ingress points.
@@ -70,20 +70,22 @@ type run struct {
 	delivered         bool
 	referenceReported bool
 	candidateReported bool
+	// referenceValue is the reference's result, which a compare rule checks the candidate's against.
+	referenceValue schema.Value
 	// candidateResult waits for the reference's result, which ingress must receive first.
 	candidateResult Option[engine.Response]
 }
 
 // start makes a handled event a mirrored ingress request and queues it for the candidate,
-// returning its run ID unless no candidate stream can take it.
-func (r *runs) start(ctx context.Context, event script.Handled, delivered delivery) Option[engine.RequestID] {
-	route := model.Route(event.Type)
+// returning its run ID unless no candidate stream can take it. Ignored says why ingress never compares it.
+func (r *runs) start(ctx context.Context, eventType string, delivered delivery, ignored Option[string]) Option[engine.RequestID] {
+	route := model.Route(eventType) //nolint:typeboundary // Routes are event types.
 	request := func(context.Context) (schema.Value, error) { return delivered.Payload, nil }
-	decision, err := r.ingress.Reference.ProcessRequest(ctx, None[engine.RequestID](), route, None[string](), request)
+	decision, err := r.ingress.Reference.ProcessRequest(ctx, None[engine.RequestID](), route, ignored, request)
 	reference, forwarded := decision.(engine.DecisionForward)
 	id, identified := reference.RequestID.Get()
 	if err != nil || !forwarded || !identified {
-		logger.FromContext(ctx).ErrorContext(ctx, "Ingress refused a handled event", "type", event.Type, "error", err)
+		logger.FromContext(ctx).ErrorContext(ctx, "Ingress refused a handled event", "type", eventType, "error", err)
 		return None[engine.RequestID]()
 	}
 	// The candidate joins at once, because ingress drops a request no candidate has joined
@@ -97,13 +99,13 @@ func (r *runs) start(ctx context.Context, event script.Handled, delivered delive
 	}
 	delivered.RunID = id.String()
 	shadowed := &run{
-		id: id, event: event, delivery: delivered, base: context.WithoutCancel(ctx),
+		id: id, eventType: eventType, delivery: delivered, base: context.WithoutCancel(ctx),
 		reference: reference.Exchange, candidate: candidate.Exchange,
 	}
 	if !r.offer(shadowed) {
 		r.abandon(shadowed, "no candidate stream can take the run")
 		logger.FromContext(ctx).InfoContext(ctx, "Run is not shadowed, because no candidate stream can take it",
-			"event", logger.EventCorrelation, "type", event.Type)
+			"event", logger.EventCorrelation, "type", eventType)
 		return None[engine.RequestID]()
 	}
 	return Some(id)
@@ -190,12 +192,13 @@ func (r *runs) referenceResult(ctx context.Context, id engine.RequestID, value s
 		return errResultRepeated
 	}
 	shadowed.referenceReported = true
+	shadowed.referenceValue = value
 	candidate, waiting := shadowed.candidateResult.Get()
 	if waiting {
 		r.remove(shadowed)
 	}
 	r.mu.Unlock()
-	r.ingress.Reference.ProcessResponse(ctx, shadowed.reference, r.referenceResponse(shadowed.event.Result, value))
+	r.ingress.Reference.ProcessResponse(ctx, shadowed.reference, r.referenceResponse(shadowed.eventType, value))
 	if waiting {
 		r.ingress.Candidate.ProcessResponse(context.WithoutCancel(ctx), shadowed.candidate, candidate)
 	}
@@ -213,7 +216,7 @@ func (r *runs) candidateResult(ctx context.Context, id engine.RequestID, value s
 		return errRunUnknown
 	case !shadowed.delivered:
 		r.mu.Unlock()
-		r.ingress.Quarantiner.Quarantine(ctx, reason(model.QuarantinePairing, model.Ingress, shadowed.event.Type,
+		r.ingress.Quarantiner.Quarantine(ctx, reason(model.QuarantinePairing, model.Ingress, shadowed.eventType,
 			errRunUndelivered.Error()))
 		return errRunUndelivered
 	case shadowed.candidateReported:
@@ -221,7 +224,7 @@ func (r *runs) candidateResult(ctx context.Context, id engine.RequestID, value s
 		return errResultRepeated
 	}
 	shadowed.candidateReported = true
-	response := r.candidateResponse(shadowed.event.Result, value)
+	response := r.candidateResponse(shadowed, value)
 	if !shadowed.referenceReported {
 		shadowed.candidateResult = Some(response)
 		r.mu.Unlock()
@@ -273,10 +276,10 @@ func (r *runs) expire(id engine.RequestID) {
 	if !shadowed.referenceReported {
 		r.abandon(shadowed, "the reference reported no result within the run timeout")
 		logger.FromContext(shadowed.base).InfoContext(shadowed.base, "Run expired without the reference's result",
-			"event", logger.EventCorrelation, "type", shadowed.event.Type)
+			"event", logger.EventCorrelation, "type", shadowed.eventType)
 		return
 	}
-	r.ingress.Quarantiner.Quarantine(shadowed.base, reason(model.QuarantineUnable, model.Ingress, shadowed.event.Type,
+	r.ingress.Quarantiner.Quarantine(shadowed.base, reason(model.QuarantineUnable, model.Ingress, shadowed.eventType,
 		"the candidate reported no result within the run timeout"))
 	r.ingress.Candidate.Unable(cancelled(shadowed.base), shadowed.candidate, errors.New("the run expired"))
 }
@@ -320,24 +323,32 @@ func (r *runs) abandon(shadowed *run, why string) {
 	}
 }
 
-func (r *runs) referenceResponse(comparison Option[script.Comparison], value schema.Value) engine.Response {
+func (r *runs) referenceResponse(eventType string, value schema.Value) engine.Response {
 	return engine.Response{Raw: noRaw{}, Decode: func(ctx context.Context) engine.Content {
-		return resultContent(r.mapper.referenceResult(ctx, comparison, value))
+		return r.mapper.referenceResult(ctx, eventType, value)
 	}}
 }
 
-func (r *runs) candidateResponse(comparison Option[script.Comparison], value schema.Value) engine.Response {
-	return engine.Response{Raw: noRaw{}, Decode: func(context.Context) engine.Content {
-		return resultContent(r.mapper.candidateResult(comparison, value))
+// candidateResponse is the candidate's result as ingress compares it. A compare rule's check
+// quarantines the candidate when it fails.
+func (r *runs) candidateResponse(shadowed *run, value schema.Value) engine.Response {
+	return engine.Response{Raw: noRaw{}, Decode: func(ctx context.Context) engine.Content {
+		content, accepted := r.mapper.candidateResult(ctx, shadowed.eventType, r.referenceValueOf(shadowed), value)
+		if !accepted {
+			r.ingress.Quarantiner.Quarantine(ctx, reason(model.QuarantineDivergent, model.Ingress, shadowed.eventType,
+				"the candidate's result differs from the reference's"))
+		}
+		return content
 	}}
 }
 
-// resultContent is a run result as ingress compares it.
-func resultContent(value schema.Value, err error) engine.Content {
-	if err != nil {
-		return engine.Content{Failure: Some(err)}
-	}
-	return engine.Content{Status: Some(resultStatus), Message: Some(value)}
+// referenceValueOf is the result that the reference reported for a run.
+//
+//nolint:narrowdeps // The run's fields are guarded by runs.mu, which only runs holds.
+func (r *runs) referenceValueOf(shadowed *run) schema.Value {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return shadowed.referenceValue
 }
 
 // cancelled is a context that is already cancelled, carrying ctx's values.

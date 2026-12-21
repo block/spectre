@@ -81,14 +81,18 @@ type Response struct {
 	Raw Raw
 	// Latency is the time to the first response byte, or zero if unmeasured.
 	Latency time.Duration
-	// Decode is called to compare, on the candidate's time rather than the reference's,
-	// or when a replacement's source response finishes. The engine still holds Raw.
+	// Decode is called to compare, on the candidate's time rather than the reference's.
+	// The engine still holds Raw.
 	Decode func(ctx context.Context) Content
 }
 
 // Normaliser is a protocol's normalisation of one response, which the engine applies
 // at the point it compares, on the candidate's time. A None status is then not compared.
 type Normaliser func(ctx context.Context) (status Option[string], message Option[schema.Value], err error)
+
+// Comparer decides whether a candidate's content is equivalent to the reference's, in place of
+// comparing their messages. Both are normalised first.
+type Comparer func(ctx context.Context, reference, candidate Content) (equivalent bool, err error)
 
 // Content is a response's comparable content. Comparison skips it when Ignored,
 // then checks Status when both sides know it, then Failure, then Message.
@@ -102,9 +106,9 @@ type Content struct {
 	Ignored Option[string]
 	// Normalise applies the protocol's normalisation to this response before comparison.
 	Normalise Option[Normaliser]
-	// Hold is the memory reserved for Message while the engine keeps it after Raw
-	// is released. The engine releases it once it stops offering Message.
-	Hold Option[Raw]
+	// Compare checks the candidate's content against the reference's, instead of comparing messages
+	// and statuses, when both responses have it.
+	Compare Option[Comparer]
 }
 
 // Decision tells a server what to do with a request.
@@ -123,10 +127,5 @@ type DecisionForward struct {
 // server releases Raw once replay finishes.
 type DecisionIntercept struct{ Raw Raw }
 
-// DecisionAnswer answers the request with Message, which the server encodes as
-// a successful response, instead of sending it.
-type DecisionAnswer struct{ Message schema.Value }
-
 func (DecisionForward) decision()   {}
 func (DecisionIntercept) decision() {}
-func (DecisionAnswer) decision()    {}

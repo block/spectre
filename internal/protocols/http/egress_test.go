@@ -537,7 +537,7 @@ func TestEgressRejectsUndecodableEndpoints(t *testing.T) {
 	}{
 		"UnknownWildcardField": {
 			declarations: `spectre.egress.http("GET weather.example/v1/{place}").match<GetForecastRequest>();`,
-			message:      `bind endpoint "GET weather.example/v1/{place}" wildcard "place"`,
+			message:      `bind http("GET weather.example/v1/{place}") wildcard "place"`,
 		},
 		"DescriptorsDisagreeWithSchema": {
 			// The schema declares spectre.sample.v1.GetForecastRequest with a location field.

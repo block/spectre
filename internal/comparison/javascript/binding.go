@@ -41,7 +41,7 @@ func NewBinding[D, I any](
 // nothing to the script module, but still claims the protocol's name.
 func NewEmptyBinding(protocol model.Protocol) Binding {
 	binding, _ := NewBinding(protocol, "", "", nil, func(*Scope) (Members[struct{}, struct{}], error) {
-		return Members[struct{}, struct{}]{Declared: func() struct{} { return struct{}{} }}, nil
+		return Members[struct{}, struct{}]{Declared: func() (struct{}, error) { return struct{}{}, nil }}, nil
 	})
 	return binding
 }

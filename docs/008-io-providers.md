@@ -220,9 +220,6 @@ type Side struct {
 	Health *health.Handler
 	// Nodes are the migration-state nodes with this kind, when the mirror has a state.
 	Nodes Option[[]state.KindNode]
-	// SourceResponse is the type that replacements read an endpoint's responses as.
-	// It is None for every ingress route.
-	SourceResponse func(route model.Route) Option[schema.TypeRef]
 }
 ```
 
@@ -377,9 +374,6 @@ type Scope struct{ /* unexported */ }
 
 func (s *Scope) Runtime() *sobek.Runtime
 func (s *Scope) Schema() *schema.Schema
-// DeclareEndpoint and DeclareReplacement record what the engine itself pairs by.
-func (s *Scope) DeclareEndpoint(endpoint Endpoint)
-func (s *Scope) DeclareReplacement(replacement Replacement, request, response sobek.Callable)
 // Call runs a script callback under the evaluator's timeout, converting values as JSON.
 func (s *Scope) Call(callback sobek.Callable, arguments ...schema.Value) (Option[schema.Value], error)
 ```
@@ -437,7 +431,6 @@ type Content struct {
 	Failure   Option[error]
 	Ignored   Option[string]
 	Normalise Option[Normaliser] // replaces Rule Option[javascript.Rule]
-	Hold      Option[Raw]
 }
 
 // NewEngine takes a quarantiner per direction, because each direction has its own quarantine.
@@ -554,7 +547,7 @@ Besides the schema, the contract then needs these types:
 | --- | --- |
 | `Protocol()` = `"http"` | `model.ProtocolHTTP` |
 | `Kinds()`: `ingress[http]` with `routes`, and `egress[http]` | `state.NodeTypes` |
-| `Scripts()` | A new `script` subpackage. It holds `ingress.http` and `egress.http` from `module.go`, all of `rule.go`, the HTTP evaluator methods, `Scripts.SelectRule` and `NormaliseResponse`, the HTTP half of `spectre.d.ts`, and `spectre.connect`. It uses `{"IngressHTTPRule.match": TypeArgumentsBody}`. Egress endpoints and replacements go through `Scope.DeclareEndpoint` and `DeclareReplacement`. |
+| `Scripts()` | A new `script` subpackage. It holds `ingress.http` and `egress.http` from `module.go`, all of `rule.go`, the HTTP evaluator methods, `Scripts.SelectRule` and `NormaliseResponse`, the HTTP half of `spectre.d.ts`, and `spectre.connect`. It uses `{"IngressHTTPRule.match": TypeArgumentsBody}`. |
 | Operations | `schema.Operation`, built from `schema.Methods()`, and the method checks from `descriptors/agreement.go`. |
 | `Config` | One type that merges `IngressConfig`, `EgressConfig`, the HTTP fields of `ProxyConfig`, and `Reflection`, `Destinations`, `Descriptors` and `CandidateStartupTimeout` from `proxies.Config`. Flag names do not change, and it has no prefix. |
 | `Listens` | `ingress`, `reference-egress` and `candidate-egress`. |
@@ -573,7 +566,7 @@ These parts move out of the package:
 | --- | --- |
 | `Protocol()` = `"mysql"` | `mysqlserver.Protocol` |
 | `Kinds()`: `egress[mysql]`, with no settings | New. |
-| `Scripts()` | The `scripted` subpackage. It holds `egress.mysql.statement(s)` from `module.go`, `statements.go`, the MySQL evaluator code, `Scripts.CombineStatements` and `SplitStatement`, the MySQL half of `spectre.d.ts`, and `spectre.mysql`. It uses `TypeArgumentsCheckOnly` for the `EgressMySQL*` methods, which replaces `mysqlOwner`. |
+| `Scripts()` | The `scripted` subpackage. It holds `egress.mysql(pattern)` from `module.go`, `statements.go`, the MySQL evaluator code, `Scripts.CombineStatements` and `SplitStatement`, the MySQL half of `spectre.d.ts`, and `spectre.mysql`. It uses `TypeArgumentsCheckOnly` for the `EgressMySQL*` methods, which replaces `mysqlOwner`. |
 | `Config` | `mysqlserver.Config`, which wraps its fields with the `mysql-` prefix itself. |
 | `Listens` | `reference` and `candidate` when `Upstream` is set, otherwise none. |
 | `New` | `mysqlserver.New` plus `scripted.New(handle, exact.New())`, moved out of `startMySQL`. It uses `Runtime.Egress`. When MySQL is disabled it returns a server that only waits for ctx. |

@@ -595,6 +595,50 @@ func TestRulesCompareOnlyTheStatusOfServerErrors(t *testing.T) {
 	}
 }
 
+// Map, match, compare and ignore rules decide whether the two responses are equivalent.
+func TestIngressRulesDecideEquivalence(t *testing.T) {
+	candidateAddress := acceptingAddress(t)
+	for name, test := range map[string]struct {
+		path      string
+		reference string
+		candidate string
+		expected  comparisonRecord
+	}{
+		"MatchEqual": {path: "/compared/item", reference: "same", candidate: "same", expected: comparisonRecord{Outcome: "equivalent"}},
+		"MatchDiffers": {
+			path: "/compared/item", reference: "one", candidate: "two",
+			expected: comparisonRecord{Outcome: "divergent", Differences: []string{"~ $.value"}},
+		},
+		"MapPassesOnToMatch": {path: "/mapped/item", reference: "same", candidate: "SAME", expected: comparisonRecord{Outcome: "equivalent"}},
+		"MapStillDiffers": {
+			path: "/mapped/item", reference: "one", candidate: "TWO",
+			expected: comparisonRecord{Outcome: "divergent", Differences: []string{"~ $.value"}},
+		},
+		"CompareAccepts": {path: "/checked/item", reference: "one", candidate: "two", expected: comparisonRecord{Outcome: "equivalent"}},
+		"CompareRejects": {path: "/checked/item", reference: "one", candidate: "three", expected: comparisonRecord{Outcome: "divergent", Differences: []string{"~ $"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+				value := test.reference
+				if request.URL.Host == candidateAddress {
+					value = test.candidate
+				}
+				return jsonResponse(request, `{"value":"`+value+`"}`), nil
+			})
+			logs := &syncBuffer{}
+			ctx := withLogs(t, logs)
+			handler := newTestHandlerWithFakeBackends(t, candidateAddress, transport)
+			serveIngress(ctx, t, handler)
+
+			handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodGet, "http://proxy.example"+test.path, nil))
+
+			test.expected.Event, test.expected.Protocol, test.expected.Route = "correlation", "http", "GET "+test.path
+			assert.Equal(t, []comparisonRecord{test.expected}, waitForRecords[comparisonRecord](t, logs, "Response comparison completed", 1))
+			assert.NoError(t, handler.Shutdown(t.Context()))
+		})
+	}
+}
+
 // Bytes compares bodies past the comparison limit by their decoded digest.
 func TestComparesLargeResponsesAsBytes(t *testing.T) {
 	candidateAddress := acceptingAddress(t)
@@ -1906,8 +1950,8 @@ func acceptingAddress(t *testing.T) string {
 	return listener.Addr().String()
 }
 
-// ingressScript compares or ignores the /compared and /ignored fixture routes, and
-// compares only the status of /failing server errors.
+// ingressScript compares, maps, checks or ignores the fixture routes, and compares only the
+// status of /failing server errors.
 const ingressScript = `
 import { ingress, type Bytes, type Text } from "spectre";
 import type { Payload } from "test";
@@ -1915,6 +1959,9 @@ ingress.http("GET /failing/{name}").status((status) => status >= 500).match<Text
 ingress.http("GET /compared/{name}").match<Payload>();
 ingress.http("POST /compared/{name}").match<Payload>();
 ingress.http("GET /ignored/{name}").ignore();
+ingress.http("GET /mapped/{name}").map<Payload, Payload>(({ status, body }, side) => ({ status, body: { value: side === "reference" ? (body?.value ?? "").toUpperCase() : (body?.value ?? "") } }));
+ingress.http("GET /mapped/{name}").match<Payload>();
+ingress.http("GET /checked/{name}").compare<Payload>((reference, candidate) => reference.body?.value?.length === candidate.body?.value?.length);
 ingress.http("/download/{name}").match<Bytes>();
 ingress.http("GET /archive/{name}").responseHeader("X-Archive", "yes").match<Bytes>();
 ingress.http("GET /archive/{name}").ignore();

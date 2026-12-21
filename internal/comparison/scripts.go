@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"os"
-	"slices"
 	"time"
 
 	"github.com/alecthomas/errors"
@@ -25,7 +24,7 @@ type Scripts struct {
 }
 
 // New loads every script in the configured directory, type-checked against the bindings'
-// script API, and checks that each declared endpoint type exists.
+// script API.
 func New(ctx context.Context, config Config, bindings []javascript.Binding) (*Scripts, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
@@ -41,14 +40,6 @@ func New(ctx context.Context, config Config, bindings []javascript.Binding) (*Sc
 	}
 	loaded := program.Schema()
 	scripts := &Scripts{program: program, timeout: config.ComparisonTimeout}
-	for _, endpoint := range scripts.Endpoints() {
-		if _, err := loaded.Type(endpoint.Type()); err != nil {
-			return nil, errors.Wrapf(err, "resolve endpoint %q", endpoint.Pattern())
-		}
-	}
-	if err := checkReplacements(scripts.program.Replacements(), scripts.Endpoints()); err != nil {
-		return nil, err
-	}
 	scripts.plan, err = comparisoninternal.NewPlan(loaded, program.Fields(), program.Messages())
 	if err != nil {
 		return nil, errors.Wrap(err, "prepare comparison plan")
@@ -87,87 +78,6 @@ func (s *Scripts) Evaluate(ctx context.Context, function func(evaluator *javascr
 	return function(evaluator)
 }
 
-// Endpoints returns every declared endpoint, ingress first, in declaration order.
-func (s *Scripts) Endpoints() []javascript.Endpoint {
-	return append(s.program.Endpoints(model.Ingress), s.program.Endpoints(model.Egress)...)
-}
-
-// Replacements returns the egress replacements in declaration order.
-func (s *Scripts) Replacements() []javascript.Replacement {
-	return s.program.Replacements()
-}
-
-// checkReplacements requires each source to be an endpoint that pairs its own
-// requests, and the replacements of one source to decode its responses alike.
-func checkReplacements(replacements []javascript.Replacement, endpoints []javascript.Endpoint) error {
-	responses := map[string]schema.TypeRef{}
-	for _, replacement := range replacements {
-		index := slices.IndexFunc(endpoints, func(endpoint javascript.Endpoint) bool {
-			return endpoint.Direction() == model.Egress && endpoint.Pattern() == replacement.Source()
-		})
-		if index < 0 {
-			return errors.Errorf("%s: source endpoint is not declared", replacement)
-		}
-		if slices.ContainsFunc(replacements, func(other javascript.Replacement) bool { return other.Pattern() == replacement.Source() }) {
-			return errors.Errorf("%s: source endpoint itself replaces another", replacement)
-		}
-		if declared := endpoints[index].Type(); declared != replacement.SourceRequest() {
-			return errors.Errorf("%s: source requests are %s, not %s", replacement, declared, replacement.SourceRequest())
-		}
-		if response, seen := responses[replacement.Source()]; seen && response != replacement.SourceResponse() {
-			return errors.Errorf("%s: source responses are decoded as both %s and %s", replacement, response, replacement.SourceResponse())
-		}
-		responses[replacement.Source()] = replacement.SourceResponse()
-	}
-	return nil
-}
-
-// ReplaceRequest maps a request to a replacing endpoint to the source request it pairs with.
-func (s *Scripts) ReplaceRequest(ctx context.Context, replacement javascript.Replacement, request schema.Value) (schema.Value, error) {
-	return s.replace(ctx, replacement.SourceRequest(), func(evaluator *javascript.Evaluator) (schema.Value, error) {
-		return errors.WithStack2(evaluator.ReplaceRequest(replacement, request))
-	})
-}
-
-// ReplaceResponse builds the answer to a request to a replacing endpoint from a
-// reference response to its source.
-func (s *Scripts) ReplaceResponse(ctx context.Context, replacement javascript.Replacement, request, reference schema.Value) (schema.Value, error) {
-	expected, err := s.Schema().Type(replacement.SourceResponse())
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	if !reference.Type().Equal(expected) {
-		return nil, errors.Errorf("source reference response is %s, not %s", reference.Type(), expected)
-	}
-	return s.replace(ctx, replacement.Response(), func(evaluator *javascript.Evaluator) (schema.Value, error) {
-		return errors.WithStack2(evaluator.ReplaceResponse(replacement, request, reference))
-	})
-}
-
-// replace runs one replacement function in a fresh evaluator and validates its result as typeName.
-func (s *Scripts) replace(ctx context.Context, typeName schema.TypeRef, function func(*javascript.Evaluator) (schema.Value, error)) (schema.Value, error) {
-	declared, err := s.Schema().Type(typeName)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
-	evaluator, err := s.program.NewEvaluator(ctx)
-	if err != nil {
-		return nil, errors.Wrap(err, "initialise JavaScript evaluator")
-	}
-	defer evaluator.Close()
-	translated, err := function(evaluator)
-	if err != nil {
-		return nil, err
-	}
-	checked, err := schema.As(declared, translated)
-	if err != nil {
-		return nil, errors.Wrapf(err, "validate translated %s", typeName)
-	}
-	return checked, nil
-}
-
 // Compare normalises both payloads and returns where they differ, and whether they
 // differ in more places. Both must be instances of the same type.
 func (s *Scripts) Compare(ctx context.Context, reference, candidate schema.Value) (differences []model.Difference, truncated bool, err error) {
@@ -188,14 +98,8 @@ func (s *Scripts) Compare(ctx context.Context, reference, candidate schema.Value
 	return differences, truncated, nil
 }
 
-// Hash returns SHA-256 over identity and the canonical JSON of the normalised
-// payload. side only labels log records.
-func (s *Scripts) Hash(ctx context.Context, identity string, side model.Side, payload schema.Value) (Hash, error) {
-	hash, _, err := s.Identify(ctx, identity, side, payload)
-	return hash, err
-}
-
-// Identify returns the payload's hash, as Hash does, and its normalised form to diff later.
+// Identify returns SHA-256 over identity and the canonical JSON of the normalised payload, and
+// the normalised form to diff later. side only labels log records.
 func (s *Scripts) Identify(ctx context.Context, identity string, side model.Side, payload schema.Value) (hash Hash, identified Normalised, err error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()

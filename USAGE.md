@@ -387,9 +387,15 @@ shadowed. Either is forwarded but never paired, so it never quarantines. MySQL
 statements are the exception: a reference statement without an ID quarantines
 the candidate, as [MySQL](#mysql) describes.
 
-Scripts declare dependency endpoints with `egress.http(pattern).match<Type>()`.
-Types come from `--schema-dir`; descriptors are only needed for protobuf traffic. A candidate call waits up to `--match-window` (5s by default) for an
-equivalent reference call and receives its recorded response. A candidate call
+Scripts say how dependency calls pair with rules, `egress.http(pattern)` followed by
+one action, where `pattern` is `<METHOD> <host>/<path>` as `net/http`'s `ServeMux`
+reads it. Rules apply in declaration order: a `map` rule changes the call and
+passes it on, and the first other rule that selects the call decides how it pairs.
+A call that no rule decides pairs as `match()` does: an RPC method's calls by
+their input message, and any other call by its exact path, query string, and body
+compared as `Bytes`. Types come from `--schema-dir`; descriptors are only needed
+for protobuf traffic. A candidate call waits up to `--match-window` (5s by
+default) for an equivalent reference call and receives its recorded response. A candidate call
 without a match gets a `502` and quarantines the candidate, which stops all later
 candidate traffic in both directions until the process restarts.
 
@@ -405,7 +411,35 @@ mirrored request:
 - With several, the candidate is also quarantined as `unmatched`, and the reason
   says how many there were. SPECTRE does not guess which one the candidate meant.
 
-Calls to an endpoint that `replaces` another are never compared this way.
+Calls that a `compare` rule decides are never compared this way, because they
+pair by route alone.
+
+The actions are:
+
+| Action | Meaning |
+| --- | --- |
+| `optional()` | Before an action: a reference call that no candidate call claims expires without quarantining, as below. |
+| `map<R, C>((request, side) => request)` | Decodes the reference's calls as `R` and the candidate's as `C`, maps each, and applies the later rules to what it returns. |
+| `match<T>(normalise?)` | Decodes calls as `T`, `Text`, or `Bytes`, and pairs them by the request, or by what `normalise` returns. |
+| `compare<T>(check)` | Pairs calls by the rule's pattern alone, then quarantines the candidate as `divergent` unless `check(reference, candidate)` returns true. |
+| `ignore()` | Forwards the reference's calls without pairing them. A candidate call that the rule selects quarantines the candidate as `unmatched`. |
+| `replaces<S, U>(...sources).using<T, R>(combine)` | Answers the candidate's calls from the reference's calls to the sources. |
+
+```ts
+import { egress } from "spectre";
+import type { SearchRequest } from "search";
+
+// The candidate may send its query in any case.
+egress.http("POST search.example/search.SearchService/Find").match<SearchRequest>((request) => ({
+  ...request,
+  query: request.query.toLowerCase(),
+}));
+// The candidate may page differently, so only the route pairs, and a check decides.
+egress.http("POST search.example/search.SearchService/List").compare<SearchRequest>(
+  (reference, candidate) => reference.query === candidate.query,
+);
+egress.http("GET search.example/metrics").ignore();
+```
 
 An endpoint whose requests have no schema, such as object storage uploads, can
 match as `Text` or `Bytes`. Its calls then pair by their exact path, query
@@ -423,7 +457,7 @@ egress.http("PUT objects.example/{key...}").match<Bytes>();
 egress.http("POST search.example/query").match<Text>();
 ```
 
-Normalisers receive these calls as `TextRequest` or `BytesRequest` from
+Functions receive these calls as `TextRequest` or `BytesRequest` from
 `spectre.http`, with `path`, `query`, and `body` members. A `Bytes` body is
 `{ size, sha256 }`.
 
@@ -443,21 +477,26 @@ no candidate call matches within `--match-window` then expires without
 quarantining, and the mirror logs `Candidate left out an optional reference
 request` with its route. Candidate calls to the endpoint still pair with
 reference calls as usual, and one with no match still quarantines. `optional()`
-comes before `match` or `replaces`:
+comes before a deciding action such as `match` or `compare`. A map rule cannot be
+optional; put `optional()` on the later rule that decides how the mapped calls pair:
 
 ```ts
 egress.http("POST users.example/users.UserService/ListUsers").optional().match<ListUsersRequest>();
 ```
 
 When the candidate asks a dependency for data the reference read from another of
-its endpoints, declare that the candidate's call `replaces` the reference's call
-to that source endpoint. The candidate is then answered from the reference's
-response. The source endpoint must be declared with `match`. `using` takes two
-functions: `request` maps the candidate's request to the source request it pairs
-with, and `response` builds the answer from the paired reference response.
-Replacing never claims the source reference, so a candidate call to the source
-still pairs with it. A source reference that a replacing call matched is not
-left out:
+its endpoints, declare that the candidate's call `replaces` the reference's calls
+to the source endpoints. `using` takes one function, which gets the candidate's
+request, decoded as `T`, and one claim for each source. A claim takes the
+request to the source that the reference made, as the source's own rule declares
+it, waits for the reference's equivalent call, and returns its response decoded
+as `U`. The function returns the answer, an `R`. Each source must have a rule,
+which `replaces` adds as `match<S>()` if the script declares none. A claimed
+reference answers nothing else, so a candidate call to the source that
+the replacement claimed finds no reference. A call whose claim finds no reference
+within `--match-window` gets a `502` and quarantines the candidate, as does one
+whose source reference failed or did not succeed. A source that is a `compare`
+rule is checked as a candidate call to it would be.
 
 ```ts
 import { egress } from "spectre";
@@ -467,16 +506,13 @@ egress.http("POST users.example/users.UserService/ListUsers").match<ListUsersReq
 egress
   .http("POST users.example/users.UserService/GetUser")
   .replaces<ListUsersRequest, ListUsersResponse>("POST users.example/users.UserService/ListUsers")
-  .using<GetUserRequest, GetUserResponse>(
-    (request) => ({ ids: [request.id] }),
-    (request, reference) => ({ user: reference.users.find((user) => user.id === request.id) }),
-  );
+  .using<GetUserRequest, GetUserResponse>((request, claims) => {
+    const reference = claims[0]({ ids: [request.id] });
+    return { user: reference.users.find((user) => user.id === request.id) };
+  });
 ```
 
-Every candidate call to a replacing endpoint is answered this way, as bare
-protobuf or HTTP JSON in the request's format. One with no matching source
-reference within `--match-window` gets a `502` and quarantines the candidate, as
-does one whose source reference failed or did not succeed. Replace only
+The answer is bare protobuf or HTTP JSON in the request's format. Replace only
 read-only endpoints, because the candidate's call is never sent.
 
 ### MySQL
@@ -734,14 +770,27 @@ quarantining, so a service can migrate one route at a time. Only statements that
 that belong to no request, database selections, and statements that scripts
 ignore. A malformed ID quarantines the candidate even on one of these.
 
+Scripts say how statements pair with rules of the form
+`egress.mysql(pattern)` and one action, as the contract in
+`docs/script-rules.md` describes. The pattern is any one statement, with `?` in
+place of each value, and a statement matches it when the two normalise alike:
+values, comments, spacing, case and quoted names do not matter, but optional
+keywords such as `ASC` do. Rules apply in the order they are written. A `map`
+rule passes its result on to the later rules, and the first other rule that
+matches a statement decides it. A statement that no rule decides pairs exactly,
+as `match()` does.
+
+Rules read and return a statement as `{ database, statement, values }`: the
+default database it runs in, its text as sent, and its literal values in the
+order they are written, as text with `null` for NULL.
+
 A service may run statements outside any request, such as those Rails runs
 while it starts. A script lets the reference run one with
-`egress.mysql.statement(...).ignore()`. A reference statement that matches it
-and carries no request ID reaches the server and is not paired. One that
-carries a request ID pairs as usual, and the candidate's statements are not
-affected. The pattern is any one statement, with `?` in place of each value, and
-a statement matches it when the two normalise alike: values, comments, spacing,
-case and quoted names do not matter, but optional keywords such as `ASC` do.
+`egress.mysql(pattern).ignore()`. A reference statement that matches it reaches
+the server and is never paired, with or without a request ID. A candidate
+statement that matches it has no reference reply to answer it, so it quarantines
+the candidate as `unmatched`, unless SPECTRE answers it itself, as it does a
+read of settings.
 
 Rails, for example, checks its tables and pending migrations while it starts:
 
@@ -750,26 +799,61 @@ import { egress } from "spectre";
 
 const tables = "SELECT table_name FROM information_schema.tables WHERE table_schema = database()";
 const named = `${tables} AND table_name = ? AND table_name IN (${tables})`;
-egress.mysql.statement(tables).ignore();
-egress.mysql.statement(named).ignore();
-egress.mysql.statement(`${named} AND table_type = ?`).ignore();
-egress.mysql
-  .statement("SELECT schema_migrations.version FROM schema_migrations ORDER BY schema_migrations.version ASC")
+egress.mysql(tables).ignore();
+egress.mysql(named).ignore();
+egress.mysql(`${named} AND table_type = ?`).ignore();
+egress
+  .mysql("SELECT schema_migrations.version FROM schema_migrations ORDER BY schema_migrations.version ASC")
   .ignore();
 ```
 
 A reference statement that carries a request ID may still be one the candidate
 legitimately never runs, such as the schema lookup Rails makes the first time a
-process uses a model. Mark it `egress.mysql.statement(...).optional()`. A
-reference statement that matches it and that no candidate statement claims
-within `--match-window` then expires without quarantining, and the mirror logs
-`Candidate left out an optional reference request` with its route. Candidate
-statements still pair with reference statements as usual, and a candidate
-statement with no match still quarantines. The pattern is read as for
-`ignore()`:
+process uses a model. Mark it `egress.mysql(pattern).optional()`, followed by
+the rule's action, such as `match()`. A reference statement that matches it and
+that no candidate statement claims within `--match-window` then expires without
+quarantining, and the mirror logs `Candidate left out an optional reference
+request` with its route. Candidate statements still pair with reference
+statements as usual, and a candidate statement with no match still quarantines:
 
 ```ts
-egress.mysql.statement("SHOW FULL FIELDS FROM users").optional();
+egress.mysql("SHOW FULL FIELDS FROM users").optional().match();
+```
+
+The other actions change how the statements a rule matches pair:
+
+- `map(mapping)` rewrites a statement before the later rules and pairing see
+  it. The mapping receives the statement and the side it ran on, `"reference"`
+  or `"candidate"`, and returns a statement. The returned text is parsed again,
+  so its values are those it writes, and it must be one statement. A statement
+  that fails to map or parse cannot be answered, and quarantines the candidate as
+  `unable`. Replies are not mapped.
+- `match(normalise)` pairs the matched statements by what `normalise` returns for
+  each, instead of the exact pairing: its database, the statement's pattern and
+  its values. Without `normalise`, they pair exactly.
+- `compare(check)` pairs the matched statements by database and pattern, whatever
+  their values, then calls `check(reference, candidate)`. When it returns false
+  the candidate is quarantined as `divergent`, and a throw quarantines it as
+  `unable`. The candidate still gets the reference's reply.
+- `ignore()` is as above.
+
+```ts
+import { egress } from "spectre";
+
+// A candidate that limits a lookup the reference does not is mapped to the reference's statement.
+egress
+  .mysql("SELECT data FROM users WHERE id = ? LIMIT ?")
+  .map((statement) => ({ ...statement, statement: statement.statement.replace(/ LIMIT \d+/, "") }));
+
+// Statements that differ only in a timestamp pair.
+egress
+  .mysql("SELECT id FROM events WHERE created_at > ? AND kind = ?")
+  .match((statement) => ({ ...statement, values: [null, statement.values[1]] }));
+
+// Statements pair whatever their ID, and a check says which candidate statements are accepted.
+egress
+  .mysql("SELECT id FROM events WHERE id = ?")
+  .compare((reference, candidate) => candidate.values[0] === reference.values[0]);
 ```
 
 Each reference statement answers one candidate statement of the same request.
@@ -814,11 +898,11 @@ do this.
 When the candidate reads the same data with different statements, for example
 one JOIN where the reference ran a statement per row, a script can declare that
 the candidate's statements replace the reference's. Each statement is a
-`SELECT` pattern with `?` in place of each value. A statement matches a pattern
-when the two normalise alike: values, comments, spacing and case do not matter.
-A statement that matches any pattern pairs by pattern and values, whichever side
-runs it, so the candidate can still run one of the reference's statements
-unchanged. Statements that match no pattern pair as before.
+`SELECT` pattern with `?` in place of each value. A statement that matches a
+pattern of a replacement and that no other rule decides pairs by pattern and
+values, whichever side runs it, so the candidate can still run one of the
+reference's statements unchanged. Statements that match no pattern pair as
+before.
 
 A reference pattern may select `*` or `t.*`, as Rails' `find_by` does, because
 its reply names the columns. `t.*` selects the reply's columns of the table the
@@ -833,21 +917,26 @@ name, as a self join can, fails to load until `AS` renames one. A reply whose
 `*` selects two columns of the same name is not split, and its claim throws. One
 side has a single statement, and that decides where `using` runs:
 
-- `egress.mysql.statement(...).replaces(...)` replaces the reference's
-  statements with one candidate statement. `using` runs for each candidate
-  statement that matches it. It receives the statement's values and one claim
-  per reference statement. A claim waits for the reference statement with the
-  values it is given, as a candidate statement would, and returns its rows.
-  `using` returns the candidate's rows.
-- `egress.mysql.statements(...).replaces(...)` replaces one reference statement
-  with the candidate's statements. `using` runs for each reference statement
-  that matches it. It receives the statement's values and rows, and one offer
-  per candidate statement. An offer saves the rows given last as the reply to
-  the candidate statement with the values given before them.
+- `egress.mysql(candidate).replaces(...references).using(combine)` replaces the
+  reference's statements with one candidate statement. `combine` runs for each
+  candidate statement that matches the rule. It receives the statement, as
+  described above, and one claim per reference statement. A claim waits for the
+  reference statement with the values it is given, as a candidate statement
+  would, and returns its rows. `combine` returns the candidate's rows.
+- `egress.mysql(reference).replacedBy(...candidates).using(split)` replaces one
+  reference statement with the candidate's statements. `split` runs for each
+  reference statement that matches the rule. It receives the statement, its
+  rows, and one offer per candidate statement. An offer saves the rows given
+  last as the reply to the candidate statement with the values given before
+  them.
 
-Type arguments name each statement's rows: one row type for the single
-statement, and a tuple with one row type per statement for the other side.
-Without them, rows are `Row`, a record of text or `null`. Row types may only
+A reference statement is optional when a rule that matches it says so. A split's
+replies, which the candidate may leave unclaimed, are optional when the split's
+own rule or the rule matching their pattern says so.
+
+Type arguments name each statement's rows: one on `egress.mysql` for the rule's
+own statement, and a tuple with one row type per pattern on `replaces` or
+`replacedBy`. Without them, rows are `Row`, a record of text or `null`. Row types may only
 hold `string` and `null` fields, and a tuple must have one type per statement.
 SPECTRE does not check a row type's fields against its statement's columns.
 
@@ -864,10 +953,10 @@ const join = `SELECT o.id, o.label, i.id AS item, i.sku FROM orders o
               LEFT JOIN items i ON i.order_id = o.id WHERE o.merchant_id = ? ORDER BY o.id, i.id`;
 
 // The reference reads the orders, then each order's items; the candidate joins them.
-egress.mysql
-  .statement<OrderItem>(join)
+egress
+  .mysql<OrderItem>(join)
   .replaces<[Order, Item]>(orders, items)
-  .using(([merchant], [ordersOf, itemsOf]) => {
+  .using(({ values: [merchant] }, [ordersOf, itemsOf]) => {
     const rows: OrderItem[] = [];
     for (const order of ordersOf(merchant)) {
       const found = itemsOf(order.id);
@@ -878,10 +967,10 @@ egress.mysql
   });
 
 // Or the other way around: the reference joins, and the candidate reads each order's items.
-egress.mysql
-  .statements<[Order, Item]>(orders, items)
-  .replaces<OrderItem>(join)
-  .using(([merchant], rows, [ordersOf, itemsOf]) => {
+egress
+  .mysql<OrderItem>(join)
+  .replacedBy<[Order, Item]>(orders, items)
+  .using(({ values: [merchant] }, rows, [ordersOf, itemsOf]) => {
     const labels = new Map<string, string>();
     const found = new Map<string, Item[]>();
     for (const row of rows) {
@@ -999,22 +1088,38 @@ A reference trigger outside a mirrored request or shadowed run is not compared.
 A candidate trigger outside one gets a `409`, and quarantines the candidate as
 `pairing`.
 
-Scripts declare event types by direction. `ingress.event(type)` declares a
-reference type whose runs are shadowed, and `egress.event(type)` one whose
-triggers pair. Both take the reference's type, and:
+Scripts declare event types by direction, with the same rules as other
+protocols (see [Script rules](docs/script-rules.md)). `ingress.event(type)`
+starts a rule for a reference type whose runs are shadowed, and
+`egress.event(type)` one whose triggers pair. Both take the reference's type.
+A rule can narrow what it selects first, then ends with one action. Rules
+apply in declaration order, and a type can have several.
 
-- `.pairs(candidateType)` names the candidate's type, which defaults to the same name.
-- `.match<T>()` compares both sides' payloads as `T`.
-- `.payload<From, To>(map)` maps the reference's payload into the candidate's
-  type `To`, and compares as that. For a run, the candidate receives the mapped payload.
+- `.pairs(candidateType)` names the candidate's type, which defaults to the same
+  name. The first rule of a type that names one decides, for both directions.
+- `.payload<From, To>(translate)` (ingress only) is what the candidate receives
+  of a run: the reference's payload, of type `From`, translated into type `To`.
+  Without it, the payload is delivered unchanged. The first rule of a type that
+  has one decides. It delivers work and does not compare anything.
+- `.optional()` (egress only) lets the candidate leave out a trigger of the
+  type: an unclaimed reference trigger expires without quarantine. It belongs
+  on a deciding rule, never a map rule.
 
-Only `egress.event` has `.optional()`, which lets the candidate leave out a
-trigger of the type. Only `ingress.event` says how run results compare, after
-`.match` or `.payload`. `.result<T>()` compares both sides' results as `T`, and
-`.result<From, To>(map)` maps the reference's result into the candidate's type
-`To`. Without either, results compare as JSON of any shape. Only types declared
-with `ingress.event` are shadowed. A job that a service both handles and
-triggers needs both declarations, which can share a mapping function.
+The actions apply to a trigger's payload on egress, and to a run's result on
+ingress. Only types with an ingress rule are shadowed, and a rule needs an
+action to declare anything.
+
+`.map<R, C>(mapping)` maps each side's payload, checked as `R` for the
+reference and as `C` for the candidate, to a `C`, and the later rules apply to
+the result. `.match<T>(normalise?)` pairs and compares by the payload as `T`, or
+by what `normalise` returns for it. `.compare<T>(check)` pairs triggers by their
+type alone, or compares a run's results, and a `check(reference, candidate)` that
+returns `false` quarantines the candidate as `divergent`. `.ignore()` never
+pairs the reference's triggers and quarantines a candidate trigger of the type as
+`unmatched`; a run's results are not compared.
+
+Traffic that no rule decides behaves as `match()` on JSON of any shape, so a
+run is delivered unchanged and its results compare unchanged.
 
 ```ts
 import { egress, ingress } from "spectre";
@@ -1028,13 +1133,20 @@ ingress
   .event("SendInvoiceWorker")
   .pairs("jobs/send-invoice")
   .payload<InvoiceArgs, InvoiceJob>(toJob)
-  .result<Sent, Delivered>((sent) => ({ delivered: sent.ok }));
+  .map<Sent, Delivered>((sent, side) => (side === "reference" ? { delivered: sent.ok } : sent));
+ingress.event("SendInvoiceWorker").match<Delivered>();
 // Enqueuing the same job.
-egress.event("SendInvoiceWorker").pairs("jobs/send-invoice").payload<InvoiceArgs, InvoiceJob>(toJob);
-// A scheduled task that both sides name alike.
-ingress.event("cron/refresh-rates").match<RateTick>();
+egress
+  .event("SendInvoiceWorker")
+  .pairs("jobs/send-invoice")
+  .map<InvoiceArgs, InvoiceJob>((args, side) => (side === "reference" ? toJob(args) : args));
+egress.event("SendInvoiceWorker").match<InvoiceJob>();
+// A scheduled task that both sides name alike, whose results are not compared.
+ingress.event("cron/refresh-rates").ignore();
 // A job that the candidate may not enqueue.
 egress.event("RecordAudit").optional().match<InvoiceJob>();
+// A job whose payloads need only agree on the invoice.
+egress.event("Receipt").compare<InvoiceJob>((reference, candidate) => reference.invoiceId === candidate.invoiceId);
 ```
 
 Event quarantines have the protocol `event`, and their route is the event type.
@@ -1078,14 +1190,29 @@ also compares the two sides' metrics. Each rule selects metrics by name, where
 `*` matches within a dot-separated segment and `**` across segments, and
 optionally by tag. Rules apply in declaration order:
 
-- `map(fn)` maps a metric to the series it is compared as, then passes it on
-  to the later rules. `fn` receives the metric's `name`, `type`, `tags` and
-  `side`, never its values, and returns a `name`, optional `tags` that replace
-  the metric's own, and an optional `scale` for its values. Returning
-  `undefined` ignores the metric.
-- `compare(statistics)` expects both sides to send the series, and checks the
-  statistics it names in each window.
+- `map(fn)` maps each side's metric to the series it is compared as, then
+  passes it on to the later rules. `fn` receives the metric's `name`, `type`
+  and `tags`, never its values, and the `side` it came from. It returns a
+  `name`, optional `tags` that replace the metric's own, and an optional
+  `scale` for its values. It always returns a metric: `ignore()` drops series.
+- `match(normalise?)` expects both sides to send the series, and every
+  statistic to be equal. With `normalise`, which receives the metric and
+  returns a `name` and optional `tags`, it pairs the series by what `normalise`
+  returns.
+- `compare(comparison)` expects both sides to send the series, and checks the
+  statistics the comparison names in each window. Instead of a comparison,
+  `compare(check)` takes a function of the reference's and the candidate's
+  statistics in the window, such as `{ count: 12, p95: 40, ... }` with the
+  statistics the series' type has, and returns whether they are acceptable. A
+  function that returns `false` quarantines the candidate as `divergent`.
 - `ignore()` drops the series from both sides.
+- `optional()` before `match` or `compare` lets the candidate leave out the
+  series, which then passes in the windows where it sends none. The candidate
+  may not send a series that the reference does not.
+
+`tag(name, value)` narrows a rule to metrics whose tag equals `value` or that a
+function of the tag accepts, before or after `optional()`. A series that no
+rule decides is matched as `match()` does.
 
 ```ts
 import { egress } from "spectre";
@@ -1099,6 +1226,8 @@ egress.statsd("framework.actions.service_api.response_codes").map((m) => ({
   name: "framework.http.response_codes",
   tags: { endpoint: m.tags.api, code: m.tags.code },
 }));
+egress.statsd("framework.http.cache_hits").optional().compare((reference, candidate) =>
+  candidate.total! >= 0.9 * reference.total!);
 egress.statsd("framework.http.response_codes").compare({ total: { upper: 0.05, lower: 0.05 } });
 egress.statsd("framework.http.response_times").compare({
   count: { upper: 0.05, lower: 0.05 },
@@ -1128,7 +1257,8 @@ other statistics are compared per window.
 
 A series is checked only on the statistics its type has, so one rule can
 compare counters and distributions. A rule whose statistics a series' type has
-none of quarantines it as `unable`.
+none of quarantines it as `unable`. `match` checks every statistic of the
+series' type with a tolerance of 0.
 
 Each statistic takes a tolerance in fractions of the reference's value, where
 `0.1` is 10%. `upper` fails a candidate more than that fraction above the
@@ -1154,10 +1284,10 @@ candidate at once. The reasons are:
 - `unmatched` when the reference sends a compared series that the candidate
   leaves out, or the other way round, beyond the tolerance.
 - `divergent` when both send it and a statistic differs beyond its tolerance.
-- `unable` when a series reaches no rule that compares or ignores it, none
-  of its rule's statistics fit its type, or a mapped scale makes a value too
-  large to take percentiles of. End the scripts with
-  `egress.statsd("**").ignore()` to ignore every other series.
+- `unable` when none of a rule's statistics fit a series' type, a compare
+  function throws, or a mapped scale makes a value too large to take
+  percentiles of. End the scripts with `egress.statsd("**").ignore()` to ignore
+  every series that no other rule decides, which the proxy otherwise matches.
 - `capacity` when a window holds more than `--statsd-max-series` series.
 
 Comparison starts with the window in which the candidate first sends a
@@ -1312,10 +1442,10 @@ The `spectre` module provides:
 
 | Function | Purpose |
 | --- | --- |
-| `ingress.http(select)` | Start a rule that decides how responses are compared. |
-| `egress.http(pattern)` | Declare a dependency endpoint, as `<METHOD> <host>/<path>`. |
-| `ingress.event(type)` | Declare a background job type whose runs are shadowed, as [Events](#events) describes. |
-| `egress.event(type)` | Declare a background job type whose triggers pair. |
+| `ingress.http(select)` | Start a rule that maps, matches, compares, or ignores responses. |
+| `egress.http(pattern)` | Start a rule that pairs dependency calls, as `<METHOD> <host>/<path>`. |
+| `ingress.event(type)` | Start a rule for a background job type whose runs are shadowed, as [Events](#events) describes. |
+| `egress.event(type)` | Start a rule for a background job type whose triggers pair. |
 | `field<T, "path">(normalise)` | Normalise one field of every `T`. |
 | `message<T, N>(normalise?)` | Declare `N` as the normalised type of `T`, and normalise every `T`. |
 | `variable(name)` | Read a script variable. |
@@ -1369,10 +1499,11 @@ joined by `, `, equals a string, or that a function accepts; the function receiv
 `undefined` for a missing header. `.status(...)` narrows it to responses with the
 given codes, or whose status a function accepts, and `.responseHeader(name, ...)`
 to responses by a header as `.requestHeader` does. A rule may name several
-headers, and must match all of them. Rules apply in declaration order, and the
-first that selects a response decides how it is compared. Both sides share the
-request, but each selects a rule by its own status and headers, and responses no
-rule selects are decoded by their content type. A rule with only a pattern and
+headers, and must match all of them. Rules apply in declaration order. A `map` rule
+passes what it returns on to the later rules, and the first other rule that
+selects a response decides how it is compared. Both sides share the request, but
+each selects rules by its own status and headers, and responses no rule decides
+are compared as `match()` does, decoded by their content type. A rule with only a pattern and
 request header values that ignores a request skips it before either response
 arrives.
 
@@ -1385,7 +1516,18 @@ shape, or a named union of object types. Protobuf responses cannot be decoded as
 `gzip` or `aws-chunked` `Content-Encoding`, so `--comparison-max-body-bytes`
 does not limit it. Its normaliser receives the body as
 `{ size, sha256 }`, and differences are reported as `$.size` and `$.sha256`.
-`.ignore()` skips comparison, so the responses never quarantine the candidate:
+
+`.map<R, C>(mapping)` decodes the reference's response as `R` and the candidate's as
+`C`, and calls `mapping({ status, body }, side)` on each, where `side` is
+`"reference"` or `"candidate"`. It returns a `{ status, body }` of `C`, which the
+later rules see. When `R` and `C` are the same type, the function may take
+only the response. Later status selectors read the mapped status; if a map
+removes the status, no later status selector selects it. `.compare<T>(check)`
+decodes both responses as `T`, and `check(reference, candidate)` returns whether
+the candidate's is equivalent;
+`false` quarantines the candidate as divergent, and no other part of the responses
+is compared. `.ignore()` skips comparison, so the responses never quarantine the
+candidate:
 
 ```ts
 import { ingress, type Text } from "spectre";
@@ -1393,6 +1535,9 @@ import { ingress, type Text } from "spectre";
 ingress.http("GET /_status").ignore();
 // Compare only the status of server errors, whose bodies differ between stacks.
 ingress.http("/").status((status) => status >= 500).match<Text>(({ status }) => ({ status }));
+// Compare the count and not the order of a list.
+ingress.http("GET /v1/users").compare<ListUsersResponse>((reference, candidate) =>
+  reference.body?.users?.length === candidate.body?.users?.length);
 ingress.http("GET /v2/forecast").match<GetForecastV2Response>();
 ```
 

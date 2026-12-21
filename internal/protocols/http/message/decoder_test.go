@@ -18,9 +18,11 @@ import (
 	"github.com/block/spectre/internal/comparison"
 	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/descriptors"
+	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/http/message"
 	"github.com/block/spectre/internal/protocols/http/route"
 	"github.com/block/spectre/internal/protocols/http/script"
+	"github.com/block/spectre/internal/schema"
 )
 
 // maxBodyBytes is the default capture limit.
@@ -154,7 +156,7 @@ func TestUnresolvableResponsesFailToDecode(t *testing.T) {
 			plan := decoder.Responses(test.method, test.path, "", header)
 			assert.Equal(t, None[string](), plan.Ignored())
 
-			content := plan.Decode(t.Context(), connectResponse(`{}`))
+			content := plan.Decode(t.Context(), model.Reference, connectResponse(`{}`))
 
 			// The HTTP status still compares when the plan cannot decode the body.
 			failure := describe(t, content)
@@ -209,7 +211,7 @@ func TestDecodesRequests(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			decoded, err := decoder.Request(test.request)
+			decoded, err := resolveRequest(t, decoder, test.request)
 
 			assert.NoError(t, err)
 			assert.Equal(t, test.expected, typedOf(t, decoded))
@@ -238,14 +240,30 @@ func TestRejectsUnidentifiableRequests(t *testing.T) {
 		"ProtoNameRejected":     {request: forecastRequest("london", "filter.minDays=2&filter.min_days=2"), message: `has no field "min_days"`},
 		"GetWithBody":           {request: getWithBody, message: "GET request has a body"},
 		"BodyNotJSON":           {request: withContentType(searchRequest(`{}`), "text/plain"), message: `body is not JSON: "text/plain"`},
-		"UnknownHost":           {request: withHost(forecastRequest("london", ""), "other.example"), message: "request content type is not supported"},
-		"UnknownMethod":         {request: rpcRequest("Missing", `{}`), message: `operation "test.v1.Service.Missing" is not declared`},
 		"Overflow":              {request: overflow, message: "request exceeds the comparison size limit"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := decoder.Request(test.request)
+			_, err := resolveRequest(t, decoder, test.request)
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), test.message)
+		})
+	}
+}
+
+func TestUnruledRequestsPairAsBytes(t *testing.T) {
+	decoder := newDecoder(t, weatherScripts)
+	for name, request := range map[string]message.Request{
+		"UnknownHost":   withHost(forecastRequest("london", "days=3"), "other.example"),
+		"UnknownMethod": rpcRequest("Missing", `{}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			request.Digest = Some(message.Digest{Size: 2, SHA256: "abc"})
+			plan := decoder.Requests(request.Method, request.Host, request.Path)
+			resolved, err := plan.Resolve(t.Context(), model.Reference, request)
+			assert.NoError(t, err)
+			assert.True(t, plan.Digests(model.Reference))
+			payload, _ := resolved.Payload.Get()
+			assert.Equal(t, typedValue{declared: string(script.BytesRequest), value: map[string]any{"body": map[string]any{"size": float64(2), "sha256": "abc"}, "path": request.Path, "query": request.RawQuery}}, typedOf(t, payload))
 		})
 	}
 }
@@ -261,7 +279,7 @@ func TestRequestFailuresOmitValues(t *testing.T) {
 		"QueryEscape": {request: forecastRequest("london", "days=%zzsecret"), message: "query is not valid URL encoding"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := decoder.Request(test.request)
+			_, err := resolveRequest(t, decoder, test.request)
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), test.message)
 			assert.NotContains(t, err.Error(), "secret")
@@ -282,7 +300,7 @@ func TestRejectsUnbindableEndpoints(t *testing.T) {
 			_, err := buildDecoder(t, descriptorSet(), testDeclarations(t),
 				map[string]string{"weather.ts": module(`spectre.egress.http("` + test.pattern + `").match<weather.HTTPQuery>();`)})
 			assert.Error(t, err)
-			assert.Contains(t, err.Error(), `bind endpoint "`+test.pattern+`"`)
+			assert.Contains(t, err.Error(), `bind http("`+test.pattern+`") wildcard`)
 			assert.Contains(t, err.Error(), test.message)
 		})
 	}
@@ -311,7 +329,7 @@ func TestBindsTextWithoutDescriptors(t *testing.T) {
 		"MissingRequiredText": {request: apiRequest("/ratio", ""), message: `required field "ratio" of type "raw.Ratio" is missing`},
 	} {
 		t.Run(name, func(t *testing.T) {
-			decoded, err := decoder.Request(test.request)
+			decoded, err := resolveRequest(t, decoder, test.request)
 			if test.message != "" {
 				assert.Error(t, err)
 				assert.Contains(t, err.Error(), test.message)
@@ -357,7 +375,7 @@ func TestDecodesExactRequests(t *testing.T) {
 		"BinaryText": {request: search(http.Header{}, []byte{0xff}), message: "Text body is not UTF-8"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			decoded, err := decoder.Request(test.request)
+			decoded, err := resolveRequest(t, decoder, test.request)
 			if test.message != "" {
 				assert.Error(t, err)
 				assert.Contains(t, err.Error(), test.message)
@@ -367,8 +385,8 @@ func TestDecodesExactRequests(t *testing.T) {
 			assert.Equal(t, test.expected, typedOf(t, decoded))
 		})
 	}
-	assert.True(t, decoder.DigestsRequest(http.MethodPut, "objects.example", "/a/b"))
-	assert.False(t, decoder.DigestsRequest(http.MethodPost, "objects.example", "/search"))
+	assert.True(t, decoder.Requests(http.MethodPut, "objects.example", "/a/b").Digests(model.Reference))
+	assert.False(t, decoder.Requests(http.MethodPost, "objects.example", "/search").Digests(model.Reference))
 }
 
 // buildDecoder loads the scripts and reads their endpoints, as servers do.
@@ -380,7 +398,7 @@ func buildDecoder(t *testing.T, set *descriptorpb.FileDescriptorSet, declaration
 	binding, handle := script.New()
 	loaded, err := comparison.New(t.Context(), config, []javascript.Binding{binding})
 	assert.NoError(t, err)
-	routes, err := route.NewMatcher(loaded.Endpoints(), handle.Declared(loaded.Program()).Rules)
+	routes, err := route.NewMatcher(handle.Declared(loaded.Program()).Egress.Rules, handle.Declared(loaded.Program()).Ingress.Rules)
 	assert.NoError(t, err)
 	return message.New(loaded, handle, set, routes, maxBodyBytes)
 }
@@ -834,4 +852,16 @@ func withProto3Optional(descriptor *descriptorpb.DescriptorProto) *descriptorpb.
 		descriptor.OneofDecl = append(descriptor.OneofDecl, &descriptorpb.OneofDescriptorProto{Name: new("_" + field.GetName())})
 	}
 	return descriptor
+}
+
+// resolveRequest is what the rules make of a request from the reference.
+func resolveRequest(t *testing.T, decoder *message.Decoder, request message.Request) (schema.Value, error) {
+	t.Helper()
+	resolved, err := decoder.Requests(request.Method, request.Host, request.Path).Resolve(t.Context(), model.Reference, request)
+	if err != nil {
+		return nil, err
+	}
+	payload, ok := resolved.Payload.Get()
+	assert.True(t, ok)
+	return payload, nil
 }

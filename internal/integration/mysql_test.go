@@ -147,25 +147,117 @@ func TestMySQLReferenceStatementWithoutARequestIDQuarantines(t *testing.T) {
 	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantinePairing, itemsRoute, "reference statement carries no SPECTRE request ID"))
 }
 
-// A script lets the reference run a statement outside any request, as services do while they start.
-// Without a request ID, it is not paired; with one, it pairs as usual.
-func TestMySQLIgnoredReferenceStatementsOutsideRequestsAreNotPaired(t *testing.T) {
+// A script ignores a statement, so the reference's is forwarded and never paired, with or without a request ID.
+func TestMySQLIgnoredReferenceStatementsAreNeverPaired(t *testing.T) {
 	m := startOrdersMirror(t, it.Scripts(`
 		import { egress } from "spectre";
 
-		egress.mysql.statement("SELECT id, sku, quantity FROM items WHERE order_id = ? ORDER BY id").ignore();
+		egress.mysql("`+itemsPattern+`").ignore();
 	`))
 
-	items, err := selectItemsOf(t.Context(), m.MySQL().Reference, func(statement string) string { return statement }, 7)
+	outside, err := selectItemsOf(t.Context(), m.MySQL().Reference, func(statement string) string { return statement }, 7)
 	assert.NoError(t, err)
-	assert.Equal(t, []item{{ID: 1, SKU: Some("apple"), Quantity: 2}, {ID: 2, Quantity: 1}}, items)
-	expected, err := selectItemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest, 9)
+	assert.Equal(t, []item{{ID: 1, SKU: Some("apple"), Quantity: 2}, {ID: 2, Quantity: 1}}, outside)
+	inRequest, err := selectItemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest, 9)
 	assert.NoError(t, err)
-	actual, err := selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 9)
+	assert.Equal(t, []item{{ID: 3, SKU: Some("pear"), Quantity: 5}}, inRequest)
+	// The reference's statement of the request expires only if it was offered, which would quarantine.
+	_, err = m.MySQL().Reference.ExecContext(t.Context(), it.InTestRequest("SELECT sku FROM items WHERE id = 3"))
+	assert.NoError(t, err)
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "select `sku` from `items` where `id` = ?", "no matching candidate request within 500ms"))
+}
+
+// A candidate statement that a script ignores is quarantined, as no reference reply answers it.
+func TestMySQLIgnoredCandidateStatementsQuarantine(t *testing.T) {
+	m := startOrdersMirror(t, it.Scripts(`
+		import { egress } from "spectre";
+
+		egress.mysql("`+itemsPattern+`").ignore();
+	`))
+
+	_, err := selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 7)
+
+	assert.Contains(t, err.Error(), "SPECTRE")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, itemsRoute, "the reference's statement is ignored, so none answers it"))
+}
+
+// A map rule rewrites the candidate's statements, here to drop a LIMIT the reference's do not have, before they pair.
+func TestMySQLMappedCandidateStatementsPairWithTheReferences(t *testing.T) {
+	m := startOrdersMirror(t, it.Scripts(`
+		import { egress } from "spectre";
+
+		egress
+		  .mysql("`+itemsPattern+` LIMIT ?")
+		  .map((statement) => ({ ...statement, statement: statement.statement.replace(/ LIMIT \d+/, "") }));
+	`))
+
+	expected, err := selectItemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest, 7)
+	assert.NoError(t, err)
+	actual, err := itemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest(itemsPattern+" LIMIT 100"), 7)
+	assert.NoError(t, err)
+
+	assert.Equal(t, expected, actual)
+	m.MySQL().ExpectStatements(map[string]uint64{selectItemsDigest: 1})
+}
+
+// A match rule's normalise function drops the values it does not care about before the statements pair.
+func TestMySQLMatchNormalisesStatementsBeforePairing(t *testing.T) {
+	const atLeast = "SELECT id, sku, quantity FROM items WHERE order_id = ? AND quantity >= ? ORDER BY id"
+	m := startOrdersMirror(t, it.Scripts(`
+		import { egress } from "spectre";
+
+		egress.mysql("`+atLeast+`").match((statement) => ({ ...statement, values: [statement.values[0], null] }));
+	`))
+
+	expected, err := itemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest(atLeast), 7, 1)
+	assert.NoError(t, err)
+	actual, err := itemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest(atLeast), 7, 2)
 	assert.NoError(t, err)
 	assert.Equal(t, expected, actual)
-	m.ExpectCalls(it.Calls{})
+	_, err = itemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest(atLeast), 9, 2)
+	assert.Contains(t, err.Error(), "SPECTRE: no matching reference reply")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched,
+		"select `id`,`sku`,`quantity` from `items` where `order_id` = ? and `quantity` >= ? order by `id`", "no matching reference request within 500ms"))
 }
+
+// A compare rule's check rejects a candidate statement that is not the one it should be, which quarantines.
+func TestMySQLComparedStatementsThatTheCheckRejectsDiverge(t *testing.T) {
+	m := startOrdersMirror(t, it.Scripts(compareScript))
+
+	_, err := selectItemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest, 7)
+	assert.NoError(t, err)
+	_, err = selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 8)
+
+	assert.Contains(t, err.Error(), "SPECTRE")
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineDivergent, itemsRoute, "the candidate's statement differs from the reference's it pairs with"))
+}
+
+// An optional rule lets the candidate leave out the reference's statement without a quarantine.
+func TestMySQLOptionalReferenceStatementsMayGoUnclaimed(t *testing.T) {
+	m := startOrdersMirror(t, it.Scripts(`
+		import { egress } from "spectre";
+
+		egress.mysql("`+itemsPattern+`").optional().match();
+	`))
+
+	_, err := selectItemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest, 7)
+	assert.NoError(t, err)
+	// This statement, offered after the optional one, expires after it, so the first quarantine is this one's.
+	_, err = m.MySQL().Reference.ExecContext(t.Context(), it.InTestRequest("SELECT sku FROM items WHERE id = 3"))
+	assert.NoError(t, err)
+
+	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "select `sku` from `items` where `id` = ?", "no matching candidate request within 500ms"))
+}
+
+// compareScript accepts a candidate statement whose order is two after the reference's.
+const compareScript = `
+	import { egress } from "spectre";
+
+	egress.mysql("` + itemsPattern + `").compare((reference, candidate) => Number(candidate.values[0]) === Number(reference.values[0]) + 2);
+`
+
+// itemsPattern is the statement that reads an order's items.
+const itemsPattern = "SELECT id, sku, quantity FROM items WHERE order_id = ? ORDER BY id"
 
 // A service is migrated one route at a time, so a request to a route not migrated yet reaches only the
 // reference. Its statements carry the ID ingress gave it, so they pass through without quarantining.
@@ -1889,8 +1981,8 @@ func TestMySQLCandidateStatementWithSeveralCandidatesGoesUnmatched(t *testing.T)
 const unusedJoinScript = `
 	import { egress } from "spectre";
 
-	egress.mysql
-	  .statement(
+	egress
+	  .mysql(
 	    "SELECT o.id, o.label, i.id AS item, i.sku, i.quantity FROM orders o " +
 	      "LEFT JOIN items i ON i.order_id = o.id WHERE o.merchant_id = ? ORDER BY o.id, i.id",
 	  )
@@ -1951,8 +2043,8 @@ func TestMySQLCandidateJoinReplacesTheReferenceStatements(t *testing.T) {
 		interface Order { id: string; label: string }
 		interface Item { id: string; sku: string | null; quantity: string }
 
-		egress.mysql
-		  .statement(
+		egress
+		  .mysql(
 		    "SELECT o.id, o.label, i.id AS item, i.sku, i.quantity FROM orders o " +
 		      "LEFT JOIN items i ON i.order_id = o.id WHERE o.merchant_id = ? ORDER BY o.id, i.id",
 		  )
@@ -1960,7 +2052,7 @@ func TestMySQLCandidateJoinReplacesTheReferenceStatements(t *testing.T) {
 		    "SELECT id, label FROM orders WHERE merchant_id = ? ORDER BY id",
 		    "SELECT id, sku, quantity FROM items WHERE order_id = ? ORDER BY id",
 		  )
-		  .using(([merchant], [orders, items]) => {
+		  .using(({ values: [merchant] }, [orders, items]) => {
 		    const rows = [];
 		    for (const order of orders(merchant)) {
 		      const found = items(order.id);
@@ -1988,16 +2080,16 @@ func TestMySQLCandidateStatementsReplaceTheReferenceJoin(t *testing.T) {
 		interface Item { id: string; sku: string | null; quantity: string }
 		interface OrderItem { id: string; label: string; item: string | null; sku: string | null; quantity: string | null }
 
-		egress.mysql
-		  .statements<[Order, Item]>(
-		    "SELECT id, label FROM orders WHERE merchant_id = ? ORDER BY id",
-		    "SELECT id, sku, quantity FROM items WHERE order_id = ? ORDER BY id",
-		  )
-		  .replaces<OrderItem>(
+		egress
+		  .mysql<OrderItem>(
 		    "SELECT o.id, o.label, i.id AS item, i.sku, i.quantity FROM orders o " +
 		      "LEFT JOIN items i ON i.order_id = o.id WHERE o.merchant_id = ? ORDER BY o.id, i.id",
 		  )
-		  .using(([merchant], rows, [orders, items]) => {
+		  .replacedBy<[Order, Item]>(
+		    "SELECT id, label FROM orders WHERE merchant_id = ? ORDER BY id",
+		    "SELECT id, sku, quantity FROM items WHERE order_id = ? ORDER BY id",
+		  )
+		  .using(({ values: [merchant] }, rows, [orders, items]) => {
 		    const labels = new Map<string, string>();
 		    const found = new Map<string, Item[]>();
 		    for (const row of rows) {
@@ -2031,13 +2123,13 @@ func TestMySQLCandidateGroupByReplacesTheReferenceRows(t *testing.T) {
 			interface Quantity { order_id: string; quantity: string }
 			interface Total { order_id: string; line_count: string; total: string }
 
-			egress.mysql
-			  .statement<Total>(
+			egress
+			  .mysql<Total>(
 			    "SELECT i.order_id, COUNT(*) AS line_count, SUM(i.quantity) AS total FROM items i " +
 			      "JOIN orders o ON o.id = i.order_id WHERE o.merchant_id = ? GROUP BY i.order_id ORDER BY i.order_id",
 			  )
 			  .replaces<[Quantity]>("SELECT i.order_id, i.quantity FROM items i JOIN orders o ON o.id = i.order_id WHERE o.merchant_id = ?")
-			  .using(([merchant], [quantitiesOf]) => {
+			  .using(({ values: [merchant] }, [quantitiesOf]) => {
 			    const groups = new Map<string, { lines: number; total: number }>();
 			    for (const row of quantitiesOf(merchant)) {
 			      const group = groups.get(row.order_id) ?? { lines: 0, total: 0 };
@@ -2069,10 +2161,10 @@ func TestMySQLCandidateGroupByGetsTheReplyTheDatabaseWouldSend(t *testing.T) {
 	m := startOrdersMirror(t, it.Scripts(`
 		import { egress, type Row } from "spectre";
 
-		egress.mysql
-		  .statement("`+grouped+`")
+		egress
+		  .mysql("`+grouped+`")
 		  .replaces("`+items+`")
-		  .using(([merchant], [itemsOf]) => {
+		  .using(({ values: [merchant] }, [itemsOf]) => {
 		    const groups = new Map<string, Row[]>();
 		    for (const row of itemsOf(merchant)) groups.set(row.order_id!, [...(groups.get(row.order_id!) ?? []), row]);
 		    return [...groups]
@@ -2129,10 +2221,10 @@ func TestMySQLCandidateSelfJoinGetsTheReplyTheDatabaseWouldSend(t *testing.T) {
 		interface Department { name: string }
 		interface Staff { id: string; name: string; manager_id: string | null; manager: string | null; department: string }
 
-		egress.mysql
-		  .statement<Staff>("`+staff+`")
+		egress
+		  .mysql<Staff>("`+staff+`")
 		  .replaces<[Employee, Department, Pick<Employee, "id" | "name">]>("`+employees+`", "`+department+`", "`+employee+`")
-		  .using(([department], [inDepartment, departmentNamed, employee]) => {
+		  .using(({ values: [department] }, [inDepartment, departmentNamed, employee]) => {
 		    const employees = inDepartment(department);
 		    const [named] = departmentNamed(department);
 		    const managers = new Map<string, string | null>();
@@ -2195,10 +2287,10 @@ func TestMySQLCandidateStatementsGetTheRepliesTheDatabaseWouldSendFromASelfJoin(
 		interface Department { name: string }
 		interface Staff { id: string; name: string; manager_id: string | null; manager: string | null; department: string }
 
-		egress.mysql
-		  .statements<[Employee, Department, Pick<Employee, "id" | "name">]>("`+employees+`", "`+department+`", "`+employee+`")
-		  .replaces<Staff>("`+staff+`")
-		  .using(([department], rows, [inDepartment, departmentNamed, employee]) => {
+		egress
+		  .mysql<Staff>("`+staff+`")
+		  .replacedBy<[Employee, Department, Pick<Employee, "id" | "name">]>("`+employees+`", "`+department+`", "`+employee+`")
+		  .using(({ values: [department] }, rows, [inDepartment, departmentNamed, employee]) => {
 		    inDepartment(department, rows.map(({ id, name, manager_id }) => ({ id, name, manager_id })));
 		    if (rows.length > 0) departmentNamed(department, [{ name: rows[0]!.department }]);
 		    const managers = new Map<string, string | null>();
@@ -2741,7 +2833,12 @@ func selectOrders(ctx context.Context, database *sql.DB, tag func(statement stri
 }
 
 func selectItemsOf(ctx context.Context, database *sql.DB, tag func(statement string) string, orderID int64) ([]item, error) {
-	rows, err := database.QueryContext(ctx, tag("SELECT id, sku, quantity FROM items WHERE order_id = ? ORDER BY id"), orderID)
+	return itemsOf(ctx, database, tag(itemsPattern), orderID)
+}
+
+// itemsOf reads the items a statement selects, as id, sku and quantity.
+func itemsOf(ctx context.Context, database *sql.DB, statement string, arguments ...any) ([]item, error) {
+	rows, err := database.QueryContext(ctx, statement, arguments...)
 	if err != nil {
 		return nil, errors.Wrap(err, "select items")
 	}

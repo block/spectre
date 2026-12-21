@@ -20,45 +20,6 @@ const (
 	targetMessage targetKind = "message"
 )
 
-// Endpoint maps a protocol-specific request pattern to a payload type.
-type Endpoint struct {
-	direction model.Direction
-	protocol  model.Protocol
-	pattern   string
-	typeName  schema.TypeRef
-	optional  bool
-}
-
-// NewEndpoint creates an endpoint for a binding to declare through Scope.DeclareEndpoint.
-func NewEndpoint(direction model.Direction, protocol model.Protocol, pattern string, typeName schema.TypeRef, optional bool) Endpoint {
-	return Endpoint{direction: direction, protocol: protocol, pattern: pattern, typeName: typeName, optional: optional}
-}
-
-// Direction returns the proxy that uses the endpoint.
-func (e Endpoint) Direction() model.Direction {
-	return e.direction
-}
-
-// Protocol returns the protocol key that interprets the endpoint.
-func (e Endpoint) Protocol() model.Protocol {
-	return e.protocol
-}
-
-// Pattern returns the protocol-specific pattern the endpoint matches.
-func (e Endpoint) Pattern() string {
-	return e.pattern
-}
-
-// Type returns the fully qualified name of the endpoint's payload type.
-func (e Endpoint) Type() schema.TypeRef {
-	return e.typeName
-}
-
-// Optional reports whether the candidate may leave out the reference's requests to the endpoint.
-func (e Endpoint) Optional() bool {
-	return e.optional
-}
-
 // FieldTarget identifies a JSON field path relative to an explicitly named type.
 // The two components remain separate because namespace names can overlap field paths.
 type FieldTarget struct {
@@ -116,19 +77,15 @@ func (t MessageTarget) Normalises() bool {
 
 // registrations are the declarations one evaluation of a program produced.
 type registrations struct {
-	endpoints    []Endpoint
-	replacements []Replacement
-	fields       []FieldTarget
-	messages     []MessageTarget
+	fields   []FieldTarget
+	messages []MessageTarget
 	// declared holds each binding's declarations, in the order of the bindings.
 	declared []declaredSnapshot
 }
 
 // sameRegistrations reports whether two evaluations produced the same declarations.
 func sameRegistrations(left, right registrations) bool {
-	return slices.Equal(left.endpoints, right.endpoints) &&
-		slices.Equal(left.replacements, right.replacements) &&
-		slices.Equal(left.fields, right.fields) &&
+	return slices.Equal(left.fields, right.fields) &&
 		slices.Equal(left.messages, right.messages) &&
 		slices.EqualFunc(left.declared, right.declared, func(a, b declaredSnapshot) bool { return a.sameAs(b) })
 }
@@ -191,25 +148,15 @@ type callbackRegistry struct {
 	evaluator Option[*Evaluator]
 	functions map[string]sobek.Value
 	// members holds each binding's members in the runtime, in the order of the bindings.
-	members   []boundMembers
-	endpoints []Endpoint
-	// replacements and replacers are indexed alike.
-	replacements []Replacement
-	replacers    []replacementCallbacks
-	fields       map[FieldTarget]sobek.Callable
-	messages     map[schema.TypeRef]messageRegistration
+	members  []boundMembers
+	fields   map[FieldTarget]sobek.Callable
+	messages map[schema.TypeRef]messageRegistration
 }
 
 // messageRegistration is one spectre.message call's normalised type and normaliser.
 type messageRegistration struct {
 	normalised schema.TypeRef
 	callback   Option[sobek.Callable]
-}
-
-// replacementCallbacks are the script functions of one replacement.
-type replacementCallbacks struct {
-	request  sobek.Callable
-	response sobek.Callable
 }
 
 // variableFunction reads a script variable and takes no type arguments.
@@ -252,21 +199,6 @@ func (r *callbackRegistry) boundMembers() []boundMembers {
 	return r.members
 }
 
-// declareEndpoint records an endpoint, throwing a TypeError if the scripts already declared it.
-func (r *callbackRegistry) declareEndpoint(endpoint Endpoint) {
-	if slices.ContainsFunc(r.endpoints, func(declared Endpoint) bool {
-		return declared.Direction() == endpoint.Direction() && declared.Protocol() == endpoint.Protocol() && declared.Pattern() == endpoint.Pattern()
-	}) {
-		panic(r.runtime.NewTypeError("duplicate endpoint %q", endpoint.Pattern()))
-	}
-	r.endpoints = append(r.endpoints, endpoint)
-}
-
-func (r *callbackRegistry) declareReplacement(replacement Replacement, callbacks replacementCallbacks) {
-	r.replacements = append(r.replacements, replacement.atIndex(len(r.replacements)))
-	r.replacers = append(r.replacers, callbacks)
-}
-
 // call runs a script callback in the registry's evaluator, which exists once the scripts are evaluated.
 func (r *callbackRegistry) call(callback sobek.Callable, arguments []schema.Value) (Option[schema.Value], error) {
 	evaluator, ok := r.evaluator.Get()
@@ -274,6 +206,24 @@ func (r *callbackRegistry) call(callback sobek.Callable, arguments []schema.Valu
 		return None[schema.Value](), errors.New("scripts are still being evaluated")
 	}
 	return evaluator.call(callback, arguments)
+}
+
+// value copies a value into the runtime, once the scripts are evaluated.
+func (r *callbackRegistry) value(value schema.Value) (sobek.Value, error) {
+	evaluator, ok := r.evaluator.Get()
+	if !ok {
+		return nil, errors.New("scripts are still being evaluated")
+	}
+	return evaluator.copied(value)
+}
+
+// read detaches a runtime value as JSON, once the scripts are evaluated.
+func (r *callbackRegistry) read(value sobek.Value) (schema.Value, error) {
+	evaluator, ok := r.evaluator.Get()
+	if !ok {
+		return nil, errors.New("scripts are still being evaluated")
+	}
+	return evaluator.result(value)
 }
 
 // count counts the time of a callback against the evaluator's timeout until the returned function
@@ -380,15 +330,7 @@ func (r *callbackRegistry) message(typeName schema.TypeRef) (sobek.Callable, boo
 	return r.messages[typeName].callback.Get()
 }
 
-// replacer returns the callbacks of the replacement at index.
-func (r *callbackRegistry) replacer(index int) (replacementCallbacks, bool) {
-	if index < 0 || index >= len(r.replacers) {
-		return replacementCallbacks{}, false
-	}
-	return r.replacers[index], true
-}
-
-func (r *callbackRegistry) registrations() registrations {
+func (r *callbackRegistry) registrations() (registrations, error) {
 	fields := make([]FieldTarget, 0, len(r.fields))
 	for target := range r.fields {
 		fields = append(fields, target)
@@ -406,12 +348,13 @@ func (r *callbackRegistry) registrations() registrations {
 	}
 	declared := make([]declaredSnapshot, 0, len(r.members))
 	for _, member := range r.members {
-		declared = append(declared, member.snapshot())
+		snapshot, err := member.snapshot()
+		if err != nil {
+			return registrations{}, err
+		}
+		declared = append(declared, snapshot)
 	}
-	return registrations{
-		endpoints: slices.Clone(r.endpoints), replacements: slices.Clone(r.replacements),
-		fields: fields, messages: messages, declared: declared,
-	}
+	return registrations{fields: fields, messages: messages, declared: declared}, nil
 }
 
 // loadSpectreModule requires synchronous evaluation so registration is complete at return.

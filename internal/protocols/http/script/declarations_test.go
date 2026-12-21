@@ -30,13 +30,19 @@ declare module "test" {
 				ingress.http((request) => request.headers["x-synthetic"] === "true").requestHeader("Accept", (value) => value === undefined).ignore();
 				ingress.http("/").requestHeader("X-Synthetic", "true").ignore();
 				ingress.http("/").status(503).responseHeader("Retry-After", (value) => value !== undefined).responseHeader("X-Served-By", "rails").ignore();
-				egress.http("GET example/root").match<Root>();
+				egress.http("GET example/root").optional().match<Root>((request) => request);
+				egress.http("GET example/root").map<Root, Root>((request, side) => request);
+				egress.http("GET example/root").compare<Root>((reference, candidate) => reference.count === candidate.count);
+				egress.http("GET example/root").ignore();
+				egress.http("GET example/other").replaces<Root, Root>("GET example/root").using<Root, Root>((request, claims) => claims[0](request));
 			`,
 			valid: true,
 		},
 		"EgressFunction":         {body: `egress.http(() => true);`},
 		"EgressStatus":           {body: `egress.http("GET example/root").status(500);`},
-		"EgressNormaliser":       {body: `egress.http("GET example/root").match<Root>((request) => request);`},
+		"EgressNormaliser":       {body: `egress.http("GET example/root").match<Root>((request) => ({ count: "1" }));`},
+		"EgressCompare":          {body: `egress.http("GET example/root").compare<Root>(() => 1);`},
+		"EgressClaim":            {body: `egress.http("GET example/o").replaces<Root, Root>("GET example/root").using<Root, Root>((request, claims) => claims[0](1));`},
 		"TextBodyNotString":      {body: `ingress.http("/").match<Text>(() => ({ body: 1 }));`},
 		"StatusNotNumber":        {body: `ingress.http("/").status("500");`},
 		"RequestNotFunction":     {body: `ingress.http(1);`},

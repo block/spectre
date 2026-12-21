@@ -1,7 +1,6 @@
 package script_test
 
 import (
-	"fmt"
 	"net/http"
 	"testing"
 
@@ -9,6 +8,7 @@ import (
 	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/comparison"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/protocols/http/script"
 	"github.com/block/spectre/internal/schema"
 )
@@ -22,13 +22,6 @@ func TestRejectsInvalidScripts(t *testing.T) {
 			scripts: map[string]string{"weather.ts": module(`spectre.ingress.http("GET weather.example/v1/forecast").match<v1.Response>();`)},
 			message: `must have the form "[<METHOD> ]/<path>"`,
 		},
-		"DuplicateRuleAcrossScripts": {
-			scripts: map[string]string{
-				"a.ts": module(`spectre.ingress.http("GET /v1/forecast").match<v1.Response>();`),
-				"b.ts": module(`spectre.ingress.http("GET /v1/forecast").match<v1.Response>();`),
-			},
-			message: `duplicate rule http("GET /v1/forecast")`,
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			scripts, _, err := newScripts(t, test.scripts)
@@ -39,7 +32,7 @@ func TestRejectsInvalidScripts(t *testing.T) {
 	}
 }
 
-func TestRejectsEndpointsAbsentFromSchema(t *testing.T) {
+func TestRejectsEgressRulesAbsentFromSchema(t *testing.T) {
 	for name, test := range map[string]struct {
 		typeName string
 		pattern  string
@@ -54,7 +47,7 @@ func TestRejectsEndpointsAbsentFromSchema(t *testing.T) {
 				"weather.ts": module(`(spectre.egress.http("` + test.pattern + `").match as any)("` + test.typeName + `");`),
 			})
 			assert.Error(t, err)
-			assert.Contains(t, err.Error(), `resolve endpoint "`+test.pattern+`"`)
+			assert.Contains(t, err.Error(), "spectre.EgressHTTPRule.match")
 			assert.Contains(t, err.Error(), `type "`+test.typeName+`" is not declared`)
 		})
 	}
@@ -81,20 +74,16 @@ func TestLoadsRulesFromEveryScript(t *testing.T) {
 	})
 	assert.NoError(t, err)
 
-	endpoints := []string{}
-	for _, endpoint := range scripts.Endpoints() {
-		endpoints = append(endpoints, fmt.Sprintf("%s %s %q %q", endpoint.Direction(), endpoint.Protocol(), endpoint.Pattern(), endpoint.Type()))
-	}
-	assert.Equal(t, []string{`egress http "GET weather.example/v1/forecast" "test.v1.Query"`}, endpoints)
+	assert.Equal(t, []egressRule{
+		{`http("GET weather.example/v1/forecast")`, false, rules.ActionMatch{Types: []schema.TypeRef{"test.v1.Query"}}},
+	}, declaredEgress(scripts.Program(), handle))
 	declared := []rule{}
-	for _, value := range handle.Declared(scripts.Program()).Rules {
-		declared = append(declared, rule{value.String(), value.Action()})
+	for _, value := range handle.Declared(scripts.Program()).Ingress.Rules {
+		declared = append(declared, rule{value.Selector.String(), value.Action})
 	}
-	response, err := scripts.Schema().Type("test.v1.Response")
-	assert.NoError(t, err)
 	assert.Equal(t, []rule{
-		{`http("GET /v1/forecast")`, script.ActionMatch{Type: response}},
-		{`http("GET /_status")`, script.ActionIgnore{}},
+		{`http("GET /v1/forecast")`, rules.ActionMatch{Types: []schema.TypeRef{"test.v1.Response"}}},
+		{`http("GET /_status")`, rules.ActionIgnore{}},
 	}, declared)
 }
 
@@ -107,7 +96,7 @@ func TestSelectsTheFirstRuleThatSelectsAResponse(t *testing.T) {
 		spectre.ingress.http("/v3/").requestHeader("X-Synthetic", "true").requestHeader("Accept", (value) => value === undefined).ignore();
 		spectre.ingress.http("GET /v1/forecast").match<v1.Response>();
 	`)
-	rules := handle.Declared(scripts.Program()).Rules
+	declared := handle.Declared(scripts.Program()).Ingress.Rules
 	v3 := func(header http.Header) script.Request {
 		return script.Request{Method: "GET", Path: "/v3/forecast", Header: header}
 	}
@@ -120,72 +109,47 @@ func TestSelectsTheFirstRuleThatSelectsAResponse(t *testing.T) {
 		response script.Response
 		expected Option[script.Rule]
 	}{
-		"Status":          {rules: rules, request: v2, response: script.Response{Status: 500}, expected: Some(rules[0])},
-		"Functions":       {rules: rules, request: v2, response: script.Response{Status: 404}, expected: Some(rules[1])},
-		"Headers":         {rules: rules, request: v1, response: script.Response{Status: 503, Header: retry}, expected: Some(rules[2])},
-		"HeaderAbsent":    {rules: rules, request: v1, response: script.Response{Status: 503, Header: http.Header{"X-Served-By": {"rails"}}}, expected: Some(rules[5])},
-		"HeaderDiffers":   {rules: rules, request: v1, response: script.Response{Status: 503, Header: http.Header{"Retry-After": {"5"}, "X-Served-By": {"go"}}}, expected: Some(rules[5])},
-		"HeaderJoined":    {rules: rules, request: v1, response: script.Response{Status: 503, Header: http.Header{"Retry-After": {"5"}, "X-Served-By": {"rails", "go"}}}, expected: Some(rules[5])},
-		"HeaderFunction":  {rules: rules, request: v1, response: script.Response{Status: 200, Header: html}, expected: Some(rules[3])},
-		"RequestHeaders":  {rules: rules[4:], request: v3(http.Header{"X-Synthetic": {"true"}}), response: script.Response{Status: 200}, expected: Some(rules[4])},
-		"RequestValue":    {rules: rules[4:5], request: v3(http.Header{"X-Synthetic": {"false"}}), response: script.Response{Status: 200}, expected: None[script.Rule]()},
-		"RequestFunction": {rules: rules[4:5], request: v3(http.Header{"X-Synthetic": {"true"}, "Accept": {"*/*"}}), response: script.Response{Status: 200}, expected: None[script.Rule]()},
-		"RequestRejected": {rules: rules, request: v1, response: script.Response{Status: 404}, expected: Some(rules[5])},
-		"StatusRejected":  {rules: rules[:2], request: v2, response: script.Response{Status: 200}, expected: None[script.Rule]()},
-		"NoRules":         {request: script.Request{Method: "GET", Path: "/"}, response: script.Response{Status: 200}, expected: None[script.Rule]()},
+		"Status":          {rules: declared, request: v2, response: script.Response{Status: Some(500)}, expected: Some(declared[0])},
+		"Functions":       {rules: declared, request: v2, response: script.Response{Status: Some(404)}, expected: Some(declared[1])},
+		"Headers":         {rules: declared, request: v1, response: script.Response{Status: Some(503), Header: retry}, expected: Some(declared[2])},
+		"HeaderAbsent":    {rules: declared, request: v1, response: script.Response{Status: Some(503), Header: http.Header{"X-Served-By": {"rails"}}}, expected: Some(declared[5])},
+		"HeaderDiffers":   {rules: declared, request: v1, response: script.Response{Status: Some(503), Header: http.Header{"Retry-After": {"5"}, "X-Served-By": {"go"}}}, expected: Some(declared[5])},
+		"HeaderJoined":    {rules: declared, request: v1, response: script.Response{Status: Some(503), Header: http.Header{"Retry-After": {"5"}, "X-Served-By": {"rails", "go"}}}, expected: Some(declared[5])},
+		"HeaderFunction":  {rules: declared, request: v1, response: script.Response{Status: Some(200), Header: html}, expected: Some(declared[3])},
+		"RequestHeaders":  {rules: declared[4:], request: v3(http.Header{"X-Synthetic": {"true"}}), response: script.Response{Status: Some(200)}, expected: Some(declared[4])},
+		"RequestValue":    {rules: declared[4:5], request: v3(http.Header{"X-Synthetic": {"false"}}), response: script.Response{Status: Some(200)}, expected: None[script.Rule]()},
+		"RequestFunction": {rules: declared[4:5], request: v3(http.Header{"X-Synthetic": {"true"}, "Accept": {"*/*"}}), response: script.Response{Status: Some(200)}, expected: None[script.Rule]()},
+		"RequestRejected": {rules: declared, request: v1, response: script.Response{Status: Some(404)}, expected: Some(declared[5])},
+		"StatusRejected":  {rules: declared[:2], request: v2, response: script.Response{Status: Some(200)}, expected: None[script.Rule]()},
+		"NoRules":         {request: script.Request{Method: "GET", Path: "/"}, response: script.Response{Status: Some(200)}, expected: None[script.Rule]()},
 	} {
 		t.Run(name, func(t *testing.T) {
-			selected, err := script.SelectRule(t.Context(), scripts, handle, test.rules, test.request, test.response)
+			selected, err := script.First(t.Context(), scripts, handle, rules.NewPlan(test.rules), test.request, test.response)
 			assert.NoError(t, err)
 			assert.Equal(t, test.expected, selected)
 		})
 	}
 }
 
-func TestNormalisesResponsesWithRules(t *testing.T) {
+func TestPreflightStopsBeforeMapping(t *testing.T) {
 	scripts, handle := loadScripts(t, `
-		spectre.ingress.http("/typed").match<v1.Response>(({ status, body }) => ({ status: status === 201 ? 200 : status, body: body && { ...body, ignored: undefined } }));
-		spectre.ingress.http("/text").match<spectre.Text>(({ body }) => ({ body: body?.trim() }));
-		spectre.ingress.http("/plain").match<v1.Response>();
-		const unchecked = <T,>(normalise: unknown) => normalise as (response: spectre.Response<T>) => spectre.Response<T>;
-		spectre.ingress.http("/array").match<v1.Response>(unchecked(() => []));
-		spectre.ingress.http("/member").match<v1.Response>(unchecked(() => ({ headers: {} })));
-		spectre.ingress.http("/status").match<v1.Response>(unchecked(() => ({ status: 200.5 })));
-		spectre.ingress.http("/body").match<v1.Response>(unchecked(() => ({ body: { stable: 1 } })));
-		spectre.ingress.http("/textbody").match<spectre.Text>(unchecked<spectre.Text>(() => ({ body: 1 })));
+		spectre.ingress.http("/").map<v1.Response, v1.Response>((response) => response);
+		spectre.ingress.http("/").status(() => { throw new Error("selected before mapping"); }).ignore();
 	`)
-	rules := handle.Declared(scripts.Program()).Rules
-	response, err := scripts.Schema().Type("test.v1.Response")
+	declared := handle.Declared(scripts.Program()).Ingress.Rules
+	selected, err := script.First(t.Context(), scripts, handle, rules.NewPlan(declared), script.Request{Method: "GET", Path: "/"}, script.Response{Status: Some(200)})
 	assert.NoError(t, err)
-	text := schema.StringType{}
-	body := typed(t, response, `{"stable":"same","ignored":"first","roles":[],"users":[],"count":"0","labels":{}}`)
-	for name, test := range map[string]struct {
-		rule    script.Rule
-		body    Option[schema.Value]
-		status  Option[int]
-		result  Option[schema.Value]
-		message string
-	}{
-		"Typed":      {rule: rules[0], body: Some(body), status: Some(200), result: Some(typed(t, response, `{"stable":"same","roles":[],"users":[],"count":"0","labels":{}}`))},
-		"Text":       {rule: rules[1], body: Some(typed(t, text, `" page "`)), status: None[int](), result: Some(typed(t, text, `"page"`))},
-		"NoBody":     {rule: rules[1], body: None[schema.Value](), status: None[int](), result: None[schema.Value]()},
-		"Unchanged":  {rule: rules[2], body: Some(body), status: Some(201), result: Some(body)},
-		"NotObject":  {rule: rules[3], body: Some(body), message: "response normaliser must return an object"},
-		"Member":     {rule: rules[4], body: Some(body), message: `normalised response has an unknown member "headers"`},
-		"Status":     {rule: rules[5], body: Some(body), message: "normalised status must be an integer from 100 to 599"},
-		"WrongBody":  {rule: rules[6], body: Some(body), message: "validate normalised body"},
-		"TextNumber": {rule: rules[7], body: Some(typed(t, text, `"page"`)), message: "validate normalised body: $: expected string, found a number"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			status, result, err := script.NormaliseResponse(t.Context(), scripts, handle, test.rule, 201, test.body)
-			if test.message != "" {
-				assert.Error(t, err)
-				assert.Contains(t, err.Error(), test.message)
-				return
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, test.status, status)
-			assert.Equal(t, test.result, result)
-		})
-	}
+	assert.Equal(t, Some(declared[0]), selected)
+}
+
+func TestReportsFailingSelectorFunctions(t *testing.T) {
+	scripts, handle := loadScripts(t, `
+		spectre.ingress.http("/").status(() => "yes" as unknown as boolean).ignore();
+		spectre.ingress.http(() => { throw new Error("no"); }).ignore();
+	`)
+	declared := handle.Declared(scripts.Program()).Ingress.Rules
+	_, err := script.First(t.Context(), scripts, handle, rules.NewPlan(declared[:1]), script.Request{Method: "GET", Path: "/"}, script.Response{Status: Some(500)})
+	assert.EqualError(t, err, `JavaScript selector of rule http("/").status(<function>) returned a value that is not a boolean`)
+	_, err = script.First(t.Context(), scripts, handle, rules.NewPlan(declared[1:]), script.Request{Method: "GET", Path: "/"}, script.Response{Status: Some(500)})
+	assert.EqualError(t, err, `JavaScript selector of rule http(<function>) threw an exception`)
 }

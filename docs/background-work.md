@@ -151,33 +151,29 @@ Errors return a JSON body of the form `{"error": "message"}`.
 
 ### Script API
 
-Each direction declares event types, as it does for HTTP. `ingress.event` declares a job type that the reference handles, and so how its runs reach the candidate and compare. `egress.event` declares a job type that a service triggers, and so how its triggers pair.
+Each direction declares event types with the shared script rules (`docs/script-rules.md`). `ingress.event` starts a rule for a job type that the reference handles, and so how its runs reach the candidate and how their results compare. `egress.event` starts a rule for a job type that a service triggers, and so how its triggers pair.
 
 ```ts
 declare module "spectre" {
   export interface Ingress {
-    /** Declares a reference event type whose runs are shadowed. */
+    /** Starts a rule for a reference event type whose runs are shadowed. */
     event(type: string): IngressEventRule;
   }
 
   export interface IngressEventRule {
     /** Names the candidate's type. Without it, the candidate uses the reference's type. */
     pairs(type: string): IngressEventRule;
-    /** Both sides' payloads are T, which the candidate receives unchanged. */
-    match<T extends object>(): IngressEventResult;
-    /** Maps the reference's payload, of type From, to the candidate's, of type To. */
-    payload<From extends object, To extends object>(map: (payload: From) => To): IngressEventResult;
-  }
-
-  export interface IngressEventResult {
-    /** Both sides' results are T, compared unchanged. */
-    result<T extends object>(): void;
-    /** Maps the reference's result, of type From, to the candidate's, of type To. */
-    result<From extends object, To extends object>(map: (result: From) => To): void;
+    /** Maps the reference's payload, of type From, to what the candidate receives, of type To. */
+    payload<From extends object, To extends object>(translate: (payload: From) => To): IngressEventRule;
+    /** Actions apply to run results. */
+    map<R extends object, C extends object>(mapping: Mapping<R, C>): void;
+    match<T extends object>(normalise?: (result: T) => T): void;
+    compare<T extends object>(check: (reference: T, candidate: T) => boolean): void;
+    ignore(): void;
   }
 
   export interface Egress {
-    /** Declares a reference event type whose triggers pair. */
+    /** Starts a rule for a reference event type whose triggers pair. */
     event(type: string): EgressEventRule;
   }
 
@@ -186,18 +182,19 @@ declare module "spectre" {
     pairs(type: string): EgressEventRule;
     /** Lets the candidate leave out a reference trigger of this type without quarantine. */
     optional(): EgressEventRule;
-    /** Both sides' payloads are T, compared unchanged. */
-    match<T extends object>(): void;
-    /** Maps the reference's payload, of type From, to the candidate's, of type To, and compares as To. */
-    payload<From extends object, To extends object>(map: (payload: From) => To): void;
+    /** Actions apply to trigger payloads. */
+    map<R extends object, C extends object>(mapping: Mapping<R, C>): void;
+    match<T extends object>(normalise?: (payload: T) => T): void;
+    compare<T extends object>(check: (reference: T, candidate: T) => boolean): void;
+    ignore(): void;
   }
 }
 ```
 
-- **Each rule has only the methods that apply to its direction.** Only triggers can be optional, and only runs have results.
-- **A service that both triggers and handles a job declares it twice.** The script shares the mapping function between the two declarations.
-- **Only types declared with `ingress.event` are shadowed.** A handle of any other type answers `204`.
-- **Results without a `result` declaration** are compared unchanged as JSON of any shape.
+- **Each rule has only the methods that apply to its direction.** Only triggers can be optional, and only runs deliver a translated payload.
+- **A service that both triggers and handles a job declares it twice.** The script shares the translation function between the two declarations.
+- **Only types with an `ingress.event` rule are shadowed.** A handle of any other type answers `204`.
+- **Traffic that no rule decides** is delivered unchanged and compares unchanged as JSON of any shape.
 - **Normalisers apply as usual.** `field` and `message` normalisers on the compared types apply to payloads and results.
 
 These are the proact jobs written in the new API:
@@ -219,17 +216,21 @@ ingress
   .pairs("jsc/VerifySiretJob")
   .payload<VerifySiretWorker, VerifySiretJob>(toJob)
   // Ruby and Kotlin errors differ, so compare only whether the run failed and would retry.
-  .result<SidekiqResult, JscResult>(({ error }) => ({
-    failure: error && { retryable: error.retry },
-  }));
+  .map<SidekiqResult, JscResult>((result, side) =>
+    side === "reference" ? { failure: result.error && { retryable: result.error.retry } } : result);
+ingress.event("sidekiq/VerifySiretWorker").match<JscResult>();
 // Enqueuing the same job pairs under the candidate's type.
-egress.event("sidekiq/VerifySiretWorker").pairs("jsc/VerifySiretJob").payload<VerifySiretWorker, VerifySiretJob>(toJob);
+egress
+  .event("sidekiq/VerifySiretWorker")
+  .pairs("jsc/VerifySiretJob")
+  .map<VerifySiretWorker, VerifySiretJob>((args, side) => (side === "reference" ? toJob(args) : args));
+egress.event("sidekiq/VerifySiretWorker").match<VerifySiretJob>();
 
 // A scheduled task that both sides name alike.
 ingress.event("cron/refresh-rates").match<Tick>();
 ```
 
-Compared with the previous API, `ingress.event`'s `triggers` method becomes `pairs`, run results replace `egress.event`'s send results, and `ingress.event` gains `result`. The migration state keeps its kinds. `ingress[event]` lists the reference types a node handles, and `egress[event]` marks a node that triggers events.
+Compared with the previous API, `payload` on both directions and `result` on ingress are replaced by the shared actions: an egress `payload<From, To>(map)` is `map<From, To>`, and `ingress.event`'s `payload` only says what the candidate receives. The migration state keeps its kinds. `ingress[event]` lists the reference types a node handles, and `egress[event]` marks a node that triggers events.
 
 ### Integrating services
 

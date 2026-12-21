@@ -18,7 +18,10 @@ declare module "spectre" {
     body?: T extends Text ? string : T extends Bytes ? import("spectre.http").Digest : T;
   }
 
-  /** Selects responses; rules apply in declaration order, and the first that selects a response decides. */
+  /**
+   * Selects responses. Rules apply in declaration order: a map rule passes its result on, and the first
+   * other rule that selects a response decides. A response that no rule decides behaves as match().
+   */
   export interface IngressHTTPRule {
     /** Narrows the rule to responses with one of these statuses, or whose status the function accepts. */
     status(...codes: number[]): IngressHTTPRule;
@@ -27,9 +30,13 @@ declare module "spectre" {
     requestHeader(name: string, select: HeaderSelect): IngressHTTPRule;
     /** Narrows the rule to responses whose header matches, as requestHeader does. Each side selects by its own. */
     responseHeader(name: string, select: HeaderSelect): IngressHTTPRule;
-    /** Decodes the selected responses' bodies as T, Text, Bytes, or unknown, then normalises each response. */
+    /** Decodes the reference's selected responses as R and the candidate's as C, maps each to a C response, then applies the later rules. */
+    map<R, C>(mapping: Mapping<Response<R>, Response<C>>): void;
+    /** Decodes the selected responses' bodies as T, Text, Bytes, or unknown, then compares them after normalising each response. */
     match<T>(normalise?: (response: Response<T>) => Response<T>): void;
-    /** Skips comparison of the selected responses; they are never quarantined. */
+    /** Decodes the selected responses as T, then reports a difference unless the check accepts the candidate's as the reference's. */
+    compare<T>(check: (reference: Response<T>, candidate: Response<T>) => boolean): void;
+    /** Never compares the selected responses; they are never quarantined. */
     ignore(): void;
   }
 
@@ -37,23 +44,42 @@ declare module "spectre" {
     /** Starts a rule for requests matching "[<METHOD> ]/<path>", or that the function accepts. */
     http(select: string | ((request: HTTPRequest) => boolean)): IngressHTTPRule;
   }
-  /** Selects a dependency's requests by pattern. */
+  /** A dependency request as a rule sees it: decoded as T, or its path, query, and body for Text and Bytes. */
+  export type EgressRequest<T> = T extends Text
+    ? import("spectre.http").TextRequest
+    : T extends Bytes
+      ? import("spectre.http").BytesRequest
+      : T;
+
+  /** A response body as a rule sees it: decoded as T, or its text or digest for Text and Bytes. */
+  export type ResponseBody<T> = T extends Text ? string : T extends Bytes ? import("spectre.http").Digest : T;
+
+  /**
+   * Selects a dependency's requests by pattern. Rules apply in declaration order: a map rule passes its
+   * result on, and the first other rule that selects a request decides. A request that no rule decides
+   * is paired by its RPC method's input message, or else by its exact path, query, and body as Bytes.
+   */
   export interface EgressHTTPRule {
-    /** Lets reference requests here that no candidate request claims in the match window expire unquarantined. */
+    /** Lets reference requests expire unquarantined. Requires a deciding action, never map. */
     optional(): EgressHTTPRule;
-    /** Decodes the selected requests' bodies as T, or pairs them by exact path, query, and body as Text or Bytes. */
-    match<T extends object>(): void;
-    /** Replaces reference requests to source, declared with match<S>(), and decodes its responses as U. */
-    replaces<S extends object, U extends object>(source: string): EgressReplacement<S, U>;
+    /** Decodes the reference's selected requests as R and the candidate's as C, maps each to a C request, then applies the later rules. */
+    map<R, C>(mapping: Mapping<EgressRequest<R>, EgressRequest<C>>): void;
+    /** Decodes the selected requests as T, Text, or Bytes, then pairs them after normalising each one. */
+    match<T>(normalise?: (request: EgressRequest<T>) => EgressRequest<T>): void;
+    /** Decodes the selected requests as T, pairs them by route alone, then reports a difference unless the check accepts the candidate's as the reference's. */
+    compare<T>(check: (reference: EgressRequest<T>, candidate: EgressRequest<T>) => boolean): void;
+    /** Forwards the reference's selected requests without pairing them. The candidate may not send them. */
+    ignore(): void;
+    /** Answers the candidate's selected requests from the reference's requests to the sources, whose rules are declared with match<S>() and whose responses decode as U. */
+    replaces<S, U>(...sources: string[]): EgressHTTPCombination<S, U>;
   }
-  /** Translates between a replacing endpoint and the source endpoint it replaces. */
-  export interface EgressReplacement<S, U> {
-    /** Answers requests decoded as T with an R; request maps each to its source request, response builds the R. */
-    using<T extends object, R extends object>(
-      request: (request: T) => S,
-      response: (request: T, reference: U) => R,
-    ): void;
+
+  /** Answers requests decoded as T with an R built from claims of the sources' reference responses. */
+  export interface EgressHTTPCombination<S, U> {
+    /** Each claim takes a source request, waits for the reference's equivalent one, and returns its response. */
+    using<T, R extends object>(combine: (request: EgressRequest<T>, claims: ((source: EgressRequest<S>) => ResponseBody<U>)[]) => R): void;
   }
+
   export interface Egress {
     /** Starts a rule for requests to a dependency matching "<METHOD> <host>/<path>". */
     http(pattern: string): EgressHTTPRule;

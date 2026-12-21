@@ -1,214 +1,381 @@
-// Package scripted pairs MySQL statements that scripts declare replace each other.
+// Package scripted pairs MySQL statements by the rules that scripts declare for them.
 //
-// A script combines reference replies into one candidate reply, or splits one into several. Other
-// statements pair by pattern and values, or by the fallback. It also defines MySQL's script binding.
+// A rule selects the statements that match a pattern and maps, matches, compares or ignores
+// them, or replaces them: a script combines reference replies into one candidate reply, or
+// splits one into several. Statements that no rule decides pair exactly. It also defines
+// MySQL's script binding.
 package scripted
 
 import (
 	"context"
-	"slices"
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
-	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/grafana/sobek"
 
 	"github.com/block/spectre/internal/comparison"
+	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 )
 
-// Normaliser pairs statements by the scripts' replacements, and others by its fallback.
+// Normaliser pairs statements by the scripts' rules, and those no rule decides by its fallback.
 type Normaliser struct {
-	runner   runner
-	rules    []rule
-	ignored  Ignored
-	optional Optional
+	scripts *comparison.Scripts
+	handle  Handle
+	parser  *normaliser.Parser
+	rules   []rules.Rule[Selector]
+	plan    rules.Plan[Selector]
+	// replacements are the replacement rules, by the index of their using functions.
+	replacements map[int]replacement
+	// scripted reports whether resolving a statement may call a rule's function.
+	scripted bool
 	fallback normaliser.Normaliser
 }
 
-// rule is a statement replacement with its patterns read.
-type rule struct {
-	replacement Replacement
-	statements  []pattern
-	sources     []pattern
-}
-
-// New reads the patterns of the statement replacements that scripts declared through the handle's binding.
+// New reads the rules that scripts declared through the handle's binding, and the patterns of their replacements.
 func New(scripts *comparison.Scripts, handle Handle, fallback normaliser.Normaliser) (*Normaliser, error) {
+	declared := handle.Declared(scripts.Program())
 	parser := normaliser.NewParser()
-	run := newRunner(scripts, handle)
-	declared := run.declared()
-	rules := []rule{}
-	for _, replacement := range declared.Replacements {
-		read, err := newRule(parser, replacement)
-		if err != nil {
-			return nil, errors.Wrapf(err, "read %s", replacement)
-		}
-		rules = append(rules, read)
+	plan := rules.NewPlan(declared.Rules)
+	statements := &Normaliser{
+		scripts: scripts, handle: handle, parser: parser, rules: declared.Rules, replacements: map[int]replacement{},
+		plan: plan, scripted: plan.Scripted(), fallback: fallback,
 	}
-	ignored, err := newIgnored(declared.Ignored...)
-	if err != nil {
-		return nil, err
-	}
-	optional, err := newOptional(declared.Optional...)
-	if err != nil {
-		return nil, err
-	}
-	return &Normaliser{runner: run, rules: rules, ignored: ignored, optional: optional, fallback: fallback}, nil
-}
-
-// newRule reads a replacement's patterns. The candidate's replies are built, so its patterns must name their columns.
-func newRule(parser *normaliser.Parser, replacement Replacement) (rule, error) {
-	statements, err := readPatterns(parser, replacement.Statements())
-	if err != nil {
-		return rule{}, err
-	}
-	for _, built := range statements {
-		if err := built.checkBuilt(); err != nil {
-			return rule{}, err
+	for _, rule := range declared.Rules {
+		switch action := rule.Action.(type) {
+		case rules.ActionCombine:
+			read, err := newCombination(parser, rule.Selector.Text, action.Sources)
+			if err != nil {
+				return nil, errors.Wrapf(err, "read egress.mysql(%q).replaces()", rule.Selector.Text)
+			}
+			statements.replacements[action.Callback] = read
+		case rules.ActionSplit:
+			read, err := newSplit(parser, rule.Selector.Text, action.Targets)
+			if err != nil {
+				return nil, errors.Wrapf(err, "read egress.mysql(%q).replacedBy()", rule.Selector.Text)
+			}
+			statements.replacements[action.Callback] = read.leavingOut(statements.optionalTargets(read.others()))
+		case rules.ActionMap, rules.ActionMatch, rules.ActionCompare, rules.ActionIgnore:
 		}
 	}
-	sources, err := readPatterns(parser, replacement.Sources())
-	if err != nil {
-		return rule{}, err
-	}
-	return rule{replacement: replacement, statements: statements, sources: sources}, nil
+	return statements, nil
 }
 
-func readPatterns(parser *normaliser.Parser, texts []string) ([]pattern, error) {
-	patterns := make([]pattern, 0, len(texts))
-	for _, text := range texts {
-		read, err := newPattern(parser, text)
-		if err != nil {
-			return nil, err
+// optionalTargets says for each target pattern whether the rule that decides its statements lets the candidate leave them out.
+func (n *Normaliser) optionalTargets(targets []pattern) []bool {
+	optional := make([]bool, 0, len(targets))
+	for _, target := range targets {
+		decided := false
+		for _, rule := range n.rules {
+			if _, maps := rule.Action.(rules.ActionMap); !maps && target.selectedBy(rule.Selector) {
+				decided = rule.Optional
+				break
+			}
 		}
-		patterns = append(patterns, read)
+		optional = append(optional, decided)
 	}
-	return patterns, nil
-}
-
-// Ignored returns the statements that the reference may run outside any request.
-func (n *Normaliser) Ignored() Ignored {
-	return n.ignored
-}
-
-// Optional returns the statements that the candidate may leave out.
-func (n *Normaliser) Optional() Optional {
-	return n.optional
+	return optional
 }
 
 // NewSession starts a session with no default database.
 func (n *Normaliser) NewSession() normaliser.Session { //nolint:ireturn // Sessions are the contract's interface.
-	return newSession(n.runner, n.rules, n.fallback.NewSession())
+	return newSession(n, n.fallback.NewSession())
 }
 
 // session tracks the default database of one connection, as its fallback session does.
 type session struct {
-	runner   runner
-	rules    []rule
-	fallback normaliser.Session
-	database string
+	normaliser *Normaliser
+	fallback   normaliser.Session
+	database   string
 }
 
-func newSession(runner runner, rules []rule, fallback normaliser.Session) *session {
-	return &session{runner: runner, rules: rules, fallback: fallback}
+func newSession(statements *Normaliser, fallback normaliser.Session) *session {
+	return &session{normaliser: statements, fallback: fallback}
 }
 
-// Reference splits the reply of a statement that several candidate statements replace,
-// and offers that of any other statement that matches a pattern under its pattern.
-func (s *session) Reference(ctx context.Context, command normaliser.Command, reply normaliser.Reply) ([]normaliser.Unit, error) {
+// ruled returns a command that rules may select, which is a statement when any rule is declared.
+func (s *session) ruled(command normaliser.Command) Option[normaliser.Query] {
+	if _, selects := normaliser.SelectedDatabase(command); selects || !s.normaliser.declares() {
+		return None[normaliser.Query]()
+	}
+	if query, ok := command.(normaliser.Query); ok {
+		return Some(query)
+	}
+	return None[normaliser.Query]()
+}
+
+// declares reports whether any rule is declared.
+func (n *Normaliser) declares() bool {
+	return len(n.rules) > 0
+}
+
+// Reference offers the reply of a statement as the rule that decides it says: split for a replacement, paired
+// by pattern or exactly, or not at all if the rule ignores it.
+func (s *session) Reference(ctx context.Context, command normaliser.Command, reply normaliser.Reply) (normaliser.Offer, error) {
 	if database, selects := normaliser.SelectedDatabase(command); selects {
 		if _, ok := reply.(normaliser.OK); ok {
 			s.database = database
 		}
 	}
-	if matched, ok := s.match(command); ok {
-		for _, rule := range s.rules {
-			if !rule.replacement.Combines() && rule.sources[0].matches(matched.digest) {
-				return s.split(ctx, rule, matched.values, reply)
-			}
-			if namesPattern(rule, matched.digest) {
-				return []normaliser.Unit{{Route: matched.route, Key: keyOf(s.database, matched), Reply: reply}}, nil
-			}
+	query, ruled := s.ruled(command).Get()
+	if !ruled {
+		return errors.WithStack2(s.fallback.Reference(ctx, command, reply))
+	}
+	resolved, err := s.normaliser.resolve(ctx, model.Reference, s.database, query)
+	if err != nil {
+		return normaliser.Offer{}, failed(query, err)
+	}
+	if _, ignored := resolved.Action().(rules.ActionIgnore); ignored {
+		return normaliser.Offer{Ignored: true}, nil
+	}
+	if split, splits := resolved.Action().(rules.ActionSplit); splits {
+		return s.normaliser.split(ctx, resolved, split.Callback, reply)
+	}
+	return s.offerPaired(ctx, resolved, reply)
+}
+
+// offerPaired offers the reply of a statement that no rule ignores or splits, keyed by the rule's pairing or exactly.
+func (s *session) offerPaired(ctx context.Context, resolved resolution, reply normaliser.Reply) (normaliser.Offer, error) {
+	route, key, exact := resolved.pairing()
+	if exact {
+		offer, err := s.fallback.Reference(ctx, resolved.Payload.Query, reply)
+		for index := range offer.Units {
+			offer.Units[index].Key.Database, offer.Units[index].Optional = resolved.Payload.Database, resolved.Optional()
 		}
+		return offer, errors.WithStack(err)
 	}
-	return errors.WithStack2(s.fallback.Reference(ctx, command, reply))
+	unit := normaliser.Unit{Route: route, Key: key, Reply: reply, Optional: resolved.Optional()}
+	if _, compares := resolved.Action().(rules.ActionCompare); compares {
+		unit.Statement = Some(resolved.Payload)
+	}
+	return normaliser.Offer{Units: []normaliser.Unit{unit}}, nil
 }
 
-// split offers the replies that a script splits a reference statement's reply into.
-func (s *session) split(ctx context.Context, rule rule, values []normaliser.Value, reply normaliser.Reply) ([]normaliser.Unit, error) {
-	rows, ok := reply.(normaliser.Rows)
-	if !ok {
-		return nil, errors.Errorf("%s needs rows, not %T", rule.replacement, reply)
+// Ignores reports whether the rule that decides a reference statement ignores it.
+func (s *session) Ignores(ctx context.Context, command normaliser.Command) (bool, error) {
+	query, ruled := s.ruled(command).Get()
+	if !ruled {
+		return false, nil
 	}
-	source, err := rule.sources[0].expand(rows.Columns)
+	resolved, err := s.normaliser.resolve(ctx, model.Reference, s.database, query)
 	if err != nil {
-		return nil, err
+		return false, failed(query, err)
 	}
-	labelled, err := source.rows(rows)
-	if err != nil {
-		return nil, err
-	}
-	columns := source.definitions(rows.Columns)
-	units := []normaliser.Unit{}
-	err = s.runner.run(ctx, func(callbacks Callbacks) error {
-		return callbacks.Split(rule.replacement, values, labelled, func(index int, values []Option[string], offered []Row) error {
-			statement := rule.statements[index]
-			split, err := statement.reply(offered, columns)
-			if err != nil {
-				return err
-			}
-			units = append(units, normaliser.Unit{Route: statement.route(), Key: statement.key(s.database, values), Reply: split})
-			return nil
-		})
-	})
-	return units, errors.WithStack(err)
+	_, ignored := resolved.Action().(rules.ActionIgnore)
+	return ignored, nil
 }
 
-// Candidate answers a statement that replaces several reference statements from their
-// replies, and claims the reply of any other statement that matches a pattern by its pattern.
+// Candidate answers a statement as its rule says: combined from reference replies, or claimed by pattern or
+// exactly and checked if the rule compares. An ignored statement has no reference reply to claim.
 func (s *session) Candidate(ctx context.Context, command normaliser.Command, claim normaliser.Claim,
 ) (normaliser.Reply, error) { //nolint:ireturn // Replies are the contract's sum type.
 	if database, selects := normaliser.SelectedDatabase(command); selects {
 		s.database = database
 	}
-	if matched, ok := s.match(command); ok {
-		for _, rule := range s.rules {
-			if rule.replacement.Combines() && rule.statements[0].matches(matched.digest) {
-				return s.combine(ctx, rule, matched.values, claim)
-			}
-			if namesPattern(rule, matched.digest) {
-				return errors.WithStack2(claim(ctx, matched.route, keyOf(s.database, matched)))
-			}
-		}
+	query, ruled := s.ruled(command).Get()
+	if !ruled {
+		return errors.WithStack2(s.fallback.Candidate(ctx, command, claim))
 	}
-	return errors.WithStack2(s.fallback.Candidate(ctx, command, claim))
+	resolved, err := s.normaliser.resolve(ctx, model.Candidate, s.database, query)
+	if err != nil {
+		return nil, failed(query, err)
+	}
+	statement := resolved.Payload
+	if _, ignored := resolved.Action().(rules.ActionIgnore); ignored {
+		return nil, normaliser.UnmatchedError{Route: normaliser.CommandRoute(statement.Query), Reason: "the reference's statement is ignored, so none answers it"}
+	}
+	if combine, combines := resolved.Action().(rules.ActionCombine); combines {
+		return s.normaliser.combine(ctx, statement, combine.Callback, claim)
+	}
+	return s.claimPaired(ctx, resolved, claim)
+}
+
+// claimPaired answers a statement that no rule ignores or combines with the reference's reply to the statement it
+// pairs with, which a compare rule checks.
+func (s *session) claimPaired(ctx context.Context, resolved resolution, claim normaliser.Claim) (normaliser.Reply, error) { //nolint:ireturn // Replies are the contract's sum type.
+	statement := resolved.Payload
+	route, key, exact := resolved.pairing()
+	if exact {
+		return errors.WithStack2(s.fallback.Candidate(ctx, statement.Query, inDatabase(claim, statement.Database)))
+	}
+	claimed, err := claim(ctx, route, key)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if err := s.normaliser.check(ctx, resolved, route, claimed); err != nil {
+		return nil, err
+	}
+	return claimed.Reply, nil
+}
+
+// resolve applies the rules to a statement from side, and normalises it if the rule that decides it says so.
+func (n *Normaliser) resolve(ctx context.Context, side model.Side, database string, query normaliser.Query) (resolution, error) {
+	statement := normaliser.Statement{Database: database, Query: query, Values: valuesOf(query.Statement)}
+	selects := func(selector Selector, payload normaliser.Statement) (bool, error) {
+		return selector.Selects(payload.Query.Digest()), nil
+	}
+	var result resolution
+	err := n.run(ctx, func(callbacks rules.Callbacks) error {
+		mapping := func(action rules.ActionMap, side model.Side, payload normaliser.Statement) (normaliser.Statement, error) {
+			mapped, err := callbacks.Map(action.Callback, statementCodec(n.parser, payload), side, payload)
+			if err != nil {
+				return normaliser.Statement{}, errors.WithStack(err)
+			}
+			if mapped.Query.SQL != payload.Query.SQL {
+				mapped.Values = valuesOf(mapped.Query.Statement)
+			} else {
+				mapped.Values = payload.Values
+			}
+			return mapped, nil
+		}
+		execution := rules.Execution[Selector, normaliser.Statement]{
+			Selects: selects, Map: mapping,
+			Normalise: Some(func(action rules.ActionMatch, payload normaliser.Statement) (normaliser.Statement, error) {
+				index, _ := action.Normalise.Get()
+				return callbacks.Normalise(index, statementCodec(n.parser, payload), payload)
+			}),
+		}
+		resolved, err := n.plan.Execute(execution, side, statement)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		result = newResolution(resolved)
+		return nil
+	})
+	return result, errors.WithStack(err)
+}
+
+// run calls fn with the rules' functions in a fresh evaluator, which it skips when no rule calls one.
+func (n *Normaliser) run(ctx context.Context, fn func(callbacks rules.Callbacks) error) error {
+	if !n.scripted {
+		var none rules.Callbacks
+		return fn(none)
+	}
+	return errors.WithStack(rules.Run(ctx, n.scripts, n.handle, fn))
+}
+
+// check fails with a DivergentError unless a compare rule's function accepts the candidate's statement as the reference's.
+// A statement that no compare rule decides always passes.
+func (n *Normaliser) check(ctx context.Context, resolved resolution, route model.Route, claimed normaliser.Claimed) error {
+	action, compares := resolved.Action().(rules.ActionCompare)
+	if !compares {
+		return nil
+	}
+	candidate := resolved.Payload
+	reference, ok := claimed.Statement.Get()
+	index, scripted := action.Callback.Get()
+	if !ok || !scripted {
+		return normaliser.UnsupportedError{Route: route, Reason: "the reference's statement cannot be compared"}
+	}
+	var equivalent bool
+	err := rules.Run(ctx, n.scripts, n.handle, func(callbacks rules.Callbacks) error {
+		var compareErr error
+		equivalent, compareErr = callbacks.Compare(index, statementCodec(n.parser, candidate), reference, candidate)
+		return errors.WithStack(compareErr)
+	})
+	switch {
+	case err != nil:
+		return normaliser.UnsupportedError{Route: route, Reason: "a rule's function failed: " + err.Error()}
+	case !equivalent:
+		return normaliser.DivergentError{Route: route, Reason: "the candidate's statement differs from the reference's it pairs with"}
+	}
+	return nil
+}
+
+// split offers the replies that a script splits a reference statement's reply into.
+func (n *Normaliser) split(ctx context.Context, resolved resolution, callback int, reply normaliser.Reply) (normaliser.Offer, error) {
+	replaced := n.replacements[callback]
+	statement := resolved.Payload
+	rows, ok := reply.(normaliser.Rows)
+	if !ok {
+		return normaliser.Offer{}, errors.Errorf("%s needs rows, not %T", replaced, reply)
+	}
+	source, err := replaced.own().expand(rows.Columns)
+	if err != nil {
+		return normaliser.Offer{}, err
+	}
+	labelled, err := source.rows(rows)
+	if err != nil {
+		return normaliser.Offer{}, err
+	}
+	columns := source.definitions(rows.Columns)
+	units := []normaliser.Unit{}
+	offers := make([]rules.Offer, 0, len(replaced.others()))
+	for index, target := range replaced.others() {
+		optional := resolved.Optional() || replaced.optionalAt(index)
+		offers = append(offers, func(_ *javascript.Scope, arguments []sobek.Value) error {
+			unit, err := offeredUnit(target, arguments, columns, statement.Database)
+			unit.Optional = optional
+			if err == nil {
+				units = append(units, unit)
+			}
+			return err
+		})
+	}
+	err = rules.Run(ctx, n.scripts, n.handle, func(callbacks rules.Callbacks) error {
+		return errors.WithStack(callbacks.Split(callback, statementCodec(n.parser, statement), rowsCodec(), statement, labelled, offers))
+	})
+	if err != nil {
+		return normaliser.Offer{}, failed(statement.Query, err)
+	}
+	return normaliser.Offer{Units: units}, nil
+}
+
+// offeredUnit is the unit that a script's offer of a reply to a target statement makes.
+func offeredUnit(target pattern, arguments []sobek.Value, columns []normaliser.Column, database string) (normaliser.Unit, error) {
+	values, offered, err := readOffer(arguments)
+	if err != nil {
+		return normaliser.Unit{}, err
+	}
+	split, err := target.reply(offered, columns)
+	if err != nil {
+		return normaliser.Unit{}, err
+	}
+	return normaliser.Unit{Route: target.route(), Key: target.key(database, values), Reply: split}, nil
+}
+
+// readOffer reads the values, then the rows, that a script offers a reply with.
+func readOffer(arguments []sobek.Value) ([]normaliser.Value, []Row, error) {
+	last := len(arguments) - 1
+	if last < 0 {
+		return nil, nil, errors.New("offer requires rows after its values")
+	}
+	values, err := statementValues(arguments[:last])
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err := readRows(arguments[last])
+	return values, rows, err
 }
 
 // combine answers a candidate statement with the rows a script builds from the reference
 // replies it claims. A claimed reply without rows answers the statement as it is.
-func (s *session) combine(ctx context.Context, rule rule, values []normaliser.Value, claim normaliser.Claim,
+func (n *Normaliser) combine(ctx context.Context, statement normaliser.Statement, callback int, claim normaliser.Claim,
 ) (normaliser.Reply, error) { //nolint:ireturn // Replies are the contract's sum type.
+	replaced := n.replacements[callback]
 	columns := []normaliser.Column{}
-	claims := make([]Claim, 0, len(rule.sources))
-	for _, source := range rule.sources {
-		claims = append(claims, func(values []Option[string]) ([]Row, error) {
-			reply, err := claim(ctx, source.route(), source.key(s.database, values))
+	claims := make([]rules.Claim, 0, len(replaced.others()))
+	for _, source := range replaced.others() {
+		claims = append(claims, func(scope *javascript.Scope, arguments []sobek.Value) (sobek.Value, error) {
+			values, err := statementValues(arguments)
 			if err != nil {
-				return nil, newClaimError(err)
+				return nil, err
 			}
-			rows, ok := reply.(normaliser.Rows)
-			if !ok {
-				return nil, newRowlessError(reply)
+			claimed, err := claimRows(ctx, claim, source.route(), source.key(statement.Database, values))
+			if err != nil {
+				return nil, err
 			}
-			columns = append(columns, rows.Columns...)
-			return source.rows(rows)
+			columns = append(columns, claimed.Columns...)
+			labelled, err := source.rows(claimed)
+			return rowsValue(scope.Runtime(), labelled), err
 		})
 	}
 	var rows []Row
-	err := s.runner.run(ctx, func(callbacks Callbacks) error {
+	err := rules.Run(ctx, n.scripts, n.handle, func(callbacks rules.Callbacks) error {
 		var combineErr error
-		rows, combineErr = callbacks.Combine(rule.replacement, values, claims)
+		rows, combineErr = callbacks.Combine(callback, statementCodec(n.parser, statement), rowsCodec(), statement, claims)
 		return errors.WithStack(combineErr)
 	})
 	if rowless, ok := errors.AsType[rowlessError](err); ok {
@@ -217,49 +384,60 @@ func (s *session) combine(ctx context.Context, rule rule, values []normaliser.Va
 	if failed, ok := errors.AsType[claimError](err); ok {
 		return nil, failed
 	}
+	var built normaliser.Rows
 	if err == nil {
-		var built normaliser.Rows
-		if built, err = rule.statements[0].reply(rows, columns); err == nil {
-			return built, nil
+		built, err = replaced.own().reply(rows, columns)
+	}
+	if err != nil {
+		// The script failed, so the candidate statement cannot be answered.
+		return nil, normaliser.UnsupportedError{Route: replaced.own().route(), Reason: err.Error()}
+	}
+	return built, nil
+}
+
+// claimRows claims the rows of the reference's reply to the statement that key names.
+func claimRows(ctx context.Context, claim normaliser.Claim, route model.Route, key normaliser.Key) (normaliser.Rows, error) {
+	claimed, err := claim(ctx, route, key)
+	if err != nil {
+		return normaliser.Rows{}, newClaimError(err)
+	}
+	rows, ok := claimed.Reply.(normaliser.Rows)
+	if !ok {
+		return normaliser.Rows{}, newRowlessError(claimed.Reply)
+	}
+	return rows, nil
+}
+
+// resolution is how rules resolve one statement.
+type resolution struct {
+	rules.Resolved[Selector, normaliser.Statement]
+	// paired is the statement as it pairs, which a match rule's normalise function may have changed.
+	paired normaliser.Statement
+}
+
+func newResolution(resolved rules.Resolved[Selector, normaliser.Statement]) resolution {
+	return resolution{Resolved: resolved, paired: resolved.Identity}
+}
+
+// pairing is the route and key a statement's units pair by. A statement that no rule names by pattern pairs
+// exactly, which is the fallback's to key.
+func (r resolution) pairing() (route model.Route, key normaliser.Key, exact bool) {
+	statement := r.paired
+	route = normaliser.CommandRoute(statement.Query)
+	rule, decided := r.Rule.Get()
+	if !decided {
+		return route, normaliser.Key{}, true
+	}
+	switch action := rule.Action.(type) {
+	case rules.ActionCompare:
+		return route, normaliser.Key{Database: statement.Database, Pattern: statement.Query.PairedBy()}, false
+	case rules.ActionMatch:
+		if !action.Normalise.Ok() && !rule.Selector.Replacement {
+			return route, normaliser.Key{}, true
 		}
+	case rules.ActionMap, rules.ActionIgnore, rules.ActionCombine, rules.ActionSplit:
 	}
-	// The script failed, so the candidate statement cannot be answered.
-	return nil, normaliser.UnsupportedError{Route: rule.statements[0].route(), Reason: err.Error()}
-}
-
-// namesPattern reports whether a pattern of a rule, on either side, matches a statement with the digest.
-func namesPattern(rule rule, digest string) bool {
-	return slices.ContainsFunc(slices.Concat(rule.statements, rule.sources), func(named pattern) bool {
-		return named.matches(digest)
-	})
-}
-
-// matched is a single statement's pattern digest and its values. The digest ignores optimiser hints, which
-// pairedBy keeps.
-type matched struct {
-	digest   string
-	pairedBy string
-	values   []normaliser.Value
-	// route is that of the statement's tree, which is its pattern's, because they normalise alike.
-	route model.Route
-}
-
-// keyOf pairs a statement with the same statements of its pattern, in the same default database.
-func keyOf(database string, statement matched) normaliser.Key {
-	return normaliser.Key{Database: database, Pattern: statement.pairedBy, Values: statement.values}
-}
-
-// match reads a command that is a SELECT statement, which may match a pattern.
-func (s *session) match(command normaliser.Command) (matched, bool) {
-	query, ok := command.(normaliser.Query)
-	if !ok || len(s.rules) == 0 {
-		return matched{}, false
-	}
-	if _, selects := query.Statement.(*ast.SelectStmt); !selects {
-		return matched{}, false
-	}
-	text := query.Digest()
-	return matched{digest: text, pairedBy: query.PairedBy(), values: valuesOf(query.Statement), route: normaliser.CommandRoute(query)}, true
+	return route, normaliser.Key{Database: statement.Database, Pattern: statement.Query.PairedBy(), Values: statement.Values}, false
 }
 
 // rowlessError carries a claimed reply that has no rows for the script to combine.
@@ -295,4 +473,17 @@ func (c claimError) Error() string {
 
 func (c claimError) Unwrap() error {
 	return c.err
+}
+
+// inDatabase is a claim whose units are of a database that rules may have mapped a statement to.
+func inDatabase(claim normaliser.Claim, database string) normaliser.Claim {
+	return func(ctx context.Context, route model.Route, key normaliser.Key) (normaliser.Claimed, error) {
+		key.Database = database
+		return claim(ctx, route, key)
+	}
+}
+
+// failed is a rule's function failing, which quarantines the candidate as unable to answer.
+func failed(query normaliser.Query, err error) error {
+	return normaliser.UnsupportedError{Route: normaliser.CommandRoute(query), Reason: "a rule's function failed: " + err.Error()}
 }

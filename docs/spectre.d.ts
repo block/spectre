@@ -53,6 +53,34 @@ declare module "spectre" {
     readonly __spectreBytes: never;
   }
 
+  /** The side of a mirror that traffic came from. */
+  export type Side = "reference" | "candidate";
+  /** Maps either side's payload to the candidate's type. When the types differ, TypeScript narrows the payload by the side. */
+  export type Mapping<R, C> = [R, C] extends [C, R]
+    ? (payload: C, side: Side) => C
+    : (...args: [payload: R, side: "reference"] | [payload: C, side: "candidate"]) => C;
+
+  /**
+   * The actions of a protocol whose rules read payloads P. Every rule must end with one action.
+   * Map returns Mapped, normalise returns Identity, and compare takes Check.
+   */
+  export interface Rule<P, Mapped = P, Identity = P, Check = (reference: P, candidate: P) => boolean> {
+    /** Maps each side's selected payloads, then applies the later rules to the result. */
+    map(mapping: (payload: P, side: Side) => Mapped): void;
+    /** Pairs and compares the selected traffic by its payload, or by what normalise returns for it. */
+    match(normalise?: (payload: P) => Identity): void;
+    /** Pairs the selected traffic by the rule's selector, then checks the paired payloads by the check. */
+    compare(check: Check): void;
+    /** Never pairs or compares the selected traffic. */
+    ignore(): void;
+  }
+  /** The actions of an egress rule, which may also be optional. Self is the protocol's rule. */
+  export interface EgressRule<Self, P, Mapped = P, Identity = P, Check = (reference: P, candidate: P) => boolean>
+    extends Rule<P, Mapped, Identity, Check> {
+    /** Lets the candidate leave out the reference's selected traffic. Requires a deciding action, never map. */
+    optional(): Self;
+  }
+
   /** The proxied service's inbound endpoints. Each protocol adds its own members. */
   export interface Ingress {}
   /** The service's outbound calls to its dependencies. Each protocol adds its own members. */
@@ -87,7 +115,10 @@ declare module "spectre" {
     body?: T extends Text ? string : T extends Bytes ? import("spectre.http").Digest : T;
   }
 
-  /** Selects responses; rules apply in declaration order, and the first that selects a response decides. */
+  /**
+   * Selects responses. Rules apply in declaration order: a map rule passes its result on, and the first
+   * other rule that selects a response decides. A response that no rule decides behaves as match().
+   */
   export interface IngressHTTPRule {
     /** Narrows the rule to responses with one of these statuses, or whose status the function accepts. */
     status(...codes: number[]): IngressHTTPRule;
@@ -96,9 +127,13 @@ declare module "spectre" {
     requestHeader(name: string, select: HeaderSelect): IngressHTTPRule;
     /** Narrows the rule to responses whose header matches, as requestHeader does. Each side selects by its own. */
     responseHeader(name: string, select: HeaderSelect): IngressHTTPRule;
-    /** Decodes the selected responses' bodies as T, Text, Bytes, or unknown, then normalises each response. */
+    /** Decodes the reference's selected responses as R and the candidate's as C, maps each to a C response, then applies the later rules. */
+    map<R, C>(mapping: Mapping<Response<R>, Response<C>>): void;
+    /** Decodes the selected responses' bodies as T, Text, Bytes, or unknown, then compares them after normalising each response. */
     match<T>(normalise?: (response: Response<T>) => Response<T>): void;
-    /** Skips comparison of the selected responses; they are never quarantined. */
+    /** Decodes the selected responses as T, then reports a difference unless the check accepts the candidate's as the reference's. */
+    compare<T>(check: (reference: Response<T>, candidate: Response<T>) => boolean): void;
+    /** Never compares the selected responses; they are never quarantined. */
     ignore(): void;
   }
 
@@ -106,23 +141,42 @@ declare module "spectre" {
     /** Starts a rule for requests matching "[<METHOD> ]/<path>", or that the function accepts. */
     http(select: string | ((request: HTTPRequest) => boolean)): IngressHTTPRule;
   }
-  /** Selects a dependency's requests by pattern. */
+  /** A dependency request as a rule sees it: decoded as T, or its path, query, and body for Text and Bytes. */
+  export type EgressRequest<T> = T extends Text
+    ? import("spectre.http").TextRequest
+    : T extends Bytes
+      ? import("spectre.http").BytesRequest
+      : T;
+
+  /** A response body as a rule sees it: decoded as T, or its text or digest for Text and Bytes. */
+  export type ResponseBody<T> = T extends Text ? string : T extends Bytes ? import("spectre.http").Digest : T;
+
+  /**
+   * Selects a dependency's requests by pattern. Rules apply in declaration order: a map rule passes its
+   * result on, and the first other rule that selects a request decides. A request that no rule decides
+   * is paired by its RPC method's input message, or else by its exact path, query, and body as Bytes.
+   */
   export interface EgressHTTPRule {
-    /** Lets reference requests here that no candidate request claims in the match window expire unquarantined. */
+    /** Lets reference requests expire unquarantined. Requires a deciding action, never map. */
     optional(): EgressHTTPRule;
-    /** Decodes the selected requests' bodies as T, or pairs them by exact path, query, and body as Text or Bytes. */
-    match<T extends object>(): void;
-    /** Replaces reference requests to source, declared with match<S>(), and decodes its responses as U. */
-    replaces<S extends object, U extends object>(source: string): EgressReplacement<S, U>;
+    /** Decodes the reference's selected requests as R and the candidate's as C, maps each to a C request, then applies the later rules. */
+    map<R, C>(mapping: Mapping<EgressRequest<R>, EgressRequest<C>>): void;
+    /** Decodes the selected requests as T, Text, or Bytes, then pairs them after normalising each one. */
+    match<T>(normalise?: (request: EgressRequest<T>) => EgressRequest<T>): void;
+    /** Decodes the selected requests as T, pairs them by route alone, then reports a difference unless the check accepts the candidate's as the reference's. */
+    compare<T>(check: (reference: EgressRequest<T>, candidate: EgressRequest<T>) => boolean): void;
+    /** Forwards the reference's selected requests without pairing them. The candidate may not send them. */
+    ignore(): void;
+    /** Answers the candidate's selected requests from the reference's requests to the sources, whose rules are declared with match<S>() and whose responses decode as U. */
+    replaces<S, U>(...sources: string[]): EgressHTTPCombination<S, U>;
   }
-  /** Translates between a replacing endpoint and the source endpoint it replaces. */
-  export interface EgressReplacement<S, U> {
-    /** Answers requests decoded as T with an R; request maps each to its source request, response builds the R. */
-    using<T extends object, R extends object>(
-      request: (request: T) => S,
-      response: (request: T, reference: U) => R,
-    ): void;
+
+  /** Answers requests decoded as T with an R built from claims of the sources' reference responses. */
+  export interface EgressHTTPCombination<S, U> {
+    /** Each claim takes a source request, waits for the reference's equivalent one, and returns its response. */
+    using<T, R extends object>(combine: (request: EgressRequest<T>, claims: ((source: EgressRequest<S>) => ResponseBody<U>)[]) => R): void;
   }
+
   export interface Egress {
     /** Starts a rule for requests to a dependency matching "<METHOD> <host>/<path>". */
     http(pattern: string): EgressHTTPRule;
@@ -211,34 +265,44 @@ declare module "spectre" {
   export type Claims<T extends object[]> = { [I in keyof T]: (...values: SQLArgument[]) => T[I][] };
   /** Offers rows as the reply to each candidate statement with the values before them. */
   export type Offers<T extends object[]> = { [I in keyof T]: (...offered: [...values: SQLArgument[], rows: T[I][]]) => void };
-  /** The service's MySQL statements, written with "?" for each value, whatever their comments or spacing. */
+  /** A MySQL statement as rules' functions read and return it. */
+  export interface MySQLStatement {
+    /** The default database the statement runs in. */
+    database: string;
+    /** The statement's text as sent. A mapped statement is parsed again, so its values are those of its text. */
+    statement: string;
+    /** The statement's literal values in the order they are written. A match rule pairs by the values its normalise function returns. */
+    values: SQLValue[];
+  }
+  /**
+   * Selects the service's MySQL statements by pattern: one statement, written with "?" for each value,
+   * whatever its comments or spacing. Rules apply in declaration order, and the first that selects a statement decides.
+   * Type arguments name the rows of the pattern's reply, which MySQL sends as text or NULL.
+   */
   export interface EgressMySQL {
-    /** Starts a replacement by one candidate statement, answered from the reference statements it replaces. */
-    statement<R extends object = Row>(statement: NoInfer<Statement<R>>): EgressMySQLStatement<R>;
-    /** Starts a replacement by candidate statements, each answered from the one reference statement they replace. */
-    statements<T extends object[] = Row[]>(...statements: NoInfer<Statements<T>>): EgressMySQLStatements<T>;
+    <R extends object = Row>(statement: NoInfer<Statement<R>>): EgressMySQLRule<R>;
   }
-  /** Names the reference's statements that one candidate statement replaces, ignores the statement, or leaves it out. */
-  export interface EgressMySQLStatement<R extends object> {
-    replaces<T extends object[] = Row[]>(...statements: NoInfer<Statements<T>>): EgressMySQLCombination<R, T>;
-    /** Lets the reference run the statement outside any request: one with no request ID is not paired. */
-    ignore(): void;
-    /** Lets the candidate leave the statement out: a reference statement that no candidate statement claims expires without quarantine. */
-    optional(): void;
-  }
-  /** Names the one reference statement that the candidate's statements replace. */
-  export interface EgressMySQLStatements<T extends object[]> {
-    replaces<R extends object = Row>(statement: NoInfer<Statement<R>>): EgressMySQLSplit<R, T>;
+  /**
+   * Says what happens to the statements of one pattern, whose reply has rows R. Map changes only
+   * statements, not replies. Match pairs by a statement's database, pattern and values; compare by
+   * its database and pattern. The reference's ignored statements run unpaired, with or without a
+   * request ID, and the candidate's are quarantined, as nothing answers them.
+   */
+  export interface EgressMySQLRule<R extends object = Row> extends EgressRule<EgressMySQLRule<R>, MySQLStatement> {
+    /** Answers the selected candidate statement from the reference statements that the source patterns select. */
+    replaces<T extends object[] = Row[]>(...sources: NoInfer<Statements<T>>): EgressMySQLCombination<R, T>;
+    /** Splits the selected reference statement's reply into replies to the candidate's statements of the target patterns. */
+    replacedBy<T extends object[] = Row[]>(...targets: NoInfer<Statements<T>>): EgressMySQLSplit<R, T>;
   }
   /** Answers a candidate statement from the reference statements it claims. */
   export interface EgressMySQLCombination<R extends object, T extends object[]> {
-    /** Returns a candidate statement's rows from its values and claims; a claimed reply answers nothing else. */
-    using(combine: (values: SQLValue[], claims: Claims<T>) => R[]): void;
+    /** Returns a candidate statement's rows from the statement and claims, one per source; a claimed reply answers nothing else. */
+    using(combine: (statement: MySQLStatement, claims: Claims<T>) => R[]): void;
   }
   /** Splits a reference statement's reply into replies to the candidate's statements. */
   export interface EgressMySQLSplit<R extends object, T extends object[]> {
-    /** Offers each reference reply's parts; a candidate statement claims the part offered with its values. */
-    using(split: (values: SQLValue[], rows: R[], offers: Offers<T>) => void): void;
+    /** Offers each reference reply's parts, one offer per target; a candidate statement claims the part offered with its values. */
+    using(split: (statement: MySQLStatement, rows: R[], offers: Offers<T>) => void): void;
   }
   export interface Egress {
     /** The service's MySQL statements. */
@@ -453,12 +517,14 @@ declare module "spectre" {
     readonly name: string;
     readonly type: MetricType;
     readonly tags: Readonly<Record<string, string>>;
-    readonly side: "reference" | "candidate";
   }
-  /** The series a metric becomes. Leaving out tags keeps the metric's own; scale multiplies its values. */
-  export interface MappedMetric {
+  /** The series a metric is paired as. Leaving out tags keeps the metric's own; the type is always the metric's. */
+  export interface MetricIdentity {
     name: string;
     tags?: Record<string, string>;
+  }
+  /** The series a metric becomes. Scale multiplies its values. */
+  export interface MappedMetric extends MetricIdentity {
     scale?: number;
   }
   /** Selects by a tag's value, or by a function of it, which receives undefined when the tag is absent. */
@@ -489,16 +555,34 @@ declare module "spectre" {
     p95?: Tolerance;
     p99?: Tolerance;
   }
-  /** Selects metrics of both sides. Rules apply in declaration order, and a series that no rule compares or ignores quarantines. */
-  export interface EgressStatsDRule {
+  /** A series' statistics in one window. Only the statistics the series' type has are present, and none of the percentiles when a mapped scale made a value too large for them. */
+  export interface MetricStatistics {
+    total?: number;
+    mean?: number;
+    members?: number;
+    count?: number;
+    p50?: number;
+    p75?: number;
+    p90?: number;
+    p95?: number;
+    p99?: number;
+  }
+  /**
+   * Selects metrics of both sides. Rules apply in declaration order; a series that no rule decides is
+   * matched. Match expects every statistic to be equal. Compare expects both sides to send the series,
+   * and checks the comparison's statistics, or the function of both sides' statistics, in each
+   * window. Ignore drops the series from both sides, so they are neither compared nor expected.
+   */
+  export interface EgressStatsDRule
+    extends EgressRule<
+      EgressStatsDRule,
+      Metric,
+      MappedMetric,
+      MetricIdentity,
+      MetricComparison | ((reference: MetricStatistics, candidate: MetricStatistics) => boolean)
+    > {
     /** Narrows the rule to metrics whose tag matches. */
     tag(name: string, select: TagSelect): EgressStatsDRule;
-    /** Maps the selected metrics, then applies the later rules to the result; returning undefined ignores a metric. */
-    map(mapping: (metric: Metric) => MappedMetric | undefined): void;
-    /** Expects both sides to send the selected series, and checks the comparison's statistics in each window. */
-    compare(comparison: MetricComparison): void;
-    /** Ignores the selected metrics, so they are neither compared nor expected. */
-    ignore(): void;
   }
   export interface Egress {
     /** Starts a rule for metrics named like the pattern: "*" matches within a dot-separated segment and "**" across segments. */
@@ -509,36 +593,47 @@ declare module "spectre" {
 
 // The event part of the spectre script API. It augments the shared Ingress and Egress interfaces.
 declare module "spectre" {
-  /** Says how the runs of a job that the reference handles reach the candidate and compare. */
+  /**
+   * Says how the runs of a job that the reference handles reach the candidate, and how their
+   * results compare. Rules apply in declaration order, and the first that selects a run's results
+   * and is not a map decides. Only types with a rule are shadowed. Every rule must end with an action,
+   * and the first rule of a type to name pairs or payload decides them.
+   */
   export interface IngressEventRule {
     /** Sends the candidate runs as its event type, instead of the reference's own type. */
     pairs(type: string): IngressEventRule;
-    /** Gives both sides the same payload type, T, which the candidate receives unchanged. */
-    match<T extends object>(): IngressEventResult;
-    /** Maps the reference's payload, of type From, to the candidate's, of type To, which the candidate receives. */
-    payload<From extends object, To extends object>(map: (payload: From) => To): IngressEventResult;
-  }
-  /** Says how the results of a run compare. Without it, they compare unchanged as JSON of any shape. */
-  export interface IngressEventResult {
-    /** Gives both sides' results the same type, T, compared unchanged. */
-    result<T extends object>(): void;
-    /** Maps the reference's result, of type From, to the candidate's, of type To, which both sides compare as. */
-    result<From extends object, To extends object>(map: (result: From) => To): void;
+    /** Maps the reference's payload, of type From, to what the candidate receives, of type To. */
+    payload<From extends object, To extends object>(translate: (payload: From) => To): IngressEventRule;
+    /** Maps each side's result, then applies the later rules to the result. */
+    map<R extends object, C extends object>(mapping: Mapping<R, C>): void;
+    /** Pairs results by the run and compares them as type T, or as what normalise returns for each. */
+    match<T extends object>(normalise?: (result: T) => T): void;
+    /** Checks the candidate's result, of type T, against the reference's. A failed check is a difference. */
+    compare<T extends object>(check: (reference: T, candidate: T) => boolean): void;
+    /** Does not compare the results of the runs. */
+    ignore(): void;
   }
   export interface Ingress {
     /** Starts a rule for the runs of jobs of a reference event type that the reference handles. */
     event(type: string): IngressEventRule;
   }
-  /** Says how the candidate's triggers pair with the reference's triggers of a type. */
+  /**
+   * Says how the candidate's triggers pair with the reference's triggers of a type. Rules apply in
+   * declaration order, and the first that selects a trigger and is not a map decides.
+   */
   export interface EgressEventRule {
     /** Pairs them with the candidate's triggers of type, instead of the reference's own type. */
     pairs(type: string): EgressEventRule;
-    /** Lets reference triggers that no candidate trigger claims in the match window expire unquarantined. */
+    /** Lets reference triggers expire unquarantined. Requires a deciding action, never map. */
     optional(): EgressEventRule;
-    /** Gives both sides the same payload type, T, compared unchanged. */
-    match<T extends object>(): void;
-    /** Maps the reference's payload, of type From, to the candidate's, of type To, which both sides compare as. */
-    payload<From extends object, To extends object>(map: (payload: From) => To): void;
+    /** Maps each side's payload, then applies the later rules to the result. */
+    map<R extends object, C extends object>(mapping: Mapping<R, C>): void;
+    /** Pairs triggers by their payload as type T, or by what normalise returns for it. */
+    match<T extends object>(normalise?: (payload: T) => T): void;
+    /** Pairs triggers by their type, then checks the candidate's payload, of type T, against the reference's. */
+    compare<T extends object>(check: (reference: T, candidate: T) => boolean): void;
+    /** Never pairs the reference's triggers. The candidate's are quarantined, as nothing pairs with them. */
+    ignore(): void;
   }
   export interface Egress {
     /** Starts a rule for the jobs of a reference event type that a service triggers. */

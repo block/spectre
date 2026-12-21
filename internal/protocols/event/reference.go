@@ -9,6 +9,7 @@ import (
 	"go.jetify.com/typeid"
 
 	"github.com/block/spectre/internal/baggage"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
@@ -19,7 +20,7 @@ import (
 // authoritative, so a problem the scripts cause only stops shadowing.
 type referenceService struct {
 	mapper *mapper
-	rules  rules
+	rules  eventRules
 	// migration maps each ingress[event] type to its node, when the mirror has a state.
 	migration Option[map[string]stateType]
 	// quarantiner quarantines on ingress, where handled events are shadowed.
@@ -34,7 +35,7 @@ type referenceService struct {
 }
 
 func newReferenceService(
-	mapper *mapper, rules rules, migration Option[map[string]stateType], quarantiner engine.Quarantiner,
+	mapper *mapper, rules eventRules, migration Option[map[string]stateType], quarantiner engine.Quarantiner,
 	recorder engine.Acceptor, handled, triggered engine.Bypassed, quarantineStatus func() Option[model.Quarantine], runs *runs,
 ) *referenceService {
 	return &referenceService{
@@ -88,22 +89,24 @@ func (r *referenceService) report(writer http.ResponseWriter, request *http.Requ
 // handle returns the run ID of a handled event, starting a run when it is shadowed. An unshadowed
 // one gets a run ID too, so egress tells its calls apart from work of no run and forwards them unpaired.
 func (r *referenceService) handle(ctx context.Context, report eventReport, payload schema.Value) engine.RequestID {
-	event, declared := r.rules.handledEvent(report.Type)
-	if !declared {
+	if !r.rules.shadowed(report.Type) {
 		return r.unshadowed()
 	}
 	if !r.shadows(ctx, report.Type) {
-		r.handled.Count(model.Route(event.Type))
+		r.handled.Count(model.Route(report.Type)) //nolint:typeboundary // Routes are event types.
 		return r.unshadowed()
 	}
-	mapped, err := r.mapper.reference(ctx, event.Payload, payload)
+	candidateType, translation := r.rules.delivery(report.Type)
+	mapped, err := r.mapper.deliver(ctx, translation, payload)
 	if err != nil {
-		r.quarantiner.Quarantine(ctx, reason(model.QuarantineUnable, model.Ingress, event.Type,
+		r.quarantiner.Quarantine(ctx, reason(model.QuarantineUnable, model.Ingress, report.Type,
 			errors.Wrap(err, "map the candidate's payload").Error()))
-		r.handled.Count(model.Route(event.Type))
+		r.handled.Count(model.Route(report.Type)) //nolint:typeboundary // Routes are event types.
 		return r.unshadowed()
 	}
-	if id, started := r.runs.start(ctx, event, delivery{Type: event.Candidate, Payload: mapped, Attributes: report.Attributes}).Get(); started {
+	started := r.runs.start(ctx, report.Type, delivery{Type: candidateType, Payload: mapped, Attributes: report.Attributes},
+		r.rules.ignoredResults(report.Type))
+	if id, ok := started.Get(); ok {
 		return id
 	}
 	return r.unshadowed()
@@ -137,11 +140,19 @@ func (r *referenceService) shadows(ctx context.Context, eventType string) bool {
 // the same request pairs with it. Nothing replays it, so it has no response.
 func (r *referenceService) record(ctx context.Context, id engine.RequestID, eventType string, payload schema.Value) error {
 	route := r.rules.route(eventType)
+	rule := r.rules.deciding(selection{Direction: model.Egress, Side: model.Reference, EventType: eventType})
+	if _, ignored := rule.Action.(rules.ActionIgnore); ignored {
+		r.triggered.Count(route)
+		return nil
+	}
+	if rule.Optional {
+		ctx = engine.WithOptionalRequest(ctx)
+	}
+	saved := &referenceTrigger{}
 	decision, err := r.recorder.ProcessRequest(ctx, Some(id), route, None[string](), func(ctx context.Context) (schema.Value, error) {
-		if event, declared := r.rules.triggeredEvent(eventType); declared {
-			return r.mapper.reference(ctx, event.Payload, payload)
-		}
-		return payload, nil
+		prepared, err := r.mapper.trigger(ctx, model.Reference, eventType, payload)
+		saved.Payload = prepared.Payload
+		return prepared.Identity, err
 	})
 	if err != nil {
 		return errors.Wrap(err, "record reference trigger")
@@ -150,7 +161,7 @@ func (r *referenceService) record(ctx context.Context, id engine.RequestID, even
 	if !ok {
 		return errors.Errorf("egress answered a reference trigger with %T", decision)
 	}
-	r.recorder.ProcessResponse(ctx, forward.Exchange, engine.Response{Raw: noRaw{}, Decode: undecoded})
+	r.recorder.ProcessResponse(ctx, forward.Exchange, engine.Response{Raw: saved, Decode: undecoded})
 	return nil
 }
 
@@ -168,6 +179,15 @@ func (r *referenceService) result(writer http.ResponseWriter, request *http.Requ
 	}
 	writeResultError(writer, r.runs.referenceResult(request.Context(), id, value))
 }
+
+// referenceTrigger is what egress replays for the candidate's trigger: the reference's payload,
+// which a compare rule checks. The payload is set before egress offers the trigger to a candidate.
+type referenceTrigger struct {
+	Payload schema.Value
+}
+
+// Release frees nothing.
+func (*referenceTrigger) Release() {}
 
 // undecoded is the content of a reference trigger. No replacement reads triggers, so egress
 // never decodes them.

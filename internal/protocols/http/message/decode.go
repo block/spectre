@@ -3,7 +3,6 @@ package message
 import (
 	"bytes"
 	"compress/gzip"
-	"context"
 	"io"
 	"mime"
 	"net/http"
@@ -15,7 +14,6 @@ import (
 	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/engine"
-	"github.com/block/spectre/internal/protocols/http/script"
 	"github.com/block/spectre/internal/schema"
 )
 
@@ -61,119 +59,6 @@ type Response struct {
 	Body []byte
 	// Digest is the whole body's, for responses that may be compared as Bytes.
 	Digest Option[DigestResult]
-}
-
-// ResponsePlan decodes the responses to one ingress request. Its rules select
-// each response's decoding when it arrives; a response none selects uses unruled.
-type ResponsePlan struct {
-	decoder *Decoder
-	request script.Request
-	rules   []script.Rule
-	// requested is the request's wire, if its content type names one.
-	requested wire
-	unruled   decoding
-	// unsupported is why SPECTRE cannot compare any response to the request.
-	unsupported Option[string]
-}
-
-func newResponsePlan(decoder *Decoder, request script.Request, rules []script.Rule, requested wire, unruled decoding) ResponsePlan {
-	return ResponsePlan{decoder: decoder, request: request, rules: rules, requested: requested, unruled: unruled}
-}
-
-func ignoredResponsePlan(decoder *Decoder, request script.Request, reason string) ResponsePlan {
-	return ResponsePlan{decoder: decoder, request: request, unruled: ignoredDecoding(reason)}
-}
-
-func unsupportedResponsePlan(decoder *Decoder, request script.Request, reason string) ResponsePlan {
-	return ResponsePlan{decoder: decoder, request: request, unruled: failedDecoding(errors.New(reason)), unsupported: Some(reason)}
-}
-
-// Unsupported returns why the responses cannot be compared, if SPECTRE does not
-// support comparing them. Unlike an ignored request, this quarantines the candidate.
-func (p ResponsePlan) Unsupported() Option[string] {
-	return p.unsupported
-}
-
-// Ignored returns why the responses are never compared, if that is known before any arrives.
-func (p ResponsePlan) Ignored() Option[string] {
-	if len(p.rules) > 0 {
-		return None[string]()
-	}
-	return p.unruled.skipped()
-}
-
-// Digests reports whether a rule may compare a response by its body's digest, so the
-// body must be hashed as it arrives.
-func (p ResponsePlan) Digests() bool {
-	for _, rule := range p.rules {
-		if action, matches := rule.Action().(script.ActionMatch); matches && isDigest(action.Type) {
-			return true
-		}
-	}
-	return false
-}
-
-// isDigest reports whether a rule's body type is the Digest that Bytes matches decode.
-func isDigest(declared schema.Type) bool {
-	object, ok := declared.(*schema.ObjectType)
-	return ok && object.Name == script.Digest
-}
-
-// Decode returns a response's comparable content. A response with no message
-// compares by status alone.
-func (p ResponsePlan) Decode(ctx context.Context, response Response) engine.Content {
-	return p.Select(ctx, response.StatusCode, response.Header).Decode(response)
-}
-
-// Select chooses how a response with status and header is decoded. Rules select by
-// status and headers alone, so this needs no body.
-func (p ResponsePlan) Select(ctx context.Context, status int, header http.Header) ResponseDecoding {
-	if len(p.rules) == 0 {
-		return newResponseDecoding(p.decoder, p.unruled, None[script.Rule]())
-	}
-	selected, err := p.decoder.selectRule(ctx, p.rules, p.request, script.Response{Status: status, Header: header})
-	if err != nil {
-		return newResponseDecoding(p.decoder, failedDecoding(errors.Wrap(err, "select rule")), None[script.Rule]())
-	}
-	rule, ok := selected.Get()
-	if !ok {
-		return newResponseDecoding(p.decoder, p.unruled, None[script.Rule]())
-	}
-	switch action := rule.Action().(type) {
-	case script.ActionIgnore:
-		return newResponseDecoding(p.decoder, ignoredDecoding("rule "+rule.String()+" ignores the response"), None[script.Rule]())
-	case script.ActionMatch:
-		return newResponseDecoding(p.decoder, p.decoder.matched(action, p.requested, p.request.Method), Some(rule))
-	}
-	return newResponseDecoding(p.decoder, failedDecoding(errors.Errorf("rule %s has an unknown action", rule)), None[script.Rule]())
-}
-
-// ResponseDecoding is how one response is decoded, chosen from its status and headers
-// before its body is read.
-type ResponseDecoding struct {
-	decoder  *Decoder
-	decoding decoding
-	// rule is the selected match rule, whose normaliser applies to the decoded content.
-	rule Option[script.Rule]
-}
-
-func newResponseDecoding(decoder *Decoder, decoding decoding, rule Option[script.Rule]) ResponseDecoding {
-	return ResponseDecoding{decoder: decoder, decoding: decoding, rule: rule}
-}
-
-// ReadsBody reports whether decoding reads the response body, rather than only its
-// status, headers, or digest, so the body need not be copied otherwise.
-func (d ResponseDecoding) ReadsBody() bool {
-	return d.decoding.readsBody()
-}
-
-// Decode returns the response's comparable content.
-func (d ResponseDecoding) Decode(response Response) engine.Content {
-	content := d.decoding.decode(response)
-	if rule, ok := d.rule.Get(); ok {
-		content.Normalise = Some(d.decoder.normaliser(rule, content.Status, content.Message))
-	}
-	return content
 }
 
 // decoding decodes responses one way. One that failed to resolve reports the

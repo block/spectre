@@ -229,11 +229,31 @@ func compareResponses(ctx context.Context, scripts *comparison.Scripts, outcome 
 	if err != nil {
 		return newComparisonResult(outcomeUnable, "candidate: "+err.Error())
 	}
+	if result, compared := checkResponses(ctx, referenceContent, candidateContent); compared {
+		return result
+	}
 	// Normalisers may derive a status from the body, so report what the services returned.
 	if referenceContent.Status != candidateContent.Status {
 		return statusDifference(referenceStatus, candidateStatus)
 	}
 	return compareMessages(ctx, scripts, referenceContent.Message, candidateContent.Message)
+}
+
+// checkResponses runs the compare check, if both responses have one. Otherwise the responses are
+// compared by their statuses and messages.
+func checkResponses(ctx context.Context, reference, candidate Content) (result comparisonResult, compared bool) {
+	compare, candidateCompares := candidate.Compare.Get()
+	if !candidateCompares || !reference.Compare.Ok() {
+		return comparisonResult{}, false
+	}
+	equivalent, err := compare(ctx, reference, candidate)
+	switch {
+	case err != nil:
+		return newComparisonResult(outcomeUnable, err.Error()), true
+	case !equivalent:
+		return rootDifference("$", model.ChangeChanged), true
+	}
+	return newComparisonResult(outcomeEquivalent, ""), true
 }
 
 // normaliseResponse applies the protocol's normalisation of a response, if it has one.

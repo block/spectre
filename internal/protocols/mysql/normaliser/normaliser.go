@@ -30,10 +30,20 @@ type Normaliser interface {
 
 // Session follows one connection's commands, in the order the service sends them.
 type Session interface {
-	// Reference returns the units a forwarded command and its reply offer to the candidate.
-	Reference(ctx context.Context, command Command, reply Reply) ([]Unit, error)
-	// Candidate answers a command from claimed units. An UnsupportedError quarantines the candidate.
+	// Reference returns what a forwarded command and its reply offer to the candidate.
+	Reference(ctx context.Context, command Command, reply Reply) (Offer, error)
+	// Candidate answers a command from claimed units. An UnsupportedError, UnmatchedError or
+	// DivergentError quarantines the candidate.
 	Candidate(ctx context.Context, command Command, claim Claim) (Reply, error)
+	// Ignores reports whether the reference's command is one that rules never pair.
+	Ignores(ctx context.Context, command Command) (ignored bool, err error)
+}
+
+// Offer is what a forwarded command and its reply offer to the candidate.
+type Offer struct {
+	Units []Unit
+	// Ignored reports that rules never pair the command, whether or not it names a request.
+	Ignored bool
 }
 
 // Unit is what one candidate claim pairs with. Its route names the traffic and must
@@ -42,6 +52,19 @@ type Unit struct {
 	Route model.Route
 	Key   Key
 	Reply Reply
+	// Optional lets the candidate leave the unit out.
+	Optional bool
+	// Statement is the reference's statement, once mapped, for compare rules to check the candidate's against.
+	Statement Option[Statement]
+}
+
+// Statement is a statement as rules see it, once map rules have mapped it.
+type Statement struct {
+	// Database is the default database it runs in.
+	Database string
+	Query    Query
+	// Values are the statement's literal values in the order they are written.
+	Values []Value
 }
 
 // Key pairs a unit with units of the same statement in the same default database. A
@@ -53,9 +76,16 @@ type Key struct {
 	Values    []Value `json:"values,omitzero"`
 }
 
-// Claim waits for the reply of the reference unit with the same route and key. It
-// fails, and the candidate is quarantined, when there is none.
-type Claim func(ctx context.Context, route model.Route, key Key) (Reply, error)
+// Claim waits for the reference unit with the same route and key. It fails, and the candidate
+// is quarantined, when there is none.
+type Claim func(ctx context.Context, route model.Route, key Key) (Claimed, error)
+
+// Claimed is the reference unit that a claim paired with.
+type Claimed struct {
+	Reply Reply
+	// Statement is the reference's statement, if the unit has one.
+	Statement Option[Statement]
+}
 
 // UnsupportedError reports a candidate command that the normaliser cannot answer.
 type UnsupportedError struct {
@@ -64,6 +94,26 @@ type UnsupportedError struct {
 }
 
 func (e UnsupportedError) Error() string {
+	return fmt.Sprintf("%s: %s", e.Route, e.Reason)
+}
+
+// UnmatchedError reports a candidate command that no reference reply can answer, because rules ignore the reference's.
+type UnmatchedError struct {
+	Route  model.Route
+	Reason string
+}
+
+func (e UnmatchedError) Error() string {
+	return fmt.Sprintf("%s: %s", e.Route, e.Reason)
+}
+
+// DivergentError reports a candidate command that differs from the reference command it paired with.
+type DivergentError struct {
+	Route  model.Route
+	Reason string
+}
+
+func (e DivergentError) Error() string {
 	return fmt.Sprintf("%s: %s", e.Route, e.Reason)
 }
 

@@ -170,8 +170,7 @@ func (c *candidateConn) answer(command normaliser.Command, named Option[engine.R
 	return resultOf(reply)
 }
 
-// run claims a statement's reply as admitted candidate work. Claimed replies are released once converted,
-// and errors are the client's.
+// run claims a statement's reply as admitted candidate work, and errors are the client's.
 func (c *candidateConn) run(command normaliser.Command, statement session.Statement, named Option[engine.RequestID],
 	malformed Option[error],
 ) (normaliser.Reply, error) {
@@ -187,55 +186,118 @@ func (c *candidateConn) run(command normaliser.Command, statement session.Statem
 		return nil, refusal("candidate commands are refused")
 	}
 	defer finish()
-	claimed := []*savedReply{}
-	defer func() {
-		for _, saved := range claimed {
-			saved.Release()
-		}
-	}()
+	return c.claimReply(ctx, command, statement, named, malformed)
+}
+
+// claimReply claims a statement's reply from the reference. Claimed replies are released once converted.
+func (c *candidateConn) claimReply(ctx context.Context, command normaliser.Command, statement session.Statement, named Option[engine.RequestID],
+	malformed Option[error],
+) (normaliser.Reply, error) {
 	if conflict := c.transactions.next(statement.Span, named); conflict != nil {
 		malformed = Some(conflict)
 	}
-	if invalid, ok := malformed.Get(); ok {
-		if _, selects := normaliser.SelectedDatabase(command); selects {
-			// A selection claims no reply, so the claim below never sees its ID. The reference's has no route either.
-			c.server.unpaired(ctx, normaliser.CommandRoute(command), invalid)
-			return nil, refusal("request ID is invalid")
-		}
+	candidate := newCandidateStatement(c, c.server, c.transactions, statement, malformed)
+	defer candidate.release()
+	if c.refusesSelection(ctx, command, malformed) {
+		return nil, refusal("request ID is invalid")
 	}
-	refused := None[error]()
-	reply, err := c.session.Candidate(ctx, command, func(ctx context.Context, route model.Route, key normaliser.Key) (normaliser.Reply, error) {
-		route = routeOf(statement.Ends, route)
-		if invalid, ok := malformed.Get(); ok {
-			c.server.unpaired(ctx, route, invalid)
-			return nil, errors.WithStack(invalid)
+	reply, err := c.session.Candidate(ctx, command, candidate.claim)
+	return candidate.settle(ctx, reply, err)
+}
+
+// candidateStatement is a statement that a candidate sent, with the replies it claimed from the
+// reference, and the refusal that an unknown statement earned.
+type candidateStatement struct {
+	conn         *candidateConn
+	server       *Server
+	transactions *candidateTransactions
+	statement    session.Statement
+	malformed    Option[error]
+	claimed      []*savedReply
+	refused      Option[error]
+}
+
+func newCandidateStatement(conn *candidateConn, server *Server, transactions *candidateTransactions, statement session.Statement, malformed Option[error],
+) *candidateStatement {
+	return &candidateStatement{conn: conn, server: server, transactions: transactions, statement: statement, malformed: malformed}
+}
+
+// release releases the replies that the statement claimed.
+func (s *candidateStatement) release() {
+	for _, saved := range s.claimed {
+		saved.Release()
+	}
+}
+
+// local answers a statement that needs no reference reply, if it is one.
+func (s *candidateStatement) local(ctx context.Context, route model.Route) (Option[normaliser.Reply], error) {
+	if invalid, ok := s.malformed.Get(); ok {
+		s.server.unpaired(ctx, route, invalid)
+		return None[normaliser.Reply](), errors.WithStack(invalid)
+	}
+	if fails, ok := s.statement.Fails.Get(); ok {
+		// The database would refuse the statement, as the reference's refused it.
+		return Some[normaliser.Reply](fails), nil
+	}
+	if unknown, ok := s.statement.Unknown.Get(); ok {
+		s.server.unable(ctx, route, unknown.String())
+		s.refused = Some(refusal(unknown.String()))
+		return None[normaliser.Reply](), errors.New(unknown.String())
+	}
+	if answer, ok := s.statement.Answer.Get(); ok {
+		return Some[normaliser.Reply](answer), nil
+	}
+	if !s.statement.Paired(s.transactions.requestID()) {
+		// The reference's unpaired statements are never offered, so the proxy accepts the candidate's.
+		return Some[normaliser.Reply](normaliser.OK{}), nil
+	}
+	return None[normaliser.Reply](), nil
+}
+
+// claim is the reference's reply that the statement pairs with, unless it needs none.
+func (s *candidateStatement) claim(ctx context.Context, route model.Route, key normaliser.Key) (normaliser.Claimed, error) {
+	route = routeOf(s.statement.Ends, route)
+	answered, err := s.local(ctx, route)
+	if err != nil {
+		return normaliser.Claimed{}, err
+	}
+	if reply, ok := answered.Get(); ok {
+		return normaliser.Claimed{Reply: reply}, nil
+	}
+	saved, err := s.server.claim(ctx, &s.claimed, s.transactions.requestID(), route, pairedBy(s.statement, s.transactions.key(key)))
+	if err != nil {
+		return normaliser.Claimed{}, err
+	}
+	s.transactions.claimed(saved.names())
+	return saved.claimed(), nil
+}
+
+// settle is the reply to the statement, or the refusal that the session's error earns.
+func (s *candidateStatement) settle(ctx context.Context, reply normaliser.Reply, err error) (normaliser.Reply, error) {
+	server := s.server
+	if unmatched, ok := errors.AsType[normaliser.UnmatchedError](err); ok {
+		// Rules ignore the reference's statement, so only a statement that needs no reference reply is answered.
+		route := routeOf(s.statement.Ends, unmatched.Route)
+		answered, localErr := s.local(ctx, route)
+		if localErr == nil && !answered.Ok() {
+			server.unmatched(ctx, route, unmatched.Reason)
+			return nil, refusal(unmatched.Reason)
 		}
-		if fails, ok := statement.Fails.Get(); ok {
-			// The database would refuse the statement, as the reference's refused it.
-			return fails, nil
-		}
-		if unknown, ok := statement.Unknown.Get(); ok {
-			c.server.unable(ctx, route, unknown.String())
-			refused = Some(refusal(unknown.String()))
-			return nil, errors.New(unknown.String())
-		}
-		if answer, ok := statement.Answer.Get(); ok {
-			return answer, nil
-		}
-		if !statement.Paired(c.transactions.requestID()) {
-			// The reference's unpaired statements are never offered, so the proxy accepts the candidate's.
-			return normaliser.OK{}, nil
-		}
-		saved, err := c.server.claim(ctx, &claimed, c.transactions.requestID(), route, pairedBy(statement, c.transactions.key(key)))
-		if err != nil {
-			return nil, err
-		}
-		c.transactions.claimed(saved.names())
-		return saved.value(), nil
-	})
-	if err, ok := refused.Get(); ok {
+		reply, err = answered.Default(nil), localErr
+	}
+	if divergent, ok := errors.AsType[normaliser.DivergentError](err); ok {
+		server.divergent(ctx, divergent.Route, divergent.Reason)
+		return nil, refusal("statement differs from the reference's")
+	}
+	if err, ok := s.refused.Get(); ok {
 		return nil, err //nolint:wrapcheck // A refusal is the client's reply, which go-mysql reads unwrapped.
 	}
+	return s.conn.answered(ctx, reply, err, s.malformed)
+}
+
+// answered is the reply to a candidate statement, or the refusal that its failure earns.
+func (c *candidateConn) answered(ctx context.Context, reply normaliser.Reply, err error, malformed Option[error],
+) (normaliser.Reply, error) { //nolint:ireturn // Replies are the contract's sum type.
 	if unsupported, ok := errors.AsType[normaliser.UnsupportedError](err); ok {
 		c.server.unable(ctx, unsupported.Route, unsupported.Reason)
 		return nil, refusal(unsupported.Reason)
@@ -247,6 +309,17 @@ func (c *candidateConn) run(command normaliser.Command, statement session.Statem
 		return nil, refusal("no matching reference reply")
 	}
 	return reply, nil
+}
+
+// refusesSelection quarantines the candidate for a database selection with a malformed request ID.
+// A selection claims no reply, so the claim never sees its ID, and the reference's has no route either.
+func (c *candidateConn) refusesSelection(ctx context.Context, command normaliser.Command, malformed Option[error]) bool {
+	invalid, ok := malformed.Get()
+	if _, selects := normaliser.SelectedDatabase(command); !ok || !selects {
+		return false
+	}
+	c.server.unpaired(ctx, normaliser.CommandRoute(command), invalid)
+	return true
 }
 
 // unsupported quarantines the candidate for a command the proxy cannot answer.
@@ -261,6 +334,6 @@ func refusal(reason string) error {
 }
 
 // unclaimed is the claim of a command that needs no reference reply.
-func unclaimed(_ context.Context, route model.Route, _ normaliser.Key) (normaliser.Reply, error) {
-	return nil, errors.Errorf("%s needs no reference reply", route)
+func unclaimed(_ context.Context, route model.Route, _ normaliser.Key) (normaliser.Claimed, error) {
+	return normaliser.Claimed{}, errors.Errorf("%s needs no reference reply", route)
 }
