@@ -99,12 +99,16 @@ func newHeldSession() *heldSession {
 	return &heldSession{seen: make(chan string, 2), release: make(chan struct{})}
 }
 
-func (h *heldSession) Reference(_ context.Context, command normaliser.Command, _ normaliser.Reply) ([]normaliser.Unit, error) {
+func (h *heldSession) Reference(_ context.Context, command normaliser.Command, _ normaliser.Reply) (normaliser.Offer, error) {
 	<-h.release
 	if query, ok := command.(normaliser.Query); ok {
 		h.seen <- query.SQL
 	}
-	return nil, nil
+	return normaliser.Offer{}, nil
+}
+
+func (h *heldSession) Ignores(context.Context, normaliser.Command) (bool, error) {
+	return false, nil
 }
 
 func (h *heldSession) Candidate(context.Context, normaliser.Command, normaliser.Claim) (normaliser.Reply, error) { //nolint:ireturn // Replies are a sum type.

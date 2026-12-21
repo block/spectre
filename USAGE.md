@@ -734,14 +734,27 @@ quarantining, so a service can migrate one route at a time. Only statements that
 that belong to no request, database selections, and statements that scripts
 ignore. A malformed ID quarantines the candidate even on one of these.
 
+Scripts say how statements pair with rules of the form
+`egress.mysql(pattern)` and one action, as the contract in
+`docs/script-rules.md` describes. The pattern is any one statement, with `?` in
+place of each value, and a statement matches it when the two normalise alike:
+values, comments, spacing, case and quoted names do not matter, but optional
+keywords such as `ASC` do. Rules apply in the order they are written. A `map`
+rule passes its result on to the later rules, and the first other rule that
+matches a statement decides it. A statement that no rule decides pairs exactly,
+as `match()` does.
+
+Rules read and return a statement as `{ database, statement, values }`: the
+default database it runs in, its text as sent, and its literal values in the
+order they are written, as text with `null` for NULL.
+
 A service may run statements outside any request, such as those Rails runs
 while it starts. A script lets the reference run one with
-`egress.mysql.statement(...).ignore()`. A reference statement that matches it
-and carries no request ID reaches the server and is not paired. One that
-carries a request ID pairs as usual, and the candidate's statements are not
-affected. The pattern is any one statement, with `?` in place of each value, and
-a statement matches it when the two normalise alike: values, comments, spacing,
-case and quoted names do not matter, but optional keywords such as `ASC` do.
+`egress.mysql(pattern).ignore()`. A reference statement that matches it reaches
+the server and is never paired, with or without a request ID. A candidate
+statement that matches it has no reference reply to answer it, so it quarantines
+the candidate as `unmatched`, unless SPECTRE answers it itself, as it does a
+read of settings.
 
 Rails, for example, checks its tables and pending migrations while it starts:
 
@@ -750,26 +763,61 @@ import { egress } from "spectre";
 
 const tables = "SELECT table_name FROM information_schema.tables WHERE table_schema = database()";
 const named = `${tables} AND table_name = ? AND table_name IN (${tables})`;
-egress.mysql.statement(tables).ignore();
-egress.mysql.statement(named).ignore();
-egress.mysql.statement(`${named} AND table_type = ?`).ignore();
-egress.mysql
-  .statement("SELECT schema_migrations.version FROM schema_migrations ORDER BY schema_migrations.version ASC")
+egress.mysql(tables).ignore();
+egress.mysql(named).ignore();
+egress.mysql(`${named} AND table_type = ?`).ignore();
+egress
+  .mysql("SELECT schema_migrations.version FROM schema_migrations ORDER BY schema_migrations.version ASC")
   .ignore();
 ```
 
 A reference statement that carries a request ID may still be one the candidate
 legitimately never runs, such as the schema lookup Rails makes the first time a
-process uses a model. Mark it `egress.mysql.statement(...).optional()`. A
-reference statement that matches it and that no candidate statement claims
-within `--match-window` then expires without quarantining, and the mirror logs
-`Candidate left out an optional reference request` with its route. Candidate
-statements still pair with reference statements as usual, and a candidate
-statement with no match still quarantines. The pattern is read as for
-`ignore()`:
+process uses a model. Mark it `egress.mysql(pattern).optional()`, followed by
+the rule's action, such as `match()`. A reference statement that matches it and
+that no candidate statement claims within `--match-window` then expires without
+quarantining, and the mirror logs `Candidate left out an optional reference
+request` with its route. Candidate statements still pair with reference
+statements as usual, and a candidate statement with no match still quarantines:
 
 ```ts
-egress.mysql.statement("SHOW FULL FIELDS FROM users").optional();
+egress.mysql("SHOW FULL FIELDS FROM users").optional().match();
+```
+
+The other actions change how the statements a rule matches pair:
+
+- `map(mapping)` rewrites a statement before the later rules and pairing see
+  it. The mapping receives the statement and the side it ran on, `"reference"`
+  or `"candidate"`, and returns a statement. The returned text is parsed again,
+  so its values are those it writes, and it must be one statement. A statement
+  that fails to map or parse cannot be answered, and quarantines the candidate as
+  `unable`. Replies are not mapped.
+- `match(normalise)` pairs the matched statements by what `normalise` returns for
+  each, instead of the exact pairing: its database, the statement's pattern and
+  its values. Without `normalise`, they pair exactly.
+- `compare(check)` pairs the matched statements by database and pattern, whatever
+  their values, then calls `check(reference, candidate)`. When it returns false
+  the candidate is quarantined as `divergent`, and a throw quarantines it as
+  `unable`. The candidate still gets the reference's reply.
+- `ignore()` is as above.
+
+```ts
+import { egress } from "spectre";
+
+// A candidate that limits a lookup the reference does not is mapped to the reference's statement.
+egress
+  .mysql("SELECT data FROM users WHERE id = ? LIMIT ?")
+  .map((statement) => ({ ...statement, statement: statement.statement.replace(/ LIMIT \d+/, "") }));
+
+// Statements that differ only in a timestamp pair.
+egress
+  .mysql("SELECT id FROM events WHERE created_at > ? AND kind = ?")
+  .match((statement) => ({ ...statement, values: [null, statement.values[1]] }));
+
+// Statements pair whatever their ID, and a check says which candidate statements are accepted.
+egress
+  .mysql("SELECT id FROM events WHERE id = ?")
+  .compare((reference, candidate) => candidate.values[0] === reference.values[0]);
 ```
 
 Each reference statement answers one candidate statement of the same request.
@@ -814,11 +862,11 @@ do this.
 When the candidate reads the same data with different statements, for example
 one JOIN where the reference ran a statement per row, a script can declare that
 the candidate's statements replace the reference's. Each statement is a
-`SELECT` pattern with `?` in place of each value. A statement matches a pattern
-when the two normalise alike: values, comments, spacing and case do not matter.
-A statement that matches any pattern pairs by pattern and values, whichever side
-runs it, so the candidate can still run one of the reference's statements
-unchanged. Statements that match no pattern pair as before.
+`SELECT` pattern with `?` in place of each value. A statement that matches a
+pattern of a replacement and that no other rule decides pairs by pattern and
+values, whichever side runs it, so the candidate can still run one of the
+reference's statements unchanged. Statements that match no pattern pair as
+before.
 
 A reference pattern may select `*` or `t.*`, as Rails' `find_by` does, because
 its reply names the columns. `t.*` selects the reply's columns of the table the
@@ -833,21 +881,26 @@ name, as a self join can, fails to load until `AS` renames one. A reply whose
 `*` selects two columns of the same name is not split, and its claim throws. One
 side has a single statement, and that decides where `using` runs:
 
-- `egress.mysql.statement(...).replaces(...)` replaces the reference's
-  statements with one candidate statement. `using` runs for each candidate
-  statement that matches it. It receives the statement's values and one claim
-  per reference statement. A claim waits for the reference statement with the
-  values it is given, as a candidate statement would, and returns its rows.
-  `using` returns the candidate's rows.
-- `egress.mysql.statements(...).replaces(...)` replaces one reference statement
-  with the candidate's statements. `using` runs for each reference statement
-  that matches it. It receives the statement's values and rows, and one offer
-  per candidate statement. An offer saves the rows given last as the reply to
-  the candidate statement with the values given before them.
+- `egress.mysql(candidate).replaces(...references).using(combine)` replaces the
+  reference's statements with one candidate statement. `combine` runs for each
+  candidate statement that matches the rule. It receives the statement, as
+  described above, and one claim per reference statement. A claim waits for the
+  reference statement with the values it is given, as a candidate statement
+  would, and returns its rows. `combine` returns the candidate's rows.
+- `egress.mysql(reference).replacedBy(...candidates).using(split)` replaces one
+  reference statement with the candidate's statements. `split` runs for each
+  reference statement that matches the rule. It receives the statement, its
+  rows, and one offer per candidate statement. An offer saves the rows given
+  last as the reply to the candidate statement with the values given before
+  them.
 
-Type arguments name each statement's rows: one row type for the single
-statement, and a tuple with one row type per statement for the other side.
-Without them, rows are `Row`, a record of text or `null`. Row types may only
+A reference statement is optional when a rule that matches it says so. A split's
+replies, which the candidate may leave unclaimed, are optional when the split's
+own rule or the rule matching their pattern says so.
+
+Type arguments name each statement's rows: one on `egress.mysql` for the rule's
+own statement, and a tuple with one row type per pattern on `replaces` or
+`replacedBy`. Without them, rows are `Row`, a record of text or `null`. Row types may only
 hold `string` and `null` fields, and a tuple must have one type per statement.
 SPECTRE does not check a row type's fields against its statement's columns.
 
@@ -864,10 +917,10 @@ const join = `SELECT o.id, o.label, i.id AS item, i.sku FROM orders o
               LEFT JOIN items i ON i.order_id = o.id WHERE o.merchant_id = ? ORDER BY o.id, i.id`;
 
 // The reference reads the orders, then each order's items; the candidate joins them.
-egress.mysql
-  .statement<OrderItem>(join)
+egress
+  .mysql<OrderItem>(join)
   .replaces<[Order, Item]>(orders, items)
-  .using(([merchant], [ordersOf, itemsOf]) => {
+  .using(({ values: [merchant] }, [ordersOf, itemsOf]) => {
     const rows: OrderItem[] = [];
     for (const order of ordersOf(merchant)) {
       const found = itemsOf(order.id);
@@ -878,10 +931,10 @@ egress.mysql
   });
 
 // Or the other way around: the reference joins, and the candidate reads each order's items.
-egress.mysql
-  .statements<[Order, Item]>(orders, items)
-  .replaces<OrderItem>(join)
-  .using(([merchant], rows, [ordersOf, itemsOf]) => {
+egress
+  .mysql<OrderItem>(join)
+  .replacedBy<[Order, Item]>(orders, items)
+  .using(({ values: [merchant] }, rows, [ordersOf, itemsOf]) => {
     const labels = new Map<string, string>();
     const found = new Map<string, Item[]>();
     for (const row of rows) {

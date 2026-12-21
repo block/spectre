@@ -12,7 +12,6 @@ import (
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
-	"github.com/block/spectre/internal/protocols/mysql/scripted"
 	"github.com/block/spectre/internal/protocols/mysql/session"
 )
 
@@ -27,10 +26,6 @@ type observer struct {
 	capability uint32
 	mu         sync.Mutex
 	session    normaliser.Session
-	// ignored are the statements that the reference may run outside any request.
-	ignored scripted.Ignored
-	// optional are the statements that the candidate may leave out.
-	optional scripted.Optional
 	// state is the connection's session, which only the connection's offers use, in order.
 	state *session.Session
 	// reading is the reply of the command sent, if it is being observed.
@@ -42,10 +37,10 @@ type observer struct {
 }
 
 // newObserver observes a reference connection whose statements the normaliser pairs, under the session state.
-func newObserver(ctx context.Context, server *Server, statements *scripted.Normaliser, state *session.Session, capability uint32,
+func newObserver(ctx context.Context, server *Server, statements normaliser.Normaliser, state *session.Session, capability uint32,
 ) *observer {
 	return &observer{
-		ctx: ctx, server: server, capability: capability, session: statements.NewSession(), ignored: statements.Ignored(), optional: statements.Optional(),
+		ctx: ctx, server: server, capability: capability, session: statements.NewSession(),
 		state: state, framer: newFramer(),
 		transactions: newReferenceTransactions(),
 	}
@@ -249,23 +244,26 @@ func (o *observer) statementUnits(command normaliser.Command, reply normaliser.R
 func (o *observer) offered(command normaliser.Command, statement session.Statement, reply normaliser.Reply,
 	named Option[engine.RequestID], malformed Option[error],
 ) ([]scopedUnit, model.Route) {
-	route, pairs, optional := normaliser.CommandRoute(command), false, o.optional.Matches(command)
-	requestID, units, conflict := o.transactions.scope(statement.Span, named, optional, func(requestID Option[engine.RequestID]) []normaliser.Unit {
-		pairs = o.paired(command, statement, requestID)
-		units, err := o.session.Reference(o.ctx, command, reply)
+	route, pairs := normaliser.CommandRoute(command), false
+	requestID, units, conflict := o.transactions.scope(statement.Span, named, func(requestID Option[engine.RequestID]) []normaliser.Unit {
+		offer, err := o.session.Reference(o.ctx, command, reply)
+		pairs = statement.Paired(requestID) && !offer.Ignored
+		if unsupported, ok := errors.AsType[normaliser.UnsupportedError](err); ok && statement.Paired(requestID) {
+			o.server.unable(o.ctx, unsupported.Route, unsupported.Reason)
+		}
 		if err != nil {
 			logger.FromContext(o.ctx).WarnContext(o.ctx, "Reference command is not offered", "event", logger.EventCorrelation, "reason", err)
 			// use still gets no units, so the reply's hold on the budget is returned.
 			return nil
 		}
-		if len(units) > 0 {
-			route = units[0].Route
+		if len(offer.Units) > 0 {
+			route = offer.Units[0].Route
 		}
 		if !pairs {
 			// The session follows it, but it offers nothing, so it cannot open a transaction's pairing.
 			return nil
 		}
-		return units
+		return offer.Units
 	})
 	route = routeOf(statement.Ends, route)
 	unknown, isUnknown := statement.Unknown.Get()
@@ -312,7 +310,7 @@ func (o *observer) followCommands(text string, commands []normaliser.Command, na
 			case o.invalid(malformed, conflict, unsupportedRoute):
 			case statement.Kind == session.Unsupported:
 				o.server.unable(o.ctx, unsupportedRoute, statement.Unsupported)
-			case o.paired(command, statement, requestID):
+			case statement.Paired(requestID) && !o.ignores(command):
 				o.pairs(requestID, unsupportedRoute)
 			}
 			return normaliser.OK{}, nil
@@ -334,10 +332,13 @@ func (o *observer) invalid(malformed Option[error], conflict error, route model.
 	return false
 }
 
-// paired reports whether a statement is paired, given the request it belongs to. Scripts may let
-// the reference run a statement outside any request, where it is not.
-func (o *observer) paired(command normaliser.Command, statement session.Statement, requestID Option[engine.RequestID]) bool {
-	return statement.Paired(requestID) && (requestID.Ok() || !o.ignored.Matches(command))
+// ignores reports whether the rules never pair a statement, whether or not it names a request.
+func (o *observer) ignores(command normaliser.Command) bool {
+	ignored, err := o.session.Ignores(o.ctx, command)
+	if err != nil {
+		logger.FromContext(o.ctx).WarnContext(o.ctx, "Reference command is not checked against the rules", "event", logger.EventCorrelation, "reason", err)
+	}
+	return ignored
 }
 
 // pairs reports whether a paired statement names a request. One that names none quarantines

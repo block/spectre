@@ -573,7 +573,7 @@ These parts move out of the package:
 | --- | --- |
 | `Protocol()` = `"mysql"` | `mysqlserver.Protocol` |
 | `Kinds()`: `egress[mysql]`, with no settings | New. |
-| `Scripts()` | The `scripted` subpackage. It holds `egress.mysql.statement(s)` from `module.go`, `statements.go`, the MySQL evaluator code, `Scripts.CombineStatements` and `SplitStatement`, the MySQL half of `spectre.d.ts`, and `spectre.mysql`. It uses `TypeArgumentsCheckOnly` for the `EgressMySQL*` methods, which replaces `mysqlOwner`. |
+| `Scripts()` | The `scripted` subpackage. It holds `egress.mysql(pattern)` from `module.go`, `statements.go`, the MySQL evaluator code, `Scripts.CombineStatements` and `SplitStatement`, the MySQL half of `spectre.d.ts`, and `spectre.mysql`. It uses `TypeArgumentsCheckOnly` for the `EgressMySQL*` methods, which replaces `mysqlOwner`. |
 | `Config` | `mysqlserver.Config`, which wraps its fields with the `mysql-` prefix itself. |
 | `Listens` | `reference` and `candidate` when `Upstream` is set, otherwise none. |
 | `New` | `mysqlserver.New` plus `scripted.New(handle, exact.New())`, moved out of `startMySQL`. It uses `Runtime.Egress`. When MySQL is disabled it returns a server that only waits for ctx. |

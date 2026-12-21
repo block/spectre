@@ -38,8 +38,8 @@ const rowTypes = `
 `
 
 const combineScript = rowTypes + `
-	egress.mysql.statement<Joined>("` + joinStatement + `").replaces<[Order, Item]>("` + ordersStatement + `", "` + itemsStatement + `").using(
-		([merchant], [orders, items]) => orders(merchant).flatMap((order): Joined[] => {
+	egress.mysql<Joined>("` + joinStatement + `").replaces<[Order, Item]>("` + ordersStatement + `", "` + itemsStatement + `").using(
+		({ values: [merchant] }, [orders, items]) => orders(merchant).flatMap((order): Joined[] => {
 			const found = items(order.id);
 			if (found.length === 0) return [{ id: order.id, label: order.label, item: null, sku: null }];
 			return found.map((item) => ({ id: order.id, label: order.label, item: item.id, sku: item.sku }));
@@ -48,8 +48,8 @@ const combineScript = rowTypes + `
 `
 
 const splitScript = rowTypes + `
-	egress.mysql.statements<[Order, Item]>("` + ordersStatement + `", "` + itemsStatement + `").replaces<Joined>("` + joinStatement + `").using(
-		([merchant], rows, [orders, items]) => {
+	egress.mysql<Joined>("` + joinStatement + `").replacedBy<[Order, Item]>("` + ordersStatement + `", "` + itemsStatement + `").using(
+		({ values: [merchant] }, rows, [orders, items]) => {
 			const labels = new Map<string, string | null>();
 			const found = new Map<string, Item[]>();
 			for (const row of rows) {
@@ -192,7 +192,7 @@ func TestOtherStatementsPairExactly(t *testing.T) {
 // The script throws while answering the candidate's JOIN.
 func TestScriptFailuresCannotBeAnswered(t *testing.T) {
 	statements := newNormaliser(t, `
-		egress.mysql.statement("`+joinStatement+`").replaces("`+ordersStatement+`").using(() => { throw new Error("boom"); });
+		egress.mysql("`+joinStatement+`").replaces("`+ordersStatement+`").using(() => { throw new Error("boom"); });
 	`)
 
 	_, err := statements.NewSession().Candidate(t.Context(), parse(joinOfMerchantOne), newEngine().claim)
@@ -204,8 +204,8 @@ func TestScriptFailuresCannotBeAnswered(t *testing.T) {
 // The reference reads whole rows, as Rails does; the candidate names the columns it needs.
 func TestReferenceWildcardsSelectTheirTablesColumns(t *testing.T) {
 	statements := newNormaliser(t, rowTypes+`
-		egress.mysql.statement<Order>("`+ordersStatement+`").replaces<[Order]>("SELECT orders.* FROM orders WHERE merchant_id = ? ORDER BY id").using(
-			([merchant], [all]) => all(merchant).map(({ id, label }) => ({ id, label })),
+		egress.mysql<Order>("`+ordersStatement+`").replaces<[Order]>("SELECT orders.* FROM orders WHERE merchant_id = ? ORDER BY id").using(
+			({ values: [merchant] }, [all]) => all(merchant).map(({ id, label }) => ({ id, label })),
 		);
 	`)
 	engine := newEngine()
@@ -225,7 +225,7 @@ func TestReferenceWildcardsSelectTheirTablesColumns(t *testing.T) {
 func TestReferenceWildcardsOfOuterJoinedTablesMayBeNull(t *testing.T) {
 	const joined = "SELECT o.id AS order_id, i.* FROM orders o LEFT JOIN items i ON i.order_id = o.id WHERE o.merchant_id = ? ORDER BY o.id, i.id"
 	statements := newNormaliser(t, `
-		egress.mysql.statements("`+itemsStatement+`").replaces("`+joined+`").using(([merchant], rows, [items]) => {
+		egress.mysql("`+joined+`").replacedBy("`+itemsStatement+`").using((_, rows, [items]) => {
 			const found = new Map<string, Row[]>();
 			for (const row of rows) {
 				const list = found.get(row.order_id!) ?? [];
@@ -258,7 +258,7 @@ func TestReferenceWildcardsOfOuterJoinedTablesMayBeNull(t *testing.T) {
 // A self join selects both employees whole, so their columns have the same names.
 func TestReferenceWildcardsMustSelectColumnsNamedDifferently(t *testing.T) {
 	const joined = "SELECT e.*, m.* FROM employees e JOIN employees m ON m.id = e.manager_id WHERE e.id = ?"
-	statements := newNormaliser(t, `egress.mysql.statements("`+employeeStatement+`").replaces("`+joined+`").using(() => {});`)
+	statements := newNormaliser(t, `egress.mysql("`+joined+`").replacedBy("`+employeeStatement+`").using(() => {});`)
 
 	_, err := statements.NewSession().Reference(t.Context(), parse(strings.ReplaceAll(joined, "?", "2")), normaliser.Rows{
 		Columns: []normaliser.Column{
@@ -278,14 +278,13 @@ func TestPatternsMustNameTheirColumns(t *testing.T) {
 	}{
 		"Wildcard":  {statement: "SELECT orders.* FROM orders WHERE id = ?", message: "selects *, but its replies are built"},
 		"NotSelect": {statement: "DELETE FROM orders WHERE id = ?", message: "is not a SELECT statement"},
-		"Several":   {statement: "SELECT 1; SELECT 2", message: "is not one statement"},
 		"SameName": {
 			statement: "SELECT e.name AS name, m.name AS name FROM employees e JOIN employees m ON m.id = e.manager_id WHERE e.id = ?",
 			message:   `selects two columns named "name"`,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			loaded, handle := scripts(t, `egress.mysql.statement("`+test.statement+`").replaces("SELECT 1").using(() => []);`)
+			loaded, handle := scripts(t, `egress.mysql("`+test.statement+`").replaces("SELECT 1").using(() => []);`)
 			_, err := scripted.New(loaded, handle, exact.New())
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), test.message)
@@ -293,13 +292,19 @@ func TestPatternsMustNameTheirColumns(t *testing.T) {
 	}
 }
 
+func TestPatternsMustBeOneStatement(t *testing.T) {
+	_, _, err := load(t, `egress.mysql("SELECT 1; SELECT 2").ignore();`, time.Second)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), `spectre.egress.mysql: pattern "SELECT 1; SELECT 2" is not one statement`)
+}
+
 // An ignored statement matches statements that normalise alike, of any kind.
 func TestIgnoredStatementsMatchTheirPattern(t *testing.T) {
-	ignored := newNormaliser(t, `
-		egress.mysql.statement("SELECT version FROM schema_migrations WHERE version > ?").ignore();
-		egress.mysql.statement("DELETE FROM sessions WHERE expires_at < ?").ignore();
-		egress.mysql.statement("SELECT schema_migrations.version FROM schema_migrations ORDER BY schema_migrations.version ASC").ignore();
-	`).Ignored()
+	statements := newNormaliser(t, `
+		egress.mysql("SELECT version FROM schema_migrations WHERE version > ?").ignore();
+		egress.mysql("DELETE FROM sessions WHERE expires_at < ?").ignore();
+		egress.mysql("SELECT schema_migrations.version FROM schema_migrations ORDER BY schema_migrations.version ASC").ignore();
+	`)
 	for statement, expected := range map[string]bool{
 		"select version  from schema_migrations where version > 3 /* boot */": true,
 		"DELETE FROM sessions WHERE expires_at < '2026-12-07'":                true,
@@ -307,47 +312,77 @@ func TestIgnoredStatementsMatchTheirPattern(t *testing.T) {
 		"SET @mark = 1":                                                       false,
 		"SELECT `schema_migrations`.`version` FROM `schema_migrations` ORDER BY `schema_migrations`.`version` ASC": true,
 	} {
-		assert.Equal(t, expected, ignored.Matches(parse(statement)), statement)
+		session := statements.NewSession()
+		ignored, err := session.Ignores(t.Context(), parse(statement))
+		assert.NoError(t, err)
+		assert.Equal(t, expected, ignored, statement)
+		offer, err := session.Reference(t.Context(), parse(statement), normaliser.OK{})
+		assert.NoError(t, err)
+		assert.Equal(t, expected, offer.Ignored, statement)
+		assert.Equal(t, !expected, len(offer.Units) == 1, statement)
 	}
 }
 
-func TestIgnoredPatternsMustBeOneStatement(t *testing.T) {
-	loaded, handle := scripts(t, `egress.mysql.statement("SELECT 1; SELECT 2").ignore();`)
-	_, err := scripted.New(loaded, handle, exact.New())
-	assert.EqualError(t, err, `read egress.mysql.statement("SELECT 1; SELECT 2").ignore(): pattern is not one statement`)
+// The candidate runs a statement whose rule ignores the reference's, which no reference reply answers.
+func TestIgnoredStatementsLeaveTheCandidateUnmatched(t *testing.T) {
+	statements := newNormaliser(t, `egress.mysql("SELECT 1").ignore();`)
+	engine := newEngine()
+	engine.offer(t, statements.NewSession(), "SELECT 1", normaliser.OK{})
+
+	_, err := statements.NewSession().Candidate(t.Context(), parse("select 1 /* candidate */"), engine.claim)
+
+	assert.Equal(t, error(normaliser.UnmatchedError{Route: "select ?", Reason: "the reference's statement is ignored, so none answers it"}), err)
 }
 
-// An optional statement matches statements that normalise alike, of any kind.
+// Optional statements match statements that normalise alike, of any kind, and are offered as optional.
 func TestOptionalStatementsMatchTheirPattern(t *testing.T) {
-	optional := newNormaliser(t, `
-		egress.mysql.statement("SHOW FULL FIELDS FROM items").optional();
-		egress.mysql.statement("SELECT version FROM schema_migrations WHERE version > ?").optional();
-	`).Optional()
+	statements := newNormaliser(t, `
+		egress.mysql("SHOW FULL FIELDS FROM items").optional().match();
+		egress.mysql("SELECT version FROM schema_migrations WHERE version > ?").optional().match();
+		egress.mysql("SELECT 1").match();
+	`)
 	for statement, expected := range map[string]bool{
 		"show full fields from `items` /* boot */":                            true,
 		"SHOW FULL FIELDS FROM orders":                                        false,
 		"SHOW FIELDS FROM items":                                              false,
 		"select version  from schema_migrations where version > 3 /* boot */": true,
 		"SELECT version FROM schema_migrations":                               false,
+		"SELECT 1":                                                            false,
 	} {
-		assert.Equal(t, expected, optional.Matches(parse(statement)), statement)
+		offer, err := statements.NewSession().Reference(t.Context(), parse(statement), normaliser.OK{})
+		assert.NoError(t, err)
+		assert.Equal(t, 1, len(offer.Units), statement)
+		assert.Equal(t, expected, offer.Units[0].Optional, statement)
 	}
 }
 
-// Optional and ignored statements are declared apart.
-func TestOptionalStatementsAreNotIgnored(t *testing.T) {
-	statements := newNormaliser(t, `
-		egress.mysql.statement("SHOW FULL FIELDS FROM items").optional();
-		egress.mysql.statement("SELECT 1").ignore();
-	`)
-	assert.False(t, statements.Ignored().Matches(parse("SHOW FULL FIELDS FROM items")))
-	assert.False(t, statements.Optional().Matches(parse("SELECT 1")))
-}
-
-func TestOptionalPatternsMustBeOneStatement(t *testing.T) {
-	loaded, handle := scripts(t, `egress.mysql.statement("SELECT 1; SELECT 2").optional();`)
-	_, err := scripted.New(loaded, handle, exact.New())
-	assert.EqualError(t, err, `read egress.mysql.statement("SELECT 1; SELECT 2").optional(): pattern is not one statement`)
+// The reference's statements of an optional split are optional, and so are targets whose own rule says so.
+func TestSplitUnitsAreOptionalByTheirRules(t *testing.T) {
+	for name, test := range map[string]struct {
+		script   string
+		expected []bool
+	}{
+		"Source": {
+			script:   strings.Replace(splitScript, ".replacedBy<", ".optional().replacedBy<", 1),
+			expected: []bool{true, true, true},
+		},
+		"Target": {
+			script: splitScript + `egress.mysql("` + itemsStatement + `").optional().match();`,
+			// The rule of the target comes after the split's own, so it still decides the target.
+			expected: []bool{false, true, true},
+		},
+		"Neither": {script: splitScript, expected: []bool{false, false, false}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			offer, err := newNormaliser(t, test.script).NewSession().Reference(t.Context(), parse(joinOfMerchantOne), join)
+			assert.NoError(t, err)
+			optional := []bool{}
+			for _, unit := range offer.Units {
+				optional = append(optional, unit.Optional)
+			}
+			assert.Equal(t, test.expected, optional)
+		})
+	}
 }
 
 // The reference reads every item of a merchant and totals them in code; the candidate runs a
@@ -360,7 +395,7 @@ func TestAggregatesAreTypedAsMySQLTypesThem(t *testing.T) {
 			"FROM items i JOIN orders o ON o.id = i.order_id WHERE o.merchant_id = ? GROUP BY i.order_id"
 	)
 	statements := newNormaliser(t, `
-		egress.mysql.statement("`+totals+`").replaces("`+quantities+`").using(([merchant], [quantitiesOf]) =>
+		egress.mysql("`+totals+`").replaces("`+quantities+`").using(({ values: [merchant] }, [quantitiesOf]) =>
 		  quantitiesOf(merchant).map((row) => ({
 		    order_id: row.order_id, line_count: "1", total: row.quantity, average: row.quantity + ".0000",
 		    first_sku: row.sku, last_item: row.id, sku_sum: "0",
@@ -448,10 +483,10 @@ func TestStatementsOfAPatternAreRoutedByTheirDigest(t *testing.T) {
 		"Split":    {script: splitScript, sql: joinOfMerchantOne, reply: join, expected: []model.Route{ordersRoute, itemsRoute, itemsRoute}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			units, err := newNormaliser(t, test.script).NewSession().Reference(t.Context(), parse(test.sql), test.reply)
+			offer, err := newNormaliser(t, test.script).NewSession().Reference(t.Context(), parse(test.sql), test.reply)
 			assert.NoError(t, err)
 			routes := []model.Route{}
-			for _, unit := range units {
+			for _, unit := range offer.Units {
 				routes = append(routes, unit.Route)
 			}
 			assert.Equal(t, test.expected, routes)
@@ -470,8 +505,8 @@ func TestOuterJoinedColumnsMayBeNull(t *testing.T) {
 			"LEFT JOIN employees m ON m.id = e.manager_id JOIN departments d ON d.id = e.department_id WHERE e.department_id = ? ORDER BY e.id"
 	)
 	statements := newNormaliser(t, `
-		egress.mysql.statement("`+joined+`").replaces("`+employees+`", "`+department+`", "`+employee+`").using(
-		  ([id], [inDepartment, named, byID]) => {
+		egress.mysql("`+joined+`").replaces("`+employees+`", "`+department+`", "`+employee+`").using(
+		  ({ values: [id] }, [inDepartment, named, byID]) => {
 		    const [{ name }] = named(id);
 		    return inDepartment(id).map((row) => ({
 		      id: row.id, name: row.name, department: name,
@@ -514,7 +549,7 @@ func TestSplitRepliesDefineColumnsAsTheirTables(t *testing.T) {
 		managers  = "SELECT id, name FROM employees WHERE id = ?"
 	)
 	statements := newNormaliser(t, `
-		egress.mysql.statements("`+employees+`", "`+managers+`").replaces("`+joined+`").using(([id], rows, [inDepartment, byID]) => {
+		egress.mysql("`+joined+`").replacedBy("`+employees+`", "`+managers+`").using(({ values: [id] }, rows, [inDepartment, byID]) => {
 		  inDepartment(id, rows.map((row) => ({ id: row.id, name: row.name })));
 		  for (const row of rows) if (row.manager_id !== null) byID(row.manager_id, [{ id: row.manager_id, name: row.manager }]);
 		});
@@ -605,30 +640,30 @@ var errUnmatched = errors.New("no reference unit")
 
 // engine pairs units by route and key in one goroutine, as the egress engine would.
 type engine struct {
-	units map[string]normaliser.Reply
+	units map[string]normaliser.Unit
 }
 
 func newEngine() *engine {
-	return &engine{units: map[string]normaliser.Reply{}}
+	return &engine{units: map[string]normaliser.Unit{}}
 }
 
 func (e *engine) offer(t *testing.T, session normaliser.Session, sql string, reply normaliser.Reply) {
 	t.Helper()
-	units, err := session.Reference(t.Context(), parse(sql), reply)
+	offer, err := session.Reference(t.Context(), parse(sql), reply)
 	assert.NoError(t, err)
-	for _, unit := range units {
-		e.units[identity(unit.Route, unit.Key)] = unit.Reply
+	for _, unit := range offer.Units {
+		e.units[identity(unit.Route, unit.Key)] = unit
 	}
 }
 
-func (e *engine) claim(_ context.Context, route model.Route, key normaliser.Key) (normaliser.Reply, error) { //nolint:ireturn // Replies are a sum type.
+func (e *engine) claim(_ context.Context, route model.Route, key normaliser.Key) (normaliser.Claimed, error) {
 	identified := identity(route, key)
-	reply, ok := e.units[identified]
+	unit, ok := e.units[identified]
 	if !ok {
-		return nil, errors.Wrap(errUnmatched, identified)
+		return normaliser.Claimed{}, errors.Wrap(errUnmatched, identified)
 	}
 	delete(e.units, identified)
-	return reply, nil
+	return normaliser.Claimed{Reply: unit.Reply, Statement: unit.Statement}, nil
 }
 
 func identity(route model.Route, key normaliser.Key) string {

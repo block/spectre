@@ -523,14 +523,14 @@ func (s *Server) offer(ctx context.Context, units []scopedUnit) {
 			// The observer quarantines the candidate for units of no request instead of offering them.
 			continue
 		}
-		saved, reserved := reserveReply(s.budget, unit.Reply)
+		saved, reserved := reserveReply(s.budget, unit.Reply, unit.Statement)
 		if !reserved {
 			s.exceed(ctx, []scopedUnit{unit})
 			return
 		}
 		saved.name(unit.names)
 		unitCtx := ctx
-		if unit.optional {
+		if unit.Optional {
 			unitCtx = engine.WithOptionalRequest(ctx)
 		}
 		decision, err := s.reference.ProcessRequest(unitCtx, Some(requestID), unit.Route, None[string](), s.request(unit.pairing))
@@ -589,19 +589,29 @@ func (s *Server) claim(ctx context.Context, claimed *[]*savedReply, requestID Op
 
 // unable quarantines the candidate for a command that cannot be answered.
 func (s *Server) unable(ctx context.Context, route model.Route, reason string) {
-	s.candidates.Quarantine(ctx, model.QuarantineReason{
-		Kind:    model.QuarantineUnable,
-		Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: route}),
-		Detail:  reason,
-	})
+	s.quarantine(ctx, model.QuarantineUnable, route, reason)
 }
 
 // unpaired quarantines the candidate for a statement that names no valid request.
 func (s *Server) unpaired(ctx context.Context, route model.Route, err error) {
+	s.quarantine(ctx, model.QuarantinePairing, route, err.Error())
+}
+
+// unmatched quarantines the candidate for a statement that no reference reply answers.
+func (s *Server) unmatched(ctx context.Context, route model.Route, reason string) {
+	s.quarantine(ctx, model.QuarantineUnmatched, route, reason)
+}
+
+// divergent quarantines the candidate for a statement that differs from the reference's it pairs with.
+func (s *Server) divergent(ctx context.Context, route model.Route, reason string) {
+	s.quarantine(ctx, model.QuarantineDivergent, route, reason)
+}
+
+func (s *Server) quarantine(ctx context.Context, kind model.QuarantineKind, route model.Route, detail string) {
 	s.candidates.Quarantine(ctx, model.QuarantineReason{
-		Kind:    model.QuarantinePairing,
+		Kind:    kind,
 		Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: scripted.Protocol, Route: route}),
-		Detail:  err.Error(),
+		Detail:  detail,
 	})
 }
 

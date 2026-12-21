@@ -79,8 +79,6 @@ type scopedUnit struct {
 	requestID Option[engine.RequestID]
 	pairing   pairing
 	names     Option[transactionID]
-	// optional reports that the candidate may leave the unit's statement out.
-	optional bool
 }
 
 // requests follows which request each of a connection's transactions belongs to. A transaction belongs to
@@ -146,7 +144,7 @@ func (r *referenceTransactions) follow(span session.Span, named Option[engine.Re
 
 // scope returns a statement's request and units keyed by it and their transaction, or why it has no request. A
 // transaction's first unit pairs with any first one and names it; an optional one before it names nothing.
-func (r *referenceTransactions) scope(span session.Span, named Option[engine.RequestID], optional bool,
+func (r *referenceTransactions) scope(span session.Span, named Option[engine.RequestID],
 	units func(requestID Option[engine.RequestID]) []normaliser.Unit,
 ) (Option[engine.RequestID], []scopedUnit, error) {
 	requestID, err := r.requests.next(span, named)
@@ -155,7 +153,7 @@ func (r *referenceTransactions) scope(span session.Span, named Option[engine.Req
 	inside, isInside := span.Transaction.Get()
 	if !isInside {
 		for _, unit := range offered {
-			scoped = append(scoped, scopedUnit{Unit: unit, requestID: requestID, pairing: pairing{Key: unit.Key}, optional: optional})
+			scoped = append(scoped, scopedUnit{Unit: unit, requestID: requestID, pairing: pairing{Key: unit.Key}})
 		}
 		return requestID, scoped, err
 	}
@@ -166,11 +164,11 @@ func (r *referenceTransactions) scope(span session.Span, named Option[engine.Req
 		by, names := pairing{Key: unit.Key, Transaction: Some(r.id)}, None[transactionID]()
 		if !r.named {
 			by = pairing{Key: unit.Key, Opens: true}
-			if !optional {
+			if !unit.Optional {
 				r.named, names = true, Some(r.id)
 			}
 		}
-		scoped = append(scoped, scopedUnit{Unit: unit, requestID: requestID, pairing: by, names: names, optional: optional})
+		scoped = append(scoped, scopedUnit{Unit: unit, requestID: requestID, pairing: by, names: names})
 	}
 	return requestID, scoped, err
 }

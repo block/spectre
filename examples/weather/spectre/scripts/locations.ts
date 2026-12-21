@@ -2,8 +2,8 @@ import { egress } from "spectre";
 
 // SQLAlchemy inspects the server when it first connects, without a request ID.
 // SPECTRE never pairs its reads of settings, so only these need ignoring.
-egress.mysql.statement("SELECT VERSION()").ignore();
-egress.mysql.statement("SELECT DATABASE()").ignore();
+egress.mysql("SELECT VERSION()").ignore();
+egress.mysql("SELECT DATABASE()").ignore();
 
 interface RefUser {
   id: string;
@@ -37,10 +37,10 @@ const candUserLocations = `SELECT u.id, u.name, l.id AS location_id, l.label, l.
 
 // SQLAlchemy loads the user, then lazily loads their locations. The Go service
 // joins them in one statement, so its rows are built from the reference's two replies.
-egress.mysql
-  .statement<CandUserLocation>(candUserLocations)
+egress
+  .mysql<CandUserLocation>(candUserLocations)
   .replaces<[RefUser, RefSavedLocation]>(refUser, refLocations)
-  .using(([id], [userOf, locationsOf]) => {
+  .using(({ values: [id] }, [userOf, locationsOf]) => {
     const rows: CandUserLocation[] = [];
     for (const found of userOf(id)) {
       const saved = locationsOf(found.id);

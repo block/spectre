@@ -6,6 +6,8 @@ import (
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 	"github.com/grafana/sobek"
+
+	"github.com/block/spectre/internal/comparison/rules"
 )
 
 func valuesValue(runtime *sobek.Runtime, values []Option[string]) sobek.Value {
@@ -13,7 +15,7 @@ func valuesValue(runtime *sobek.Runtime, values []Option[string]) sobek.Value {
 	for _, value := range values {
 		elements = append(elements, nullable(runtime, value))
 	}
-	return arrayValue(runtime, elements)
+	return rules.Array(runtime, elements)
 }
 
 func rowsValue(runtime *sobek.Runtime, rows []Row) sobek.Value {
@@ -25,16 +27,7 @@ func rowsValue(runtime *sobek.Runtime, rows []Row) sobek.Value {
 		}
 		elements = append(elements, object)
 	}
-	return arrayValue(runtime, elements)
-}
-
-// arrayValue returns a JavaScript array of the elements.
-func arrayValue(runtime *sobek.Runtime, elements []sobek.Value) sobek.Value {
-	array := runtime.NewArray()
-	for index, element := range elements {
-		_ = array.Set(strconv.Itoa(index), element) //nolint:errcheck // Arrays accept any index.
-	}
-	return array
+	return rules.Array(runtime, elements)
 }
 
 func nullable(runtime *sobek.Runtime, value Option[string]) sobek.Value {
@@ -49,6 +42,24 @@ func statementValues(arguments []sobek.Value) ([]Option[string], error) {
 	values := make([]Option[string], 0, len(arguments))
 	for _, argument := range arguments {
 		text, err := sqlText(argument)
+		if err != nil {
+			return nil, err
+		}
+		values = append(values, text)
+	}
+	return values, nil
+}
+
+// readValues reads a script's array of statement values.
+func readValues(value sobek.Value) ([]Option[string], error) {
+	array, ok := value.(*sobek.Object)
+	if !ok || array.ClassName() != "Array" {
+		return nil, errors.New("values must be an array")
+	}
+	length := array.Get("length").ToInteger()
+	values := make([]Option[string], 0, length)
+	for index := range length {
+		text, err := sqlText(array.Get(strconv.FormatInt(index, 10)))
 		if err != nil {
 			return nil, err
 		}

@@ -261,13 +261,12 @@ func TestReferenceStatementsOfNoRequestQuarantineUnlessTheyAreNotPaired(t *testi
 	}
 }
 
-// Reference statements that scripts ignore are not paired outside any request, so they need no request
-// ID. With one, they are offered as usual.
-func TestIgnoredReferenceStatementsArePairedOnlyInRequests(t *testing.T) {
+// Reference statements that scripts ignore are never paired, with or without a request ID.
+func TestIgnoredReferenceStatementsAreNeverPaired(t *testing.T) {
 	const named = " /* srid_01jx0000000000000000000000 */"
 	statements := statementsOf(t, exact.New(), `
-		egress.mysql.statement("SELECT id, sku FROM items WHERE id > ?").ignore();
-		egress.mysql.statement("CALL items_of(?)").ignore();
+		egress.mysql("SELECT id, sku FROM items WHERE id > ?").ignore();
+		egress.mysql("CALL items_of(?)").ignore();
 	`)
 	inProcedure := normaliser.Rows{Columns: items.Columns}
 	for name, test := range map[string]struct {
@@ -277,7 +276,7 @@ func TestIgnoredReferenceStatementsArePairedOnlyInRequests(t *testing.T) {
 		expected Option[model.QuarantineReason]
 	}{
 		"Ignored":          {text: "select id,  sku FROM items WHERE id > 7 /* boot */", expected: None[model.QuarantineReason]()},
-		"IgnoredInRequest": {text: "SELECT id, sku FROM items WHERE id > 7" + named, offered: 1, expected: None[model.QuarantineReason]()},
+		"IgnoredInRequest": {text: "SELECT id, sku FROM items WHERE id > 7" + named, expected: None[model.QuarantineReason]()},
 		"IgnoredFollowed": {
 			text: "CALL items_of(7)", results: []normaliser.Reply{inProcedure, normaliser.OK{}}, expected: None[model.QuarantineReason](),
 		},
@@ -313,7 +312,7 @@ func TestIgnoredReferenceStatementsArePairedOnlyInRequests(t *testing.T) {
 func TestOptionalReferenceStatementsAreOfferedAsOptional(t *testing.T) {
 	const named = " /* srid_01jx0000000000000000000000 */"
 	statements := statementsOf(t, exact.New(), `
-		egress.mysql.statement("SELECT id, sku FROM items WHERE id > ?").optional();
+		egress.mysql("SELECT id, sku FROM items WHERE id > ?").optional().match();
 	`)
 	for name, test := range map[string]struct {
 		text     string
@@ -612,8 +611,12 @@ func (s sessionsOf) NewSession() normaliser.Session { //nolint:ireturn // Sessio
 // failingSession cannot offer any reference reply.
 type failingSession struct{}
 
-func (failingSession) Reference(context.Context, normaliser.Command, normaliser.Reply) ([]normaliser.Unit, error) {
-	return nil, errors.New("script threw")
+func (failingSession) Reference(context.Context, normaliser.Command, normaliser.Reply) (normaliser.Offer, error) {
+	return normaliser.Offer{}, errors.New("script threw")
+}
+
+func (failingSession) Ignores(context.Context, normaliser.Command) (bool, error) {
+	return false, nil
 }
 
 func (failingSession) Candidate(context.Context, normaliser.Command, normaliser.Claim) (normaliser.Reply, error) { //nolint:ireturn // Replies are a sum type.
@@ -622,13 +625,13 @@ func (failingSession) Candidate(context.Context, normaliser.Command, normaliser.
 
 func TestSavedRepliesHoldTheirSizeUntilReleased(t *testing.T) {
 	budget := proxy.NewBudget(replyBytes + rowBytes + valueBytes + len("apple"))
-	saved, reserved := reserveReply(budget, normaliser.Rows{Rows: [][]normaliser.Value{{Some("apple")}}})
+	saved, reserved := reserveReply(budget, normaliser.Rows{Rows: [][]normaliser.Value{{Some("apple")}}}, None[normaliser.Statement]())
 	assert.True(t, reserved)
-	_, reserved = reserveReply(budget, normaliser.OK{})
+	_, reserved = reserveReply(budget, normaliser.OK{}, None[normaliser.Statement]())
 	assert.False(t, reserved)
 	saved.Release()
 	saved.Release()
-	_, reserved = reserveReply(budget, normaliser.OK{})
+	_, reserved = reserveReply(budget, normaliser.OK{}, None[normaliser.Statement]())
 	assert.True(t, reserved)
 }
 

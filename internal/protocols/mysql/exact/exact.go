@@ -7,6 +7,8 @@ package exact
 import (
 	"context"
 
+	"github.com/alecthomas/errors"
+
 	"github.com/block/spectre/internal/protocols/mysql/normaliser"
 )
 
@@ -34,18 +36,23 @@ func newSession() *session {
 
 // Reference offers a statement's reply under its text and default database. Selecting a database, or a statement
 // that does not parse, offers nothing. A selection changes the database once the server accepts it.
-func (s *session) Reference(_ context.Context, command normaliser.Command, reply normaliser.Reply) ([]normaliser.Unit, error) {
+func (s *session) Reference(_ context.Context, command normaliser.Command, reply normaliser.Reply) (normaliser.Offer, error) {
 	if _, unparsed := command.(normaliser.UnparsedQuery); unparsed {
-		return nil, nil
+		return normaliser.Offer{}, nil
 	}
 	text, database, selects := pairing(command)
 	if selects {
 		if _, ok := reply.(normaliser.OK); ok {
 			s.database = database
 		}
-		return nil, nil
+		return normaliser.Offer{}, nil
 	}
-	return []normaliser.Unit{{Route: normaliser.CommandRoute(command), Key: s.key(text), Reply: reply}}, nil
+	return normaliser.Offer{Units: []normaliser.Unit{{Route: normaliser.CommandRoute(command), Key: s.key(text), Reply: reply}}}, nil
+}
+
+// Ignores is never true, as every statement pairs.
+func (s *session) Ignores(context.Context, normaliser.Command) (bool, error) {
+	return false, nil
 }
 
 // Candidate replays the reply of the same reference statement. Selecting a database
@@ -60,7 +67,8 @@ func (s *session) Candidate(ctx context.Context, command normaliser.Command, cla
 		s.database = database
 		return normaliser.OK{}, nil
 	}
-	return claim(ctx, normaliser.CommandRoute(command), s.key(text))
+	claimed, err := claim(ctx, normaliser.CommandRoute(command), s.key(text))
+	return claimed.Reply, errors.WithStack(err)
 }
 
 // pairing returns the text a statement pairs by, or the database it selects.
