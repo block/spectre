@@ -276,6 +276,24 @@ func (r *callbackRegistry) call(callback sobek.Callable, arguments []schema.Valu
 	return evaluator.call(callback, arguments)
 }
 
+// value copies a value into the runtime, once the scripts are evaluated.
+func (r *callbackRegistry) value(value schema.Value) (sobek.Value, error) {
+	evaluator, ok := r.evaluator.Get()
+	if !ok {
+		return nil, errors.New("scripts are still being evaluated")
+	}
+	return evaluator.copied(value)
+}
+
+// read detaches a runtime value as JSON, once the scripts are evaluated.
+func (r *callbackRegistry) read(value sobek.Value) (schema.Value, error) {
+	evaluator, ok := r.evaluator.Get()
+	if !ok {
+		return nil, errors.New("scripts are still being evaluated")
+	}
+	return evaluator.result(value)
+}
+
 // count counts the time of a callback against the evaluator's timeout until the returned function
 // is called. Callbacks cannot run while scripts are being evaluated, which has its own limit.
 func (r *callbackRegistry) count() (stop func()) {

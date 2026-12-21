@@ -1,0 +1,239 @@
+package rules
+
+import (
+	"slices"
+
+	"github.com/alecthomas/errors"
+	. "github.com/alecthomas/types/optional"
+	"github.com/grafana/sobek"
+
+	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/schema"
+)
+
+// The rule methods, as scripts name them.
+const (
+	OptionalMethod   = "optional"
+	MapMethod        = "map"
+	MatchMethod      = "match"
+	CompareMethod    = "compare"
+	IgnoreMethod     = "ignore"
+	ReplacesMethod   = "replaces"
+	ReplacedByMethod = "replacedBy"
+	UsingMethod      = "using"
+)
+
+// Options say which rule methods a protocol offers, and how it reads their arguments.
+type Options[S, T any] struct {
+	// Prefix names the rule's interfaces in the script API: <Prefix>Rule, <Prefix>Combination and <Prefix>Split.
+	Prefix string
+	// Optional offers optional(), which egress rules have.
+	Optional bool
+	// Replacements offers replaces and replacedBy, which read their patterns with Selector.
+	Replacements bool
+	// Selector reads a replacement's source or target pattern, as the rule's own selector.
+	Selector func(pattern string) (S, error)
+	// Tolerance reads compare's argument when it is not a function. Without it, compare takes only a function.
+	Tolerance Option[func(value sobek.Value) (T, error)]
+	// Types is how many type names compile inserts before each method's own arguments.
+	Types map[string]int
+	// Modifiers add the protocol's own methods, such as ones that narrow the selector, to a rule object.
+	Modifiers Option[func(builder *Builder[S, T], object *sobek.Object, selector S)]
+}
+
+// Builder defines the rule objects that scripts call in one runtime, and records what they declare.
+type Builder[S, T any] struct {
+	scope     *javascript.Scope
+	runtime   *sobek.Runtime
+	options   Options[S, T]
+	declared  Declared[S, T]
+	implied   []Rule[S]
+	functions *functions
+}
+
+// NewBuilder returns a builder of a protocol's rules in a scope's runtime.
+func NewBuilder[S, T any](scope *javascript.Scope, options Options[S, T]) *Builder[S, T] {
+	return &Builder[S, T]{scope: scope, runtime: scope.Runtime(), options: options, functions: newFunctions(scope)}
+}
+
+// Scope returns the scope that the builder defines its objects in.
+func (b *Builder[S, T]) Scope() *javascript.Scope {
+	return b.scope
+}
+
+// Declared returns the rules that scripts declared, with the replacements' sources and targets
+// after them as match rules.
+func (b *Builder[S, T]) Declared() Declared[S, T] {
+	return Declared[S, T]{Rules: slices.Concat(b.declared.Rules, b.implied), Tolerances: slices.Clone(b.declared.Tolerances)}
+}
+
+// Callbacks returns the rules' functions in the builder's runtime.
+func (b *Builder[S, T]) Callbacks() Callbacks {
+	return newCallbacks(b.functions)
+}
+
+// Function records a function of a kind that a protocol's own method declares, and returns its index.
+func (b *Builder[S, T]) Function(kind Kind, function sobek.Callable) (index int) {
+	return b.functions.add(kind, function)
+}
+
+// Rule returns the object that declares what happens to the traffic a selector selects.
+func (b *Builder[S, T]) Rule(selector S) *sobek.Object {
+	return b.rule(selector, false)
+}
+
+func (b *Builder[S, T]) rule(selector S, optional bool) *sobek.Object {
+	object := b.runtime.NewObject()
+	declare := func(action Action) sobek.Value {
+		b.declared.Rules = append(b.declared.Rules, Rule[S]{Selector: selector, Optional: optional, Action: action})
+		return sobek.Undefined()
+	}
+	if b.options.Optional {
+		b.Method(object, b.owner(), OptionalMethod, func(call sobek.FunctionCall) sobek.Value {
+			b.noArguments(call, OptionalMethod)
+			return b.rule(selector, true)
+		})
+	}
+	b.Method(object, b.owner(), MapMethod, func(call sobek.FunctionCall) sobek.Value {
+		types, rest := b.types(call, MapMethod)
+		return declare(ActionMap{Types: types, Callback: b.Function(MapFunction, b.function(rest, MapMethod))})
+	})
+	b.Method(object, b.owner(), MatchMethod, func(call sobek.FunctionCall) sobek.Value {
+		types, rest := b.types(call, MatchMethod)
+		match := ActionMatch{Types: types}
+		if len(rest) > 0 && !sobek.IsUndefined(rest[0]) {
+			match.Normalise = Some(b.Function(NormaliseFunction, b.function(rest, MatchMethod)))
+		}
+		return declare(match)
+	})
+	b.Method(object, b.owner(), CompareMethod, func(call sobek.FunctionCall) sobek.Value {
+		types, rest := b.types(call, CompareMethod)
+		return declare(b.comparison(types, rest))
+	})
+	b.Method(object, b.owner(), IgnoreMethod, func(call sobek.FunctionCall) sobek.Value {
+		b.noArguments(call, IgnoreMethod)
+		return declare(ActionIgnore{})
+	})
+	if b.options.Replacements {
+		b.replacements(object, declare)
+	}
+	if modifiers, ok := b.options.Modifiers.Get(); ok {
+		modifiers(b, object, selector)
+	}
+	return object
+}
+
+// replacements defines replaces and replacedBy, whose using methods declare the rule's action.
+func (b *Builder[S, T]) replacements(object *sobek.Object, declare func(Action) sobek.Value) {
+	b.Method(object, b.owner(), ReplacesMethod, func(call sobek.FunctionCall) sobek.Value {
+		sources := b.patterns(call, ReplacesMethod)
+		return b.using(b.options.Prefix+"Combination", func(callback int) Action {
+			return ActionCombine{Callback: callback, Sources: sources}
+		}, declare)
+	})
+	b.Method(object, b.owner(), ReplacedByMethod, func(call sobek.FunctionCall) sobek.Value {
+		targets := b.patterns(call, ReplacedByMethod)
+		return b.using(b.options.Prefix+"Split", func(callback int) Action {
+			return ActionSplit{Callback: callback, Targets: targets}
+		}, declare)
+	})
+}
+
+// using is the object whose using method declares a replacement with its function.
+func (b *Builder[S, T]) using(owner string, action func(callback int) Action, declare func(Action) sobek.Value) sobek.Value {
+	object := b.runtime.NewObject()
+	b.Method(object, owner, UsingMethod, func(call sobek.FunctionCall) sobek.Value {
+		_, rest := b.typesOf(call, owner, UsingMethod)
+		return declare(action(b.Function(UsingFunction, b.functionOf(rest, owner, UsingMethod))))
+	})
+	return object
+}
+
+// patterns reads a replacement's patterns, of which there must be at least one, and implies a match
+// rule for each.
+func (b *Builder[S, T]) patterns(call sobek.FunctionCall, method string) []string {
+	qualified := b.owner() + "." + method
+	if len(call.Arguments) == 0 {
+		panic(b.runtime.NewTypeError("spectre.%s requires patterns", qualified))
+	}
+	patterns := make([]string, 0, len(call.Arguments))
+	for index := range call.Arguments {
+		pattern := b.scope.StringArgument(call, index, qualified, "pattern")
+		selector, err := b.options.Selector(pattern)
+		if err != nil {
+			panic(b.runtime.NewTypeError("spectre.%s: %v", qualified, err))
+		}
+		patterns = append(patterns, pattern)
+		b.implied = append(b.implied, Rule[S]{Selector: selector, Action: ActionMatch{}})
+	}
+	return patterns
+}
+
+// comparison reads compare's argument: a function, or a tolerance the protocol reads.
+func (b *Builder[S, T]) comparison(types []schema.TypeRef, arguments []sobek.Value) ActionCompare {
+	qualified := b.owner() + "." + CompareMethod
+	if len(arguments) == 1 {
+		if compare, isFunction := sobek.AssertFunction(arguments[0]); isFunction {
+			return ActionCompare{Types: types, Callback: Some(b.Function(CompareFunction, compare))}
+		}
+	}
+	tolerance, tolerates := b.options.Tolerance.Get()
+	if !tolerates || len(arguments) != 1 {
+		panic(b.runtime.NewTypeError("spectre.%s requires a function", qualified))
+	}
+	read, err := tolerance(arguments[0])
+	if err != nil {
+		panic(b.runtime.NewTypeError("spectre.%s: %v", qualified, err))
+	}
+	b.declared.Tolerances = append(b.declared.Tolerances, read)
+	return ActionCompare{Types: types, Tolerance: Some(len(b.declared.Tolerances) - 1)}
+}
+
+// types reads the type names that compile inserted before a rule method's own arguments.
+func (b *Builder[S, T]) types(call sobek.FunctionCall, method string) ([]schema.TypeRef, []sobek.Value) {
+	return b.typesOf(call, b.owner(), method)
+}
+
+func (b *Builder[S, T]) typesOf(call sobek.FunctionCall, owner, method string) ([]schema.TypeRef, []sobek.Value) {
+	count := b.options.Types[owner+"."+method]
+	types := make([]schema.TypeRef, 0, count)
+	for index := range count {
+		types = append(types, b.scope.TypeNameArgument(call, index, owner+"."+method, "type"))
+	}
+	if count > len(call.Arguments) {
+		return types, nil
+	}
+	return types, call.Arguments[count:]
+}
+
+// function reads a method's only argument, which must be a function.
+func (b *Builder[S, T]) function(arguments []sobek.Value, method string) sobek.Callable {
+	return b.functionOf(arguments, b.owner(), method)
+}
+
+func (b *Builder[S, T]) functionOf(arguments []sobek.Value, owner, method string) sobek.Callable {
+	if len(arguments) == 1 {
+		if function, isFunction := sobek.AssertFunction(arguments[0]); isFunction {
+			return function
+		}
+	}
+	panic(b.runtime.NewTypeError("spectre.%s.%s requires a function", owner, method))
+}
+
+func (b *Builder[S, T]) noArguments(call sobek.FunctionCall, method string) {
+	if len(call.Arguments) != 0 {
+		panic(b.runtime.NewTypeError("spectre.%s.%s takes no arguments", b.owner(), method))
+	}
+}
+
+// owner is the rule's interface in the script API.
+func (b *Builder[S, T]) owner() string {
+	return b.options.Prefix + "Rule"
+}
+
+// Method binds an object's method, panicking if sobek rejects it.
+func (b *Builder[S, T]) Method(object *sobek.Object, owner, method string, fn func(sobek.FunctionCall) sobek.Value) {
+	if err := object.Set(method, fn); err != nil {
+		panic(b.runtime.NewTypeError("define spectre.%s.%s: %v", owner, method, errors.WithStack(err)))
+	}
+}

@@ -48,6 +48,18 @@ func (s *Scope) Call(callback sobek.Callable, arguments ...schema.Value) (Option
 	return s.registry.call(callback, arguments)
 }
 
+// Value copies a value into the runtime, so a script function can take it. It is available once
+// the scripts have been evaluated.
+func (s *Scope) Value(value schema.Value) (sobek.Value, error) {
+	return s.registry.value(value)
+}
+
+// Read detaches a value that a script function returned, as JSON of type unknown. It is available
+// once the scripts have been evaluated.
+func (s *Scope) Read(value sobek.Value) (schema.Value, error) {
+	return s.registry.read(value)
+}
+
 // Invoke calls a script callback with runtime values and reads its result, which can run getters, under
 // the evaluator's timeout. An exception becomes an error with message, but an interruption is kept.
 func (s *Scope) Invoke[T any](callback sobek.Callable, message string, read func(result sobek.Value) (T, error), arguments ...sobek.Value) (T, error) {

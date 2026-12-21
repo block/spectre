@@ -53,6 +53,11 @@ declare module "spectre" {
     readonly __spectreBytes: never;
   }
 
+  /** The side of a mirror that traffic came from. */
+  export type Side = "reference" | "candidate";
+  /** Maps either side's payload to the candidate's type; TypeScript narrows the payload by the side. */
+  export type Mapping<R, C> = (...args: [payload: R, side: "reference"] | [payload: C, side: "candidate"]) => C;
+
   /** The proxied service's inbound endpoints. Each protocol adds its own members. */
   export interface Ingress {}
   /** The service's outbound calls to its dependencies. Each protocol adds its own members. */
