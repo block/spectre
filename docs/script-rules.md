@@ -23,8 +23,8 @@ A rule ends with one action:
 | `replaces(...sources).using(combine)` | Answers the candidate's traffic from the reference's traffic of the sources, which it claims. |
 | `replacedBy(...targets).using(split)` | Splits the reference's reply into replies to the candidate's traffic of the targets, which it offers. MySQL and Redis only. |
 
-`optional()` comes before the action. It lets the candidate leave out the
-reference's traffic: an unclaimed reference request expires, and a metric
+`optional()` comes before a deciding action, never `map`. It lets the candidate
+leave out the reference's traffic: an unclaimed reference request expires, and a metric
 series the candidate never sends passes, without quarantine.
 
 A rule declares nothing until its action ends it, so scripts fail to load if

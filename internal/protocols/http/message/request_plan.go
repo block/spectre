@@ -30,7 +30,7 @@ type ResolvedRequest struct {
 type RequestPlan struct {
 	decoder  *Decoder
 	selected []route.Selected
-	rules    []script.EgressRule
+	plan     rules.Plan[script.EgressSelector]
 	// rpc decodes a request that no rule decides as its RPC method's input, and otherwise it
 	// pairs by its exact path, query, and body.
 	rpc         bool
@@ -42,7 +42,7 @@ func newRequestPlan(decoder *Decoder, selected []route.Selected, rpc bool, unsup
 	for _, selection := range selected {
 		chosen = append(chosen, selection.Rule)
 	}
-	return RequestPlan{decoder: decoder, selected: selected, rules: chosen, rpc: rpc, unsupported: unsupported}
+	return RequestPlan{decoder: decoder, selected: selected, plan: rules.NewPlan(chosen), rpc: rpc, unsupported: unsupported}
 }
 
 // Route is the pattern of the rule that decides the requests, or else of the first map rule that
@@ -67,18 +67,10 @@ func (p RequestPlan) Rule() Option[script.EgressRule] {
 	return None[script.EgressRule]()
 }
 
-// Optional reports whether the candidate may leave out the reference's requests: whether any rule up
-// to the one that decides them says so.
+// Optional reports whether the deciding rule lets the candidate leave the reference's requests out.
 func (p RequestPlan) Optional() bool {
-	for _, selection := range p.selected {
-		if selection.Rule.Optional {
-			return true
-		}
-		if _, maps := selection.Rule.Action.(rules.ActionMap); !maps {
-			return false
-		}
-	}
-	return false
+	rule, ok := p.Rule().Get()
+	return ok && rule.Optional
 }
 
 // Unsupported is why the requests cannot be paired, if SPECTRE does not support pairing them.
@@ -120,9 +112,9 @@ func (p RequestPlan) Resolve(ctx context.Context, side model.Side, request Reque
 	if reason, unsupported := p.unsupported.Get(); unsupported {
 		return ResolvedRequest{}, errors.New(reason)
 	}
-	if len(p.rules) > 0 {
-		if _, ignored := p.rules[0].Action.(rules.ActionIgnore); ignored {
-			return ResolvedRequest{Rule: Some(p.rules[0])}, nil
+	if len(p.selected) > 0 {
+		if _, ignored := p.selected[0].Rule.Action.(rules.ActionIgnore); ignored {
+			return ResolvedRequest{Rule: Some(p.selected[0].Rule)}, nil
 		}
 	}
 	payload, err := p.decode(side, request)
@@ -130,7 +122,7 @@ func (p RequestPlan) Resolve(ctx context.Context, side model.Side, request Reque
 		return ResolvedRequest{}, err
 	}
 	var resolved ResolvedRequest
-	err = p.decoder.runEgress(ctx, rules.Scripted(p.rules), func(callbacks rules.Callbacks) (err error) {
+	err = p.decoder.runEgress(ctx, p.plan.Scripted(), func(callbacks rules.Callbacks) (err error) {
 		resolved, err = p.resolve(callbacks, side, payload)
 		return err
 	})
@@ -153,27 +145,29 @@ func (p RequestPlan) decode(side model.Side, request Request) (schema.Value, err
 
 // resolve maps the decoded request by the rules, and says what pairs it.
 func (p RequestPlan) resolve(callbacks rules.Callbacks, side model.Side, payload schema.Value) (ResolvedRequest, error) {
-	resolver := rules.Resolver[script.EgressSelector, schema.Value]{
+	execution := rules.Execution[script.EgressSelector, schema.Value]{
 		// Route matching has selected the rules already.
-		Selects: func(script.EgressSelector, schema.Value) bool { return true },
-		Mapping: func(action rules.ActionMap, side model.Side, payload schema.Value) (schema.Value, error) {
+		Selects: func(script.EgressSelector, schema.Value) (bool, error) { return true, nil },
+		Map: func(action rules.ActionMap, side model.Side, payload schema.Value) (schema.Value, error) {
 			mapped, err := callbacks.Map(action.Callback, p.decoder.requestCodec(action.Types[1]), side, payload)
 			return mapped, errors.Wrap(err, "map request")
 		},
+		Normalise: Some(func(action rules.ActionMatch, payload schema.Value) (schema.Value, error) {
+			index, _ := action.Normalise.Get()
+			return callbacks.Normalise(index, p.decoder.requestCodec(action.Types[0]), payload)
+		}),
 	}
-	decided, err := resolver.Resolve(p.rules, side, payload)
+	decided, err := p.plan.Execute(execution, side, payload)
 	if err != nil {
 		return ResolvedRequest{}, errors.WithStack(err)
 	}
 	current := decided.Payload
 	// Requests that no rule decides pair as a match rule does.
-	switch action := decided.Action().(type) {
+	switch decided.Action().(type) {
 	case rules.ActionIgnore:
 		return ResolvedRequest{Rule: decided.Rule}, nil
 	case rules.ActionMatch:
-		deciding, _ := decided.Rule.Get()
-		paired, err := p.decoder.normalise(callbacks, deciding.Selector, action, current)
-		return ResolvedRequest{Rule: decided.Rule, Payload: Some(current), Paired: Some(paired)}, err
+		return ResolvedRequest{Rule: decided.Rule, Payload: Some(current), Paired: Some(decided.Identity)}, nil
 	case rules.ActionCompare:
 		return ResolvedRequest{Rule: decided.Rule, Payload: Some(current), Paired: Some(schema.NewNull())}, nil
 	case rules.ActionMap, rules.ActionCombine, rules.ActionSplit:

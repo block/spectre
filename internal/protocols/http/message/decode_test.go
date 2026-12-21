@@ -370,8 +370,7 @@ func TestRulesSelectEachResponse(t *testing.T) {
 		},
 		"TextNotUTF8": {
 			method: http.MethodGet, path: "/v1/forecast", response: httpResponse(http.StatusInternalServerError, "text/html", "\xff"),
-			expected:   decoded{status: Some("500"), failure: "Text body is not UTF-8"},
-			normalises: true,
+			expected: decoded{status: Some("500"), failure: "Text body is not UTF-8"},
 		},
 		"Unknown": {
 			method: http.MethodGet, path: "/v3/forecast", response: httpResponse(http.StatusOK, "application/json", `{"any":[1,"two"]}`),
@@ -534,7 +533,7 @@ func TestRulesNormaliseResponses(t *testing.T) {
 		},
 		"NormaliserNeedsHTTPStatus": {
 			method: http.MethodPost, path: "/test.v1.Service/Find", contentType: "application/grpc",
-			response: grpcResponse(t, nil, false), failure: `rule http("POST /test.v1.Service/Find") needs an HTTP status`,
+			response: grpcResponse(t, nil, false), failure: `status "grpc-status 0" is not an HTTP status`,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -575,6 +574,43 @@ func TestMapRulesApplyToEachSideBeforeTheDecidingRule(t *testing.T) {
 			assert.Equal(t, Some(typedValue{declared: "string", value: string(side) + ":same!"}), typedValues(t, normalised))
 		})
 	}
+}
+
+func TestMappedStatusSelectsLaterRules(t *testing.T) {
+	for name, test := range map[string]struct {
+		mapping  string
+		deciding string
+		status   int
+		ignored  bool
+		compared bool
+	}{
+		"SelectsIgnore":         {mapping: "({ body }) => ({ status: 200, body })", deciding: "status(200).ignore()", status: 201, ignored: true},
+		"RejectsOriginalStatus": {mapping: "({ body }) => ({ status: 201, body })", deciding: "status(200).ignore()", status: 200},
+		"SelectsCompare":        {mapping: "({ body }) => ({ status: 200, body })", deciding: "status(200).compare<spectre.Text>(() => true)", status: 201, compared: true},
+		"RemovedStatus":         {mapping: "({ body }) => ({ body })", deciding: "status(() => true).ignore()", status: 200},
+	} {
+		t.Run(name, func(t *testing.T) {
+			decoder := newDecoder(t, `
+				spectre.ingress.http("GET /mapped").map<spectre.Text, spectre.Text>(`+test.mapping+`);
+				spectre.ingress.http("GET /mapped").`+test.deciding+`;
+				spectre.ingress.http("GET /mapped").match<spectre.Text>();
+			`)
+			content := decoder.Responses(http.MethodGet, "/mapped", "", http.Header{}).Decode(t.Context(), model.Reference, httpResponse(test.status, "text/plain", "same"))
+			assert.Equal(t, struct{ Ignored, Compared, Failed bool }{test.ignored, test.compared, false},
+				struct{ Ignored, Compared, Failed bool }{content.Ignored.Ok(), content.Compare.Ok(), content.Failure.Ok()})
+		})
+	}
+}
+
+func TestIgnoringAfterMapCannotHideMappingFailure(t *testing.T) {
+	decoder := newDecoder(t, `
+		spectre.ingress.http("GET /mapped").map<spectre.Text, spectre.Text>(() => { throw new Error("mapping failed"); });
+		spectre.ingress.http("GET /mapped").ignore();
+	`)
+	content := decoder.Responses(http.MethodGet, "/mapped", "", http.Header{}).Decode(t.Context(), model.Reference, httpResponse(http.StatusOK, "text/plain", "same"))
+	assert.False(t, content.Ignored.Ok())
+	_, _, err := content.Normalise.MustGet()(t.Context())
+	assert.EqualError(t, err, "map function threw an exception")
 }
 
 func TestCompareRulesCheckBothResponses(t *testing.T) {

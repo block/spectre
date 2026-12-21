@@ -140,7 +140,7 @@ func (h HeaderScript) headerName() string { return h.Name }
 
 // Response is an HTTP response as a rule's selectors see it.
 type Response struct {
-	Status int
+	Status Option[int]
 	Header http.Header
 }
 

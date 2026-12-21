@@ -26,6 +26,7 @@ type Normaliser struct {
 	handle  Handle
 	parser  *normaliser.Parser
 	rules   []rules.Rule[Selector]
+	plan    rules.Plan[Selector]
 	// replacements are the replacement rules, by the index of their using functions.
 	replacements map[int]replacement
 	// scripted reports whether resolving a statement may call a rule's function.
@@ -37,9 +38,10 @@ type Normaliser struct {
 func New(scripts *comparison.Scripts, handle Handle, fallback normaliser.Normaliser) (*Normaliser, error) {
 	declared := handle.Declared(scripts.Program())
 	parser := normaliser.NewParser()
+	plan := rules.NewPlan(declared.Rules)
 	statements := &Normaliser{
 		scripts: scripts, handle: handle, parser: parser, rules: declared.Rules, replacements: map[int]replacement{},
-		scripted: rules.Scripted(declared.Rules), fallback: fallback,
+		plan: plan, scripted: plan.Scripted(), fallback: fallback,
 	}
 	for _, rule := range declared.Rules {
 		switch action := rule.Action.(type) {
@@ -211,8 +213,8 @@ func (s *session) claimPaired(ctx context.Context, resolved resolution, claim no
 // resolve applies the rules to a statement from side, and normalises it if the rule that decides it says so.
 func (n *Normaliser) resolve(ctx context.Context, side model.Side, database string, query normaliser.Query) (resolution, error) {
 	statement := normaliser.Statement{Database: database, Query: query, Values: valuesOf(query.Statement)}
-	selects := func(selector Selector, payload normaliser.Statement) bool {
-		return selector.Selects(payload.Query.Digest())
+	selects := func(selector Selector, payload normaliser.Statement) (bool, error) {
+		return selector.Selects(payload.Query.Digest()), nil
 	}
 	var result resolution
 	err := n.run(ctx, func(callbacks rules.Callbacks) error {
@@ -228,18 +230,18 @@ func (n *Normaliser) resolve(ctx context.Context, side model.Side, database stri
 			}
 			return mapped, nil
 		}
-		resolved, err := rules.Resolver[Selector, normaliser.Statement]{Selects: selects, Mapping: mapping}.Resolve(n.rules, side, statement)
+		execution := rules.Execution[Selector, normaliser.Statement]{
+			Selects: selects, Map: mapping,
+			Normalise: Some(func(action rules.ActionMatch, payload normaliser.Statement) (normaliser.Statement, error) {
+				index, _ := action.Normalise.Get()
+				return callbacks.Normalise(index, statementCodec(n.parser, payload), payload)
+			}),
+		}
+		resolved, err := n.plan.Execute(execution, side, statement)
 		if err != nil {
 			return errors.WithStack(err)
 		}
 		result = newResolution(resolved)
-		if match, matches := resolved.Action().(rules.ActionMatch); matches {
-			if index, normalises := match.Normalise.Get(); normalises {
-				paired, err := callbacks.Normalise(index, statementCodec(n.parser, resolved.Payload), resolved.Payload)
-				result = result.normalised(paired)
-				return errors.WithStack(err)
-			}
-		}
 		return nil
 	})
 	return result, errors.WithStack(err)
@@ -414,13 +416,7 @@ type resolution struct {
 }
 
 func newResolution(resolved rules.Resolved[Selector, normaliser.Statement]) resolution {
-	return resolution{Resolved: resolved, paired: resolved.Payload}
-}
-
-// normalised is the resolution with the statement as a match rule's normalise function returned it.
-func (r resolution) normalised(paired normaliser.Statement) resolution {
-	r.paired = paired
-	return r
+	return resolution{Resolved: resolved, paired: resolved.Identity}
 }
 
 // pairing is the route and key a statement's units pair by. A statement that no rule names by pattern pairs

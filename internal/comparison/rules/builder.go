@@ -114,7 +114,8 @@ func (b *Builder[S, T]) Declared() (Declared[S, T], error) {
 		return Declared[S, T]{}, errors.Errorf("spectre.%s: %s %s nothing; end each rule with an action such as match(), and each replacement with using()",
 			b.owner(), strings.Join(calls, ", "), verb)
 	}
-	return Declared[S, T]{Rules: slices.Concat(b.declared.Rules, b.implied), Tolerances: slices.Clone(b.declared.Tolerances)}, nil
+	declared := Declared[S, T]{Rules: slices.Concat(b.declared.Rules, b.implied), Tolerances: slices.Clone(b.declared.Tolerances)}
+	return declared, errors.Wrapf(NewPlan(declared.Rules).Validate(), "spectre.%s", b.owner())
 }
 
 // Callbacks returns the rules' functions in the builder's runtime.

@@ -54,13 +54,15 @@ func (d definition) options(prefix string, optional, translates bool) rules.Opti
 		Types:    map[string]int{owner + rules.MapMethod: 2, owner + rules.MatchMethod: 1, owner + rules.CompareMethod: 1},
 		Modifiers: Some(func(rule *builder, object *sobek.Object, current Selector) {
 			rule.Method(object, prefix+"Rule", pairsMethod, func(call sobek.FunctionCall) sobek.Value {
-				current.Candidate = Some(d.scope.StringArgument(call, 0, prefix+"Rule."+pairsMethod, "event type"))
-				return rule.Narrowed(object, current)
+				narrowed := current
+				narrowed.Candidate = Some(d.scope.StringArgument(call, 0, prefix+"Rule."+pairsMethod, "event type"))
+				return rule.Narrowed(object, narrowed)
 			})
 			if translates {
 				rule.Method(object, prefix+"Rule", payloadMethod, func(call sobek.FunctionCall) sobek.Value {
-					current.Translate = Some(d.translation(rule, call, prefix+"Rule."+payloadMethod))
-					return rule.Narrowed(object, current)
+					narrowed := current
+					narrowed.Translate = Some(d.translation(rule, call, prefix+"Rule."+payloadMethod))
+					return rule.Narrowed(object, narrowed)
 				})
 			}
 		}),

@@ -109,54 +109,37 @@ func TestSelectsTheFirstRuleThatSelectsAResponse(t *testing.T) {
 		response script.Response
 		expected Option[script.Rule]
 	}{
-		"Status":          {rules: declared, request: v2, response: script.Response{Status: 500}, expected: Some(declared[0])},
-		"Functions":       {rules: declared, request: v2, response: script.Response{Status: 404}, expected: Some(declared[1])},
-		"Headers":         {rules: declared, request: v1, response: script.Response{Status: 503, Header: retry}, expected: Some(declared[2])},
-		"HeaderAbsent":    {rules: declared, request: v1, response: script.Response{Status: 503, Header: http.Header{"X-Served-By": {"rails"}}}, expected: Some(declared[5])},
-		"HeaderDiffers":   {rules: declared, request: v1, response: script.Response{Status: 503, Header: http.Header{"Retry-After": {"5"}, "X-Served-By": {"go"}}}, expected: Some(declared[5])},
-		"HeaderJoined":    {rules: declared, request: v1, response: script.Response{Status: 503, Header: http.Header{"Retry-After": {"5"}, "X-Served-By": {"rails", "go"}}}, expected: Some(declared[5])},
-		"HeaderFunction":  {rules: declared, request: v1, response: script.Response{Status: 200, Header: html}, expected: Some(declared[3])},
-		"RequestHeaders":  {rules: declared[4:], request: v3(http.Header{"X-Synthetic": {"true"}}), response: script.Response{Status: 200}, expected: Some(declared[4])},
-		"RequestValue":    {rules: declared[4:5], request: v3(http.Header{"X-Synthetic": {"false"}}), response: script.Response{Status: 200}, expected: None[script.Rule]()},
-		"RequestFunction": {rules: declared[4:5], request: v3(http.Header{"X-Synthetic": {"true"}, "Accept": {"*/*"}}), response: script.Response{Status: 200}, expected: None[script.Rule]()},
-		"RequestRejected": {rules: declared, request: v1, response: script.Response{Status: 404}, expected: Some(declared[5])},
-		"StatusRejected":  {rules: declared[:2], request: v2, response: script.Response{Status: 200}, expected: None[script.Rule]()},
-		"NoRules":         {request: script.Request{Method: "GET", Path: "/"}, response: script.Response{Status: 200}, expected: None[script.Rule]()},
+		"Status":          {rules: declared, request: v2, response: script.Response{Status: Some(500)}, expected: Some(declared[0])},
+		"Functions":       {rules: declared, request: v2, response: script.Response{Status: Some(404)}, expected: Some(declared[1])},
+		"Headers":         {rules: declared, request: v1, response: script.Response{Status: Some(503), Header: retry}, expected: Some(declared[2])},
+		"HeaderAbsent":    {rules: declared, request: v1, response: script.Response{Status: Some(503), Header: http.Header{"X-Served-By": {"rails"}}}, expected: Some(declared[5])},
+		"HeaderDiffers":   {rules: declared, request: v1, response: script.Response{Status: Some(503), Header: http.Header{"Retry-After": {"5"}, "X-Served-By": {"go"}}}, expected: Some(declared[5])},
+		"HeaderJoined":    {rules: declared, request: v1, response: script.Response{Status: Some(503), Header: http.Header{"Retry-After": {"5"}, "X-Served-By": {"rails", "go"}}}, expected: Some(declared[5])},
+		"HeaderFunction":  {rules: declared, request: v1, response: script.Response{Status: Some(200), Header: html}, expected: Some(declared[3])},
+		"RequestHeaders":  {rules: declared[4:], request: v3(http.Header{"X-Synthetic": {"true"}}), response: script.Response{Status: Some(200)}, expected: Some(declared[4])},
+		"RequestValue":    {rules: declared[4:5], request: v3(http.Header{"X-Synthetic": {"false"}}), response: script.Response{Status: Some(200)}, expected: None[script.Rule]()},
+		"RequestFunction": {rules: declared[4:5], request: v3(http.Header{"X-Synthetic": {"true"}, "Accept": {"*/*"}}), response: script.Response{Status: Some(200)}, expected: None[script.Rule]()},
+		"RequestRejected": {rules: declared, request: v1, response: script.Response{Status: Some(404)}, expected: Some(declared[5])},
+		"StatusRejected":  {rules: declared[:2], request: v2, response: script.Response{Status: Some(200)}, expected: None[script.Rule]()},
+		"NoRules":         {request: script.Request{Method: "GET", Path: "/"}, response: script.Response{Status: Some(200)}, expected: None[script.Rule]()},
 	} {
 		t.Run(name, func(t *testing.T) {
-			selected, err := script.SelectRules(t.Context(), scripts, handle, test.rules, test.request, test.response)
-			assert.NoError(t, err)
-			assert.Equal(t, script.Selected{Deciding: test.expected}, selected)
-		})
-	}
-}
-
-func TestSelectsMapRulesBeforeTheDecidingRule(t *testing.T) {
-	scripts, handle := loadScripts(t, `
-		spectre.ingress.http("/").map<v1.Response, v1.Response>((response) => response);
-		spectre.ingress.http("/").status(500).map<v1.Response, v1.Response>((response) => response);
-		spectre.ingress.http("/").status(404).compare<v1.Response>(() => true);
-		spectre.ingress.http("/").match<v1.Response>();
-	`)
-	declared := handle.Declared(scripts.Program()).Ingress.Rules
-	request := script.Request{Method: "GET", Path: "/"}
-	for name, test := range map[string]struct {
-		status   int
-		expected script.Selected
-	}{
-		"Matched":  {status: 200, expected: script.Selected{Maps: []rules.ActionMap{declared[0].Action.(rules.ActionMap)}, Deciding: Some(declared[3])}},
-		"Compared": {status: 404, expected: script.Selected{Maps: []rules.ActionMap{declared[0].Action.(rules.ActionMap)}, Deciding: Some(declared[2])}},
-		"Mapped twice": {status: 500, expected: script.Selected{
-			Maps:     []rules.ActionMap{declared[0].Action.(rules.ActionMap), declared[1].Action.(rules.ActionMap)},
-			Deciding: Some(declared[3]),
-		}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			selected, err := script.SelectRules(t.Context(), scripts, handle, declared, request, script.Response{Status: test.status})
+			selected, err := script.First(t.Context(), scripts, handle, rules.NewPlan(test.rules), test.request, test.response)
 			assert.NoError(t, err)
 			assert.Equal(t, test.expected, selected)
 		})
 	}
+}
+
+func TestPreflightStopsBeforeMapping(t *testing.T) {
+	scripts, handle := loadScripts(t, `
+		spectre.ingress.http("/").map<v1.Response, v1.Response>((response) => response);
+		spectre.ingress.http("/").status(() => { throw new Error("selected before mapping"); }).ignore();
+	`)
+	declared := handle.Declared(scripts.Program()).Ingress.Rules
+	selected, err := script.First(t.Context(), scripts, handle, rules.NewPlan(declared), script.Request{Method: "GET", Path: "/"}, script.Response{Status: Some(200)})
+	assert.NoError(t, err)
+	assert.Equal(t, Some(declared[0]), selected)
 }
 
 func TestReportsFailingSelectorFunctions(t *testing.T) {
@@ -165,8 +148,8 @@ func TestReportsFailingSelectorFunctions(t *testing.T) {
 		spectre.ingress.http(() => { throw new Error("no"); }).ignore();
 	`)
 	declared := handle.Declared(scripts.Program()).Ingress.Rules
-	_, err := script.SelectRules(t.Context(), scripts, handle, declared[:1], script.Request{Method: "GET", Path: "/"}, script.Response{Status: 500})
+	_, err := script.First(t.Context(), scripts, handle, rules.NewPlan(declared[:1]), script.Request{Method: "GET", Path: "/"}, script.Response{Status: Some(500)})
 	assert.EqualError(t, err, `JavaScript selector of rule http("/").status(<function>) returned a value that is not a boolean`)
-	_, err = script.SelectRules(t.Context(), scripts, handle, declared[1:], script.Request{Method: "GET", Path: "/"}, script.Response{Status: 500})
+	_, err = script.First(t.Context(), scripts, handle, rules.NewPlan(declared[1:]), script.Request{Method: "GET", Path: "/"}, script.Response{Status: Some(500)})
 	assert.EqualError(t, err, `JavaScript selector of rule http(<function>) threw an exception`)
 }

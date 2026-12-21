@@ -52,6 +52,7 @@ type resolver struct {
 	scripts  *comparison.Scripts
 	handle   scripted.Handle
 	declared scripted.Declared
+	plan     rules.Plan[scripted.Selector]
 	names    map[string]*regexp.Regexp
 	resolved map[string]resolution
 }
@@ -66,7 +67,7 @@ func newResolver(scripts *comparison.Scripts, handle scripted.Handle) (*resolver
 		}
 		names[rule.Selector.Pattern] = name
 	}
-	return &resolver{scripts: scripts, handle: handle, declared: declared, names: names, resolved: map[string]resolution{}}, nil
+	return &resolver{scripts: scripts, handle: handle, declared: declared, plan: rules.NewPlan(declared.Rules), names: names, resolved: map[string]resolution{}}, nil
 }
 
 // hasRules reports whether scripts declared any StatsD rule.
@@ -112,24 +113,18 @@ func (r *resolver) run(ctx context.Context, run func(callbacks rules.Callbacks) 
 	return errors.WithStack(rules.Run(ctx, r.scripts, r.handle, run))
 }
 
-// selects reports whether the selector selects a series, running its tag functions. The first
-// failure is left in failure, and selects nothing after it.
-func (r *resolver) selects(callbacks rules.Callbacks, failure *error) func(selector scripted.Selector, payload scripted.Mapped) bool {
-	return func(selector scripted.Selector, payload scripted.Mapped) bool {
-		if *failure != nil || !r.names[selector.Pattern].MatchString(payload.Series.Name) {
-			return false
-		}
-		for _, tag := range selector.Tags {
-			selected, err := selectsTag(callbacks, tag, payload.Series)
-			if err != nil {
-				*failure = err
-			}
-			if err != nil || !selected {
-				return false
-			}
-		}
-		return true
+// selects reports whether the selector selects a series, running its tag functions.
+func (r *resolver) selects(callbacks rules.Callbacks, selector scripted.Selector, payload scripted.Mapped) (bool, error) {
+	if !r.names[selector.Pattern].MatchString(payload.Series.Name) {
+		return false, nil
 	}
+	for _, tag := range selector.Tags {
+		selected, err := selectsTag(callbacks, tag, payload.Series)
+		if err != nil || !selected {
+			return false, errors.WithStack(err)
+		}
+	}
+	return true, nil
 }
 
 // selectsTag reports whether a series' tag satisfies a tag selector, running its function if it has one.
@@ -146,15 +141,24 @@ func selectsTag(callbacks rules.Callbacks, tag scripted.TagSelector, series metr
 // apply resolves a series by the rules in order: a map rule passes its series on, and the first
 // other rule that selects it decides. A series that no rule decides is matched.
 func (r *resolver) apply(callbacks rules.Callbacks, side model.Side, raw metric.Series) (resolution, error) {
-	var failure error
 	mapping := func(action rules.ActionMap, side model.Side, payload scripted.Mapped) (scripted.Mapped, error) {
 		mapped, err := callbacks.Map(action.Callback, scripted.MapCodec(payload.Series), side, payload)
 		mapped.Scale *= payload.Scale
 		return mapped, errors.WithStack(err)
 	}
-	resolved, err := rules.Resolver[scripted.Selector, scripted.Mapped]{Selects: r.selects(callbacks, &failure), Mapping: mapping}.Resolve(r.declared.Rules, side, scripted.Mapped{Series: raw, Scale: 1})
-	if err != nil || failure != nil {
-		return resolution{}, errors.WithStack(errors.Join(err, failure))
+	execution := rules.Execution[scripted.Selector, scripted.Mapped]{
+		Selects: func(selector scripted.Selector, payload scripted.Mapped) (bool, error) {
+			return r.selects(callbacks, selector, payload)
+		},
+		Map: mapping,
+		Normalise: Some(func(action rules.ActionMatch, payload scripted.Mapped) (scripted.Mapped, error) {
+			index, _ := action.Normalise.Get()
+			return callbacks.Normalise(index, scripted.NormaliseCodec(payload.Series), payload)
+		}),
+	}
+	resolved, err := r.plan.Execute(execution, side, scripted.Mapped{Series: raw, Scale: 1})
+	if err != nil {
+		return resolution{}, errors.WithStack(err)
 	}
 	payload := resolved.Payload
 	current := resolution{outcome: compared, series: payload.Series, scale: payload.Scale, optional: resolved.Optional(), comparison: scripted.Exact()}
@@ -162,13 +166,7 @@ func (r *resolver) apply(callbacks rules.Callbacks, side model.Side, raw metric.
 	case rules.ActionIgnore:
 		current.outcome = ignored
 	case rules.ActionMatch:
-		if normalise, normalises := action.Normalise.Get(); normalises {
-			normalised, err := callbacks.Normalise(normalise, scripted.NormaliseCodec(payload.Series), payload)
-			if err != nil {
-				return resolution{}, errors.WithStack(err)
-			}
-			current.series = normalised.Series
-		}
+		current.series = resolved.Identity.Series
 	case rules.ActionCompare:
 		if tolerance, tolerates := action.Tolerance.Get(); tolerates {
 			current.comparison = r.declared.Tolerances[tolerance]

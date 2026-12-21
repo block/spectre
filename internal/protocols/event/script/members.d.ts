@@ -31,7 +31,7 @@ declare module "spectre" {
   export interface EgressEventRule {
     /** Pairs them with the candidate's triggers of type, instead of the reference's own type. */
     pairs(type: string): EgressEventRule;
-    /** Lets reference triggers that no candidate trigger claims in the match window expire unquarantined. */
+    /** Lets reference triggers expire unquarantined. Requires a deciding action, never map. */
     optional(): EgressEventRule;
     /** Maps each side's payload, then applies the later rules to the result. */
     map<R extends object, C extends object>(mapping: Mapping<R, C>): void;

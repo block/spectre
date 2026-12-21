@@ -16,6 +16,7 @@ import (
 // eventRules are the rules that scripts declared through the event binding.
 type eventRules struct {
 	declared script.Declarations
+	plans    map[model.Direction]rules.Plan[script.Selector]
 	// routes are the candidate types that egress types pair under, from the first pairs of each.
 	routes map[string]string
 }
@@ -27,7 +28,14 @@ func newRules(declared script.Declarations) eventRules {
 			routes[rule.Selector.Type] = candidate
 		}
 	}
-	return eventRules{declared: declared, routes: routes}
+	return eventRules{declared: declared, routes: routes, plans: map[model.Direction]rules.Plan[script.Selector]{
+		model.Ingress: rules.NewPlan(declared.Ingress.Rules), model.Egress: rules.NewPlan(declared.Egress.Rules),
+	}}
+}
+
+// plan is the execution plan for a direction's traffic.
+func (r eventRules) plan(direction model.Direction) rules.Plan[script.Selector] {
+	return r.plans[direction]
 }
 
 // of returns the rules of a direction.
@@ -63,7 +71,7 @@ func (r eventRules) deciding(chosen selection) rules.Rule[script.Selector] {
 // translate a payload, or to compare.
 func (r eventRules) scripted(direction model.Direction) bool {
 	declared := r.of(direction)
-	return rules.Scripted(declared) || slices.ContainsFunc(declared, func(rule rules.Rule[script.Selector]) bool {
+	return r.plans[direction].Scripted() || slices.ContainsFunc(declared, func(rule rules.Rule[script.Selector]) bool {
 		compare, compares := rule.Action.(rules.ActionCompare)
 		return rule.Selector.Translate.Ok() || (compares && compare.Callback.Ok())
 	})

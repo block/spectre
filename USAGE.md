@@ -477,7 +477,8 @@ no candidate call matches within `--match-window` then expires without
 quarantining, and the mirror logs `Candidate left out an optional reference
 request` with its route. Candidate calls to the endpoint still pair with
 reference calls as usual, and one with no match still quarantines. `optional()`
-comes before the action:
+comes before a deciding action such as `match` or `compare`. A map rule cannot be
+optional; put `optional()` on the later rule that decides how the mapped calls pair:
 
 ```ts
 egress.http("POST users.example/users.UserService/ListUsers").optional().match<ListUsersRequest>();
@@ -1101,7 +1102,8 @@ apply in declaration order, and a type can have several.
   Without it, the payload is delivered unchanged. The first rule of a type that
   has one decides. It delivers work and does not compare anything.
 - `.optional()` (egress only) lets the candidate leave out a trigger of the
-  type: an unclaimed reference trigger expires without quarantine.
+  type: an unclaimed reference trigger expires without quarantine. It belongs
+  on a deciding rule, never a map rule.
 
 The actions apply to a trigger's payload on egress, and to a run's result on
 ingress. Only types with an ingress rule are shadowed, and a rule needs an
@@ -1519,8 +1521,10 @@ does not limit it. Its normaliser receives the body as
 `C`, and calls `mapping({ status, body }, side)` on each, where `side` is
 `"reference"` or `"candidate"`. It returns a `{ status, body }` of `C`, which the
 later rules see. When `R` and `C` are the same type, the function may take
-only the response. `.compare<T>(check)` decodes both responses as `T`, and
-`check(reference, candidate)` returns whether the candidate's is equivalent;
+only the response. Later status selectors read the mapped status; if a map
+removes the status, no later status selector selects it. `.compare<T>(check)`
+decodes both responses as `T`, and `check(reference, candidate)` returns whether
+the candidate's is equivalent;
 `false` quarantines the candidate as divergent, and no other part of the responses
 is compared. `.ignore()` skips comparison, so the responses never quarantine the
 candidate:

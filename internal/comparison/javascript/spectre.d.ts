@@ -77,7 +77,7 @@ declare module "spectre" {
   /** The actions of an egress rule, which may also be optional. Self is the protocol's rule. */
   export interface EgressRule<Self, P, Mapped = P, Identity = P, Check = (reference: P, candidate: P) => boolean>
     extends Rule<P, Mapped, Identity, Check> {
-    /** Lets the candidate leave out the reference's selected traffic, which then expires without quarantine. */
+    /** Lets the candidate leave out the reference's selected traffic. Requires a deciding action, never map. */
     optional(): Self;
   }
 

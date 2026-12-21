@@ -19,6 +19,18 @@ type Payload struct {
 	Body   Option[schema.Value]
 }
 
+// Checked validates and types a response body before a later rule reads it.
+func (p Payload) Checked(body schema.Type) (Payload, error) {
+	if value, present := p.Body.Get(); present {
+		checked, err := schema.As(body, value)
+		if err != nil {
+			return Payload{}, errors.Wrap(err, "validate body")
+		}
+		p.Body = Some(checked)
+	}
+	return p, nil
+}
+
 // PayloadCodec converts payloads to and from the objects that scripts see. A payload that a script
 // returns holds at most a status from 100 to 599 and a body of type body.
 func PayloadCodec(body schema.Type) rules.Codec[Payload] {

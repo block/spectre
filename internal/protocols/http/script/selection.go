@@ -17,55 +17,29 @@ import (
 // errScriptsNeeded reports that selecting a rule needs a script function, so it needs an evaluator.
 var errScriptsNeeded = errors.New("rule selection needs script functions")
 
-// Selected is what the rules select for one response: the map rules that apply in order, then
-// the first other rule that selects it, which decides. A response that no rule decides behaves as match.
-type Selected struct {
-	Maps     []rules.ActionMap
-	Deciding Option[Rule]
-}
-
-// Action is the deciding rule's action, or matching when no rule decides.
-func (s Selected) Action() rules.Action {
-	if rule, ok := s.Deciding.Get(); ok {
-		return rule.Action
+// First selects the first rule that reads a response. A map ends this preflight because later
+// selectors must run against its result, after the body has been captured and decoded.
+func First(ctx context.Context, scripts *comparison.Scripts, handle Handle, plan rules.Plan[IngressSelector], request Request, response Response) (Option[Rule], error) {
+	selectFirst := func(callbacks func() (rules.Callbacks, error)) (Option[Rule], error) {
+		return plan.First(func(selector IngressSelector) (bool, error) {
+			return selects(selector, request, response, callbacks)
+		})
 	}
-	return rules.ActionMatch{}
-}
-
-// SelectRules returns the rules that select a response to a request, whose patterns the request
-// is expected to match. It starts an evaluator only if a rule needs a script function.
-func SelectRules(ctx context.Context, scripts *comparison.Scripts, handle Handle, selectable []Rule, request Request, response Response) (Selected, error) {
-	selected, err := selectRules(selectable, request, response, func() (callbacks rules.Callbacks, err error) { return callbacks, errScriptsNeeded })
+	selected, err := selectFirst(func() (callbacks rules.Callbacks, err error) { return callbacks, errScriptsNeeded })
 	if !errors.Is(err, errScriptsNeeded) {
 		return selected, err
 	}
 	err = scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
 		var err error
-		selected, err = selectRules(selectable, request, response, func() (rules.Callbacks, error) { return handle.Instance(evaluator).Ingress, nil })
+		selected, err = selectFirst(func() (rules.Callbacks, error) { return handle.Instance(evaluator).Ingress, nil })
 		return err
 	})
 	return selected, errors.WithStack(err)
 }
 
-// selectRules selects rules, asking script for the callbacks when a rule needs a function.
-func selectRules(selectable []Rule, request Request, response Response, script func() (rules.Callbacks, error)) (Selected, error) {
-	selected := Selected{}
-	for _, rule := range selectable {
-		chosen, err := selects(rule.Selector, request, response, script)
-		if err != nil {
-			return Selected{}, err
-		}
-		if !chosen {
-			continue
-		}
-		if action, maps := rule.Action.(rules.ActionMap); maps {
-			selected.Maps = append(selected.Maps, action)
-			continue
-		}
-		selected.Deciding = Some(rule)
-		return selected, nil
-	}
-	return selected, nil
+// Selects tests a rule against the current response, including any status produced by a map.
+func Selects(callbacks rules.Callbacks, selector IngressSelector, request Request, response Response) (bool, error) {
+	return selects(selector, request, response, func() (rules.Callbacks, error) { return callbacks, nil })
 }
 
 func selects(selector IngressSelector, request Request, response Response, script func() (rules.Callbacks, error)) (bool, error) {
@@ -87,12 +61,17 @@ func selects(selector IngressSelector, request Request, response Response, scrip
 	return selectsHeaders(selector, responseHeaderKind, selector.ResponseHeaders, response.HeaderValue, script)
 }
 
-func selectsStatus(selector IngressSelector, status int, script func() (rules.Callbacks, error)) (bool, error) {
+func selectsStatus(selector IngressSelector, status Option[int], script func() (rules.Callbacks, error)) (bool, error) {
+	code, present := status.Get()
+	if !present {
+		_, unrestricted := selector.Status.(StatusAny)
+		return unrestricted, nil
+	}
 	switch selected := selector.Status.(type) {
 	case StatusAny:
 		return true, nil
 	case StatusCodes:
-		return slices.Contains(selected.Codes, status), nil
+		return slices.Contains(selected.Codes, code), nil
 	case StatusScript:
 		callbacks, err := script()
 		if err != nil {
@@ -100,7 +79,7 @@ func selectsStatus(selector IngressSelector, status int, script func() (rules.Ca
 		}
 		function := newSelectorFunction(selector, statusKind, selected.Callback)
 		return function.selects(callbacks, func(runtime *sobek.Runtime) (sobek.Value, error) {
-			return runtime.ToValue(status), nil
+			return runtime.ToValue(code), nil
 		})
 	}
 	return false, errors.Errorf("rule %s has an unknown status selector", selector)

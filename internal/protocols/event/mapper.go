@@ -75,43 +75,37 @@ func (m *mapper) codec(read, write schema.TypeRef) rules.Codec[schema.Value] {
 // resolve applies the map rules that select a payload from side, and finds the rule that decides.
 func (m *mapper) resolve(callbacks rules.Callbacks, chosen selection, payload schema.Value) (rules.Resolved[script.Selector, schema.Value], error) {
 	selects := m.rules.selects(chosen)
-	resolver := rules.Resolver[script.Selector, schema.Value]{
-		Selects: func(selector script.Selector, _ schema.Value) bool { return selects(selector) },
-		Mapping: func(action rules.ActionMap, side model.Side, payload schema.Value) (schema.Value, error) {
+	execution := rules.Execution[script.Selector, schema.Value]{
+		Selects: func(selector script.Selector, _ schema.Value) (bool, error) { return selects(selector), nil },
+		Map: func(action rules.ActionMap, side model.Side, payload schema.Value) (schema.Value, error) {
 			read, write := action.Types[0], action.Types[1]
 			if side == model.Candidate {
 				read = write
 			}
 			return callbacks.Map(action.Callback, m.codec(read, write), side, payload)
 		},
+		Prepare: Some(func(action rules.Action, payload schema.Value) (schema.Value, error) {
+			return m.typedAs(actionTypes(action), payload)
+		}),
+		Normalise: Some(func(action rules.ActionMatch, payload schema.Value) (schema.Value, error) {
+			index, _ := action.Normalise.Get()
+			return callbacks.Normalise(index, m.codec(action.Types[0], action.Types[0]), payload)
+		}),
 	}
-	resolved, err := resolver.Resolve(m.rules.of(chosen.Direction), chosen.Side, payload)
+	resolved, err := m.rules.plan(chosen.Direction).Execute(execution, chosen.Side, payload)
 	return resolved, errors.WithStack(err)
 }
 
 // pair says what the deciding rule of resolved makes of its payload.
-func (m *mapper) pair(callbacks rules.Callbacks, resolved rules.Resolved[script.Selector, schema.Value]) (pairing, error) {
+func pair(resolved rules.Resolved[script.Selector, schema.Value]) (pairing, error) {
 	paired := pairing{Action: resolved.Action(), Optional: resolved.Optional()}
-	switch action := paired.Action.(type) {
+	switch paired.Action.(type) {
 	case rules.ActionMatch:
-		typed, err := m.typedAs(action.Types, resolved.Payload)
-		if err != nil {
-			return pairing{}, err
-		}
-		paired.Payload, paired.Identity = typed, typed
-		if normalise, ok := action.Normalise.Get(); ok {
-			paired.Identity, err = callbacks.Normalise(normalise, m.codec(action.Types[0], action.Types[0]), typed)
-		}
-		return paired, errors.WithStack(err)
+		paired.Payload, paired.Identity = resolved.Payload, resolved.Identity
+		return paired, nil
 	case rules.ActionCompare:
-		typed, err := m.typedAs(action.Types, resolved.Payload)
-		if err != nil {
-			return pairing{}, err
-		}
-		// Compare rules pair by the type alone, so every payload has the same identity.
-		paired.Payload = typed
-		paired.Identity, err = schema.Decode(schema.UnknownType{}, []byte("null"))
-		return paired, errors.WithStack(err)
+		paired.Payload, paired.Identity = resolved.Payload, schema.NewNull()
+		return paired, nil
 	case rules.ActionIgnore:
 		return paired, nil
 	case rules.ActionMap, rules.ActionCombine, rules.ActionSplit:
@@ -127,7 +121,7 @@ func (m *mapper) trigger(ctx context.Context, side model.Side, eventType string,
 		if err != nil {
 			return err
 		}
-		paired, err = m.pair(callbacks, resolved)
+		paired, err = pair(resolved)
 		return err
 	})
 	return paired, err
@@ -221,7 +215,7 @@ func (m *mapper) resolvePair(callbacks rules.Callbacks, chosen selection, result
 	if err != nil {
 		return pairing{}, err
 	}
-	return m.pair(callbacks, resolved)
+	return pair(resolved)
 }
 
 // failed is the content of a result that could not be read, if err says so.

@@ -31,8 +31,8 @@ func TestDeclaresRulesInOrder(t *testing.T) {
 		ingress.event("a").match<Result>((result) => result);
 		ingress.event("c").compare<Result>((reference, candidate) => reference.ok === candidate.ok);
 		ingress.event("d").ignore();
-		egress.event("a").pairs("b").optional().map<Args, Job>((args, side) => side === "reference" ? { identifier: args.id } : args);
-		egress.event("a").match<Job>();
+		egress.event("a").pairs("b").map<Args, Job>((args, side) => side === "reference" ? { identifier: args.id } : args);
+		egress.event("a").optional().match<Job>();
 		egress.event("e").optional().ignore();
 		egress.event("f").compare<Job>((reference, candidate) => reference.identifier === candidate.identifier);
 	`)
@@ -50,10 +50,10 @@ func TestDeclaresRulesInOrder(t *testing.T) {
 		}},
 		Egress: rules.Declared[script.Selector, struct{}]{Rules: []rules.Rule[script.Selector]{
 			{
-				Selector: script.Selector{Type: "a", Candidate: Some("b")}, Optional: true,
-				Action: rules.ActionMap{Types: []schema.TypeRef{"jobs.Args", "jobs.Job"}, Callback: 0},
+				Selector: script.Selector{Type: "a", Candidate: Some("b")},
+				Action:   rules.ActionMap{Types: []schema.TypeRef{"jobs.Args", "jobs.Job"}, Callback: 0},
 			},
-			{Selector: script.Selector{Type: "a"}, Action: rules.ActionMatch{Types: []schema.TypeRef{"jobs.Job"}}},
+			{Selector: script.Selector{Type: "a"}, Optional: true, Action: rules.ActionMatch{Types: []schema.TypeRef{"jobs.Job"}}},
 			{Selector: script.Selector{Type: "e"}, Optional: true, Action: rules.ActionIgnore{}},
 			{Selector: script.Selector{Type: "f"}, Action: rules.ActionCompare{Types: []schema.TypeRef{"jobs.Job"}, Callback: Some(0)}},
 		}},
@@ -77,6 +77,22 @@ func TestRejectsInvalidRules(t *testing.T) {
 			assert.Contains(t, err.Error(), test.err)
 		})
 	}
+}
+
+func TestSharedRulesKeepIndependentModifiers(t *testing.T) {
+	declared, err := load(t, `
+		import { ingress } from "spectre";
+		import type { Args, Job, Result } from "jobs";
+		const base = ingress.event("a");
+		const paired = base.pairs("b");
+		base.payload<Args, Job>((args) => ({ identifier: args.id })).ignore();
+		paired.match<Result>();
+	`)
+	assert.NoError(t, err)
+	assert.Equal(t, []rules.Rule[script.Selector]{
+		{Selector: script.Selector{Type: "a", Translate: Some(script.Translation{From: "jobs.Args", To: "jobs.Job", Callback: 0})}, Action: rules.ActionIgnore{}},
+		{Selector: script.Selector{Type: "a", Candidate: Some("b")}, Action: rules.ActionMatch{Types: []schema.TypeRef{"jobs.Result"}}},
+	}, declared.Ingress.Rules)
 }
 
 func load(t *testing.T, source string) (script.Declarations, error) {

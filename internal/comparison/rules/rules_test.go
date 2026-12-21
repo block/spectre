@@ -76,6 +76,7 @@ func TestRejectsInvalidRules(t *testing.T) {
 		"InvalidSource":           {script: `egress.test("a").replaces("!").using(() => null);`, err: "spectre.EgressTestRule.replaces: invalid pattern"},
 		"UsingWithoutFunction":    {script: `egress.test("a").replacedBy("b").using(1 as never);`, err: "spectre.EgressTestSplit.using requires a function"},
 		"RuleWithoutAction":       {script: `egress.test("a"); egress.test("b").match();`, err: `spectre.EgressTestRule: egress.test("a") declares nothing`},
+		"OptionalMap":             {script: `egress.test("a").optional().map((payload) => payload);`, err: "optional() requires a deciding action"},
 		"OptionalWithoutAction":   {script: `egress.test("a").optional();`, err: `spectre.EgressTestRule: egress.test("a") declares nothing`},
 		"ModifierWithoutAction":   {script: `egress.test("a").tagged("x"); egress.test("b").optional();`, err: `egress.test("a"), egress.test("b") declare nothing`},
 		"ReplacementWithoutUsing": {script: `egress.test("a").replaces("b");`, err: `spectre.EgressTestRule: egress.test("a").replaces(...) declares nothing`},
@@ -120,12 +121,18 @@ func TestResolvesByFirstDecidingRule(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var resolved rules.Resolved[selector, schema.Value]
 			err := rules.Run(t.Context(), scripts, testHandle, func(callbacks rules.Callbacks) error {
-				selects := func(selector selector, _ schema.Value) bool { return selector.Pattern == test.pattern }
+				selects := func(selector selector, _ schema.Value) (bool, error) { return selector.Pattern == test.pattern, nil }
 				mapping := func(action rules.ActionMap, side model.Side, payload schema.Value) (schema.Value, error) {
 					return callbacks.Map(action.Callback, rules.SchemaCodec(), side, payload)
 				}
 				var err error
-				resolved, err = rules.Resolver[selector, schema.Value]{Selects: selects, Mapping: mapping}.Resolve(declared.Rules, model.Candidate, decode(t, `{"value":1}`))
+				execution := rules.Execution[selector, schema.Value]{Selects: selects, Map: mapping,
+					Normalise: Some(func(action rules.ActionMatch, payload schema.Value) (schema.Value, error) {
+						index, _ := action.Normalise.Get()
+						return callbacks.Normalise(index, rules.SchemaCodec(), payload)
+					}),
+				}
+				resolved, err = rules.NewPlan(declared.Rules).Execute(execution, model.Candidate, decode(t, `{"value":1}`))
 				return err
 			})
 			assert.NoError(t, err)

@@ -60,7 +60,7 @@ declare module "spectre" {
    * is paired by its RPC method's input message, or else by its exact path, query, and body as Bytes.
    */
   export interface EgressHTTPRule {
-    /** Lets reference requests here that no candidate request claims in the match window expire unquarantined. */
+    /** Lets reference requests expire unquarantined. Requires a deciding action, never map. */
     optional(): EgressHTTPRule;
     /** Decodes the reference's selected requests as R and the candidate's as C, maps each to a C request, then applies the later rules. */
     map<R, C>(mapping: Mapping<EgressRequest<R>, EgressRequest<C>>): void;

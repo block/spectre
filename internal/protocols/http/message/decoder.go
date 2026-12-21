@@ -278,16 +278,19 @@ func (d *Decoder) Responses(method, path, rawQuery string, header http.Header) R
 	if operation, streaming := d.streamingMethod(path); streaming {
 		return unsupportedResponsePlan(d, request, "streaming RPC comparison is not supported: "+operation)
 	}
-	requested, err := requestWire(header.Get("Content-Type"))
-	if err != nil {
-		requested = wireHTTPJSON
-	}
-	return newResponsePlan(d, request, selectable, requested, d.unruled(method, path, rawQuery, header))
+	return newResponsePlan(d, request, selectable, d.unruled(method, path, rawQuery, header))
 }
 
-// selectRules returns what the rules select for a response.
-func (d *Decoder) selectRules(ctx context.Context, selectable []script.Rule, request script.Request, response script.Response) (script.Selected, error) {
-	return errors.WithStack2(script.SelectRules(ctx, d.scripts, d.handle, selectable, request, response))
+// firstResponse selects the codec for the first stage before a response body is captured.
+func (d *Decoder) firstResponse(ctx context.Context, plan rules.Plan[script.IngressSelector], request script.Request, response script.Response) (Option[script.Rule], error) {
+	return errors.WithStack2(script.First(ctx, d.scripts, d.handle, plan, request, response))
+}
+
+// runIngress runs a response pipeline with one evaluator's rule functions.
+func (d *Decoder) runIngress(ctx context.Context, run func(callbacks rules.Callbacks) error) error {
+	return errors.WithStack(d.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
+		return run(d.handle.Instance(evaluator).Ingress)
+	}))
 }
 
 // bodyType returns the type that bodies decode as for a type name that a rule was called with.
@@ -304,57 +307,6 @@ func (d *Decoder) bodyType(name schema.TypeRef) (schema.Type, error) {
 	return declared, errors.WithStack(err)
 }
 
-// normaliser applies the rules' maps, then the deciding rule's normaliser, to a response with
-// status and message. Only HTTP statuses are numbers, so any other status cannot be mapped.
-func (d *Decoder) normaliser(selected script.Selected, side model.Side, status Option[string], message Option[schema.Value]) engine.Normaliser {
-	return func(ctx context.Context) (Option[string], Option[schema.Value], error) {
-		code, err := strconv.Atoi(status.Default(""))
-		if err != nil {
-			return None[string](), None[schema.Value](), errors.Errorf("%s needs an HTTP status", describe(selected))
-		}
-		payload := script.Payload{Status: Some(code), Body: message}
-		err = d.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
-			callbacks := d.handle.Instance(evaluator).Ingress
-			var err error
-			payload, err = d.applyRules(callbacks, selected, side, payload)
-			return err
-		})
-		if err != nil {
-			return None[string](), None[schema.Value](), errors.Wrapf(err, "apply %s", describe(selected))
-		}
-		normalisedStatus := None[string]()
-		if normalisedCode, present := payload.Status.Get(); present {
-			normalisedStatus = Some(strconv.Itoa(normalisedCode))
-		}
-		return normalisedStatus, payload.Body, nil
-	}
-}
-
-// applyRules runs the selected map rules, then the deciding rule's normaliser if it has one.
-func (d *Decoder) applyRules(callbacks rules.Callbacks, selected script.Selected, side model.Side, payload script.Payload) (script.Payload, error) {
-	for _, action := range selected.Maps {
-		declared, err := d.bodyType(action.Types[1])
-		if err != nil {
-			return script.Payload{}, err
-		}
-		payload, err = callbacks.Map(action.Callback, script.PayloadCodec(declared), side, payload)
-		if err != nil {
-			return script.Payload{}, errors.WithStack(err)
-		}
-	}
-	match, ok := selected.Action().(rules.ActionMatch)
-	index, normalises := match.Normalise.Get()
-	if !ok || !normalises {
-		return payload, nil
-	}
-	declared, err := d.bodyType(match.Types[0])
-	if err != nil {
-		return script.Payload{}, err
-	}
-	payload, err = callbacks.Normalise(index, script.PayloadCodec(declared), payload)
-	return payload, errors.WithStack(err)
-}
-
 // mappedStatus is a response's HTTP status, which a map rule may have removed.
 func mappedStatus(status Option[string]) (Option[int], error) {
 	text, ok := status.Get()
@@ -369,19 +321,19 @@ func mappedStatus(status Option[string]) (Option[int], error) {
 }
 
 // comparer checks the responses a compare rule pairs with the rule's function.
-func (d *Decoder) comparer(action rules.ActionCompare, selected script.Selected) engine.Comparer {
+func (d *Decoder) comparer(action rules.ActionCompare, description string) engine.Comparer {
 	return func(ctx context.Context, reference, candidate engine.Content) (bool, error) {
 		payloads := []script.Payload{}
 		for _, content := range []engine.Content{reference, candidate} {
 			code, err := mappedStatus(content.Status)
 			if err != nil {
-				return false, errors.Wrap(err, describe(selected))
+				return false, errors.Wrap(err, description)
 			}
 			payloads = append(payloads, script.Payload{Status: code, Body: content.Message})
 		}
 		index, ok := action.Callback.Get()
 		if !ok {
-			return false, errors.Errorf("%s has no compare function", describe(selected))
+			return false, errors.Errorf("%s has no compare function", description)
 		}
 		declared, err := d.bodyType(action.Types[0])
 		if err != nil {
@@ -393,16 +345,8 @@ func (d *Decoder) comparer(action rules.ActionCompare, selected script.Selected)
 			equivalent, compareErr = d.handle.Instance(evaluator).Ingress.Compare(index, script.PayloadCodec(declared), payloads[0], payloads[1])
 			return errors.WithStack(compareErr)
 		})
-		return equivalent, errors.Wrapf(err, "compare with %s", describe(selected))
+		return equivalent, errors.Wrapf(err, "compare with %s", description)
 	}
-}
-
-// describe names the rule that decides a response.
-func describe(selected script.Selected) string {
-	if rule, ok := selected.Deciding.Get(); ok {
-		return "rule " + rule.Selector.String()
-	}
-	return "the mapping rules"
 }
 
 func (d *Decoder) decompress(header http.Header, body []byte) ([]byte, error) {

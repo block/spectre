@@ -77,7 +77,7 @@ declare module "spectre" {
   /** The actions of an egress rule, which may also be optional. Self is the protocol's rule. */
   export interface EgressRule<Self, P, Mapped = P, Identity = P, Check = (reference: P, candidate: P) => boolean>
     extends Rule<P, Mapped, Identity, Check> {
-    /** Lets the candidate leave out the reference's selected traffic, which then expires without quarantine. */
+    /** Lets the candidate leave out the reference's selected traffic. Requires a deciding action, never map. */
     optional(): Self;
   }
 
@@ -157,7 +157,7 @@ declare module "spectre" {
    * is paired by its RPC method's input message, or else by its exact path, query, and body as Bytes.
    */
   export interface EgressHTTPRule {
-    /** Lets reference requests here that no candidate request claims in the match window expire unquarantined. */
+    /** Lets reference requests expire unquarantined. Requires a deciding action, never map. */
     optional(): EgressHTTPRule;
     /** Decodes the reference's selected requests as R and the candidate's as C, maps each to a C request, then applies the later rules. */
     map<R, C>(mapping: Mapping<EgressRequest<R>, EgressRequest<C>>): void;
@@ -624,7 +624,7 @@ declare module "spectre" {
   export interface EgressEventRule {
     /** Pairs them with the candidate's triggers of type, instead of the reference's own type. */
     pairs(type: string): EgressEventRule;
-    /** Lets reference triggers that no candidate trigger claims in the match window expire unquarantined. */
+    /** Lets reference triggers expire unquarantined. Requires a deciding action, never map. */
     optional(): EgressEventRule;
     /** Maps each side's payload, then applies the later rules to the result. */
     map<R extends object, C extends object>(mapping: Mapping<R, C>): void;
