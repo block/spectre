@@ -29,7 +29,7 @@ func TestDeclaresRulesInOrder(t *testing.T) {
 		egress.redis("INCR hits").ignore();
 		egress.redis("MGET").replaces("GET fee_plan:*").using((command, claims) => null);
 		egress.redis("MGET").replacedBy("GET a:*", "GET b:*").using((command, reply, offers) => {});
-		egress.redis("PING").optional();
+		egress.redis("PING").optional().match();
 	`)
 	assert.NoError(t, err)
 
@@ -44,6 +44,7 @@ func TestDeclaresRulesInOrder(t *testing.T) {
 			{Selector: "INCR hits", Action: rules.ActionIgnore{}},
 			{Selector: "MGET", Action: rules.ActionCombine{Callback: 0, Sources: []string{"GET fee_plan:*"}}},
 			{Selector: "MGET", Action: rules.ActionSplit{Callback: 1, Targets: []string{"GET a:*", "GET b:*"}}},
+			{Selector: "PING", Optional: true, Action: rules.ActionMatch{Types: none}},
 			{Selector: "GET fee_plan:*", Action: rules.ActionMatch{}},
 			{Selector: "GET a:*", Action: rules.ActionMatch{}},
 			{Selector: "GET b:*", Action: rules.ActionMatch{}},
