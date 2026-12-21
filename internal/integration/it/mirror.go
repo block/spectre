@@ -161,7 +161,7 @@ func Schema(source string) Setting {
 // MySQL gives the services a database of their own on the shared MySQL server, set up
 // by statements, which they reach through the proxy.
 func MySQL(statements ...string) Setting {
-	return withPairedSocket(newDatabase(statements))
+	return withPairedSocket(func() *Database { return newDatabase(statements) })
 }
 
 // MySQLSavedRepliesBytes sets how many bytes of reference replies the MySQL proxy saves.
@@ -173,17 +173,17 @@ func MySQLSavedRepliesBytes(size int) Setting {
 
 // Events serves the event protocol, which the test reports events to and receives runs from.
 func Events() Setting {
-	return withPairedSocket(newEventServices())
+	return withPairedSocket(newEventServices)
 }
 
 // WithStatsD relays the services' StatsD metrics, and compares them when scripts declare StatsD rules.
 func WithStatsD() Setting {
-	return withPairedSocket(newStatsD())
+	return withPairedSocket(newStatsD)
 }
 
-// withPairedSocket gives the mirror a paired socket.
-func withPairedSocket(socket pairedSocket) Setting {
-	return func(setup *setup) { setup.pairedSockets = append(setup.pairedSockets, socket) }
+// withPairedSocket gives each mirror that the setting applies to a paired socket of its own.
+func withPairedSocket[S pairedSocket](create func() S) Setting {
+	return func(setup *setup) { setup.pairedSockets = append(setup.pairedSockets, create()) }
 }
 
 // MigrationState gives the mirror a migration state, without the indentation its lines share.
