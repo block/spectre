@@ -999,22 +999,35 @@ A reference trigger outside a mirrored request or shadowed run is not compared.
 A candidate trigger outside one gets a `409`, and quarantines the candidate as
 `pairing`.
 
-Scripts declare event types by direction. `ingress.event(type)` declares a
-reference type whose runs are shadowed, and `egress.event(type)` one whose
-triggers pair. Both take the reference's type, and:
+Scripts declare event types by direction, with the same rules as other
+protocols (see [Script rules](docs/script-rules.md)). `ingress.event(type)`
+starts a rule for a reference type whose runs are shadowed, and
+`egress.event(type)` one whose triggers pair. Both take the reference's type.
+A rule can narrow what it selects first, then ends with one action. Rules
+apply in declaration order, and a type can have several.
 
-- `.pairs(candidateType)` names the candidate's type, which defaults to the same name.
-- `.match<T>()` compares both sides' payloads as `T`.
-- `.payload<From, To>(map)` maps the reference's payload into the candidate's
-  type `To`, and compares as that. For a run, the candidate receives the mapped payload.
+- `.pairs(candidateType)` names the candidate's type, which defaults to the same
+  name. The first rule of a type that names one decides, for both directions.
+- `.payload<From, To>(translate)` (ingress only) is what the candidate receives
+  of a run: the reference's payload, of type `From`, translated into type `To`.
+  Without it, the payload is delivered unchanged. The first rule of a type that
+  has one decides. It delivers work and does not compare anything.
+- `.optional()` (egress only) lets the candidate leave out a trigger of the
+  type: an unclaimed reference trigger expires without quarantine.
 
-Only `egress.event` has `.optional()`, which lets the candidate leave out a
-trigger of the type. Only `ingress.event` says how run results compare, after
-`.match` or `.payload`. `.result<T>()` compares both sides' results as `T`, and
-`.result<From, To>(map)` maps the reference's result into the candidate's type
-`To`. Without either, results compare as JSON of any shape. Only types declared
-with `ingress.event` are shadowed. A job that a service both handles and
-triggers needs both declarations, which can share a mapping function.
+The actions apply to a trigger's payload on egress, and to a run's result on
+ingress. Only types with an ingress rule are shadowed, and a rule needs an
+action to declare anything.
+
+| Action | Meaning |
+| --- | --- |
+| `.map<R, C>(mapping)` | Maps each side's payload, checked as `R` for the reference and as `C` for the candidate, to a `C`. The later rules apply to the result. |
+| `.match<T>(normalise?)` | Pairs and compares by the payload as `T`, or by what `normalise` returns for it. |
+| `.compare<T>(check)` | Pairs triggers by their type alone, or compares a run's results, then `check(reference, candidate)` says whether the candidate's payload is acceptable. A `false` quarantines the candidate as `divergent`. |
+| `.ignore()` | Never pairs the reference's triggers, and quarantines a candidate trigger of the type as `unmatched`. For a run, its results are not compared. |
+
+Traffic that no rule decides behaves as `match()` on JSON of any shape, so a
+run is delivered unchanged and its results compare unchanged.
 
 ```ts
 import { egress, ingress } from "spectre";
@@ -1028,13 +1041,20 @@ ingress
   .event("SendInvoiceWorker")
   .pairs("jobs/send-invoice")
   .payload<InvoiceArgs, InvoiceJob>(toJob)
-  .result<Sent, Delivered>((sent) => ({ delivered: sent.ok }));
+  .map<Sent, Delivered>((sent, side) => (side === "reference" ? { delivered: sent.ok } : sent));
+ingress.event("SendInvoiceWorker").match<Delivered>();
 // Enqueuing the same job.
-egress.event("SendInvoiceWorker").pairs("jobs/send-invoice").payload<InvoiceArgs, InvoiceJob>(toJob);
-// A scheduled task that both sides name alike.
-ingress.event("cron/refresh-rates").match<RateTick>();
+egress
+  .event("SendInvoiceWorker")
+  .pairs("jobs/send-invoice")
+  .map<InvoiceArgs, InvoiceJob>((args, side) => (side === "reference" ? toJob(args) : args));
+egress.event("SendInvoiceWorker").match<InvoiceJob>();
+// A scheduled task that both sides name alike, whose results are not compared.
+ingress.event("cron/refresh-rates").ignore();
 // A job that the candidate may not enqueue.
 egress.event("RecordAudit").optional().match<InvoiceJob>();
+// A job whose payloads need only agree on the invoice.
+egress.event("Receipt").compare<InvoiceJob>((reference, candidate) => reference.invoiceId === candidate.invoiceId);
 ```
 
 Event quarantines have the protocol `event`, and their route is the event type.
@@ -1335,8 +1355,8 @@ The `spectre` module provides:
 | --- | --- |
 | `ingress.http(select)` | Start a rule that decides how responses are compared. |
 | `egress.http(pattern)` | Declare a dependency endpoint, as `<METHOD> <host>/<path>`. |
-| `ingress.event(type)` | Declare a background job type whose runs are shadowed, as [Events](#events) describes. |
-| `egress.event(type)` | Declare a background job type whose triggers pair. |
+| `ingress.event(type)` | Start a rule for a background job type whose runs are shadowed, as [Events](#events) describes. |
+| `egress.event(type)` | Start a rule for a background job type whose triggers pair. |
 | `field<T, "path">(normalise)` | Normalise one field of every `T`. |
 | `message<T, N>(normalise?)` | Declare `N` as the normalised type of `T`, and normalise every `T`. |
 | `variable(name)` | Read a script variable. |

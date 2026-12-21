@@ -6,61 +6,140 @@ import (
 
 	. "github.com/alecthomas/types/optional"
 
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/event/script"
 	"github.com/block/spectre/internal/schema"
 	"github.com/block/spectre/internal/state"
 )
 
-// rules index the events that scripts declared through the event binding.
-type rules struct {
-	// handled are the ingress.event rules by reference type.
-	handled map[string]script.Handled
-	// triggered are the egress.event rules by reference type.
-	triggered map[string]script.Event
-	// compared types each trigger route's payloads, for the egress.event rules.
-	compared map[model.Route]schema.TypeRef
+// eventRules are the rules that scripts declared through the event binding.
+type eventRules struct {
+	declared script.Declarations
+	// routes are the candidate types that egress types pair under, from the first pairs of each.
+	routes map[string]string
 }
 
-func newRules(declared script.Declarations) rules {
-	r := rules{handled: map[string]script.Handled{}, triggered: map[string]script.Event{}, compared: map[model.Route]schema.TypeRef{}}
-	for _, handled := range declared.Handled {
-		r.handled[handled.Type] = handled
+func newRules(declared script.Declarations) eventRules {
+	routes := map[string]string{}
+	for _, rule := range declared.Egress.Rules {
+		if candidate, paired := rule.Selector.Candidate.Get(); paired && routes[rule.Selector.Type] == "" {
+			routes[rule.Selector.Type] = candidate
+		}
 	}
-	for _, event := range declared.Triggered {
-		r.triggered[event.Type] = event
-		r.compared[model.Route(event.Candidate)] = event.Payload.Compared
+	return eventRules{declared: declared, routes: routes}
+}
+
+// of returns the rules of a direction.
+func (r eventRules) of(direction model.Direction) []rules.Rule[script.Selector] {
+	if direction == model.Ingress {
+		return r.declared.Ingress.Rules
 	}
-	return r
+	return r.declared.Egress.Rules
 }
 
-// handledEvent is the ingress.event rule for a reference type.
-func (r rules) handledEvent(eventType string) (handled script.Handled, ok bool) {
-	handled, ok = r.handled[eventType]
-	return handled, ok
+// selects returns whether a rule selects the events of a type from a side. A run's results are
+// selected by the reference's type on both sides, and triggers by each side's own type.
+func (r eventRules) selects(chosen selection) func(selector script.Selector) bool {
+	if chosen.Direction == model.Egress && chosen.Side == model.Candidate {
+		return func(selector script.Selector) bool { return r.pairedType(selector.Type) == chosen.EventType }
+	}
+	return func(selector script.Selector) bool { return selector.Type == chosen.EventType }
 }
 
-// triggeredEvent is the egress.event rule for a reference type.
-func (r rules) triggeredEvent(eventType string) (event script.Event, ok bool) {
-	event, ok = r.triggered[eventType]
-	return event, ok
+// deciding is the first rule that selects events of a type from a side and is not a map rule, or a
+// match rule when there is none.
+func (r eventRules) deciding(chosen selection) rules.Rule[script.Selector] {
+	selects := r.selects(chosen)
+	for _, rule := range r.of(chosen.Direction) {
+		if _, maps := rule.Action.(rules.ActionMap); !maps && selects(rule.Selector) {
+			return rule
+		}
+	}
+	return rules.Rule[script.Selector]{Action: rules.ActionMatch{}}
+}
+
+// scripted reports whether a direction's rules may call a script function.
+func (r eventRules) scripted(direction model.Direction) bool {
+	declared := r.of(direction)
+	return rules.Scripted(declared) || slices.ContainsFunc(declared, func(rule rules.Rule[script.Selector]) bool {
+		return rule.Selector.Translate.Ok()
+	})
+}
+
+// shadowed reports whether a reference type has an ingress rule, so its runs are shadowed.
+func (r eventRules) shadowed(eventType string) bool {
+	return slices.ContainsFunc(r.declared.Ingress.Rules, func(rule rules.Rule[script.Selector]) bool {
+		return rule.Selector.Type == eventType
+	})
+}
+
+// delivery is the type the candidate receives a run as, and how it translates the payload. The
+// first rule of the type that names each decides it.
+func (r eventRules) delivery(eventType string) (candidate string, translation Option[script.Translation]) {
+	candidate = eventType
+	paired := false
+	for _, rule := range r.declared.Ingress.Rules {
+		if rule.Selector.Type != eventType {
+			continue
+		}
+		if named, ok := rule.Selector.Candidate.Get(); ok && !paired {
+			candidate, paired = named, true
+		}
+		if !translation.Ok() {
+			translation = rule.Selector.Translate
+		}
+	}
+	return candidate, translation
+}
+
+// ignoredResults says why a run's results are not compared, if its deciding rule ignores them.
+func (r eventRules) ignoredResults(eventType string) Option[string] {
+	if _, ignored := r.deciding(selection{Direction: model.Ingress, Side: model.Reference, EventType: eventType}).Action.(rules.ActionIgnore); ignored {
+		return Some(ignoredResult)
+	}
+	return None[string]()
+}
+
+// pairedType is the type the candidate's triggers pair with a reference type under.
+func (r eventRules) pairedType(eventType string) string {
+	if candidate, ok := r.routes[eventType]; ok {
+		return candidate
+	}
+	return eventType
 }
 
 // route is the route the reference's triggers of eventType pair under: the candidate's type.
-func (r rules) route(eventType string) model.Route {
-	if event, ok := r.triggered[eventType]; ok {
-		return model.Route(event.Candidate)
-	}
-	return model.Route(eventType)
+func (r eventRules) route(eventType string) model.Route {
+	return model.Route(r.pairedType(eventType)) //nolint:typeboundary // Routes are event types.
 }
 
-// comparedType is the type a trigger route's payloads are compared as, if the scripts declared one.
-func (r rules) comparedType(route model.Route) Option[schema.TypeRef] {
-	typeName, ok := r.compared[route]
-	if !ok {
-		return None[schema.TypeRef]()
+// types are the types that the rules name, which the schema must declare.
+func (r eventRules) types() []schema.TypeRef {
+	named := []schema.TypeRef{}
+	for _, direction := range []model.Direction{model.Ingress, model.Egress} {
+		for _, rule := range r.of(direction) {
+			named = append(named, actionTypes(rule.Action)...)
+			if translation, ok := rule.Selector.Translate.Get(); ok {
+				named = append(named, translation.From, translation.To)
+			}
+		}
 	}
-	return Some(typeName)
+	return named
+}
+
+// actionTypes are the type names that a rule's action was declared with.
+func actionTypes(action rules.Action) []schema.TypeRef {
+	switch action := action.(type) {
+	case rules.ActionMap:
+		return action.Types
+	case rules.ActionMatch:
+		return action.Types
+	case rules.ActionCompare:
+		return action.Types
+	case rules.ActionIgnore, rules.ActionCombine, rules.ActionSplit:
+	}
+	return nil
 }
 
 // stateType is an ingress[event] type that a migration state node lists.

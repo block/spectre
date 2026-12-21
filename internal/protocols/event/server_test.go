@@ -61,15 +61,25 @@ const toJob = (args: VerifySiretWorker): VerifySiretJob => ({
   legalEntityToken: args.legal_entity_token,
   merchantExists: args.merchant_exists,
 });
+const sameDay = (reference: Tick, candidate: Tick) => reference.at.slice(0, 10) === candidate.at.slice(0, 10);
 
 ingress.event("VerifySiretWorker")
   .pairs("VerifySiretJob")
   .payload<VerifySiretWorker, VerifySiretJob>(toJob)
-  .result<WorkerResult, JobResult>((result) => ({ verified: result.ok }));
+  .map<WorkerResult, JobResult>((result, side) => side === "reference" ? { verified: result.ok } : result);
+ingress.event("VerifySiretWorker").match<JobResult>();
 ingress.event("RefreshRates").match<Tick>();
+ingress.event("CompareRates").compare<Tick>(sameDay);
+ingress.event("IgnoredRates").ignore();
 
-egress.event("VerifySiretWorker").pairs("VerifySiretJob").payload<VerifySiretWorker, VerifySiretJob>(toJob);
+egress.event("VerifySiretWorker")
+  .pairs("VerifySiretJob")
+  .map<VerifySiretWorker, VerifySiretJob>((payload, side) => side === "reference" ? toJob(payload) : payload);
+egress.event("VerifySiretWorker").match<VerifySiretJob>();
 egress.event("RecordAudit").optional().match<Tick>();
+egress.event("CompareAudit").compare<Tick>(sameDay);
+egress.event("IgnoredAudit").ignore();
+egress.event("DayAudit").match<Tick>((payload) => ({ at: payload.at.slice(0, 10) }));
 `
 
 const (
@@ -277,7 +287,10 @@ func (m *mirror) quarantine(t *testing.T) model.Quarantine {
 		if quarantine, ok := m.ingressCandidates.QuarantineStatus().Get(); ok {
 			return quarantine
 		}
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-time.After(10 * time.Millisecond):
+		case <-t.Context().Done():
+		}
 	}
 	t.Fatal("candidate was never quarantined")
 	return model.Quarantine{}
@@ -286,6 +299,17 @@ func (m *mirror) quarantine(t *testing.T) model.Quarantine {
 func (m *mirror) assertNotQuarantined(t *testing.T) {
 	t.Helper()
 	assert.False(t, m.ingressCandidates.QuarantineStatus().Ok())
+}
+
+// assertStaysUnquarantined waits out the match window and the comparisons that follow it, which
+// is the only way to observe that nothing quarantines the candidate.
+func (m *mirror) assertStaysUnquarantined(t *testing.T) {
+	t.Helper()
+	select {
+	case <-time.After(400 * time.Millisecond):
+	case <-t.Context().Done():
+	}
+	m.assertNotQuarantined(t)
 }
 
 // assertJSON compares JSON by value, because encoding sorts object keys.
@@ -394,8 +418,48 @@ func TestRunResultsCompare(t *testing.T) {
 				assert.Equal(t, expected, m.quarantine(t).Reason, assert.Exclude[string]())
 				return
 			}
-			time.Sleep(400 * time.Millisecond)
-			m.assertNotQuarantined(t)
+			m.assertStaysUnquarantined(t)
+		})
+	}
+}
+
+func TestRunResultsOfOtherRules(t *testing.T) {
+	tests := []struct {
+		name      string
+		eventType string
+		payload   string
+		reference string
+		candidate string
+		expected  Option[model.QuarantineReason]
+	}{
+		{
+			name: "CompareAcceptsResults", eventType: "CompareRates", payload: tick,
+			reference: `{"at":"2026-11-24T01:00:00Z"}`, candidate: `{"at":"2026-11-24T05:00:00Z"}`,
+		},
+		{
+			name: "CompareRejectsResults", eventType: "CompareRates", payload: tick,
+			reference: `{"at":"2026-11-24T01:00:00Z"}`, candidate: `{"at":"2026-11-25T01:00:00Z"}`,
+			expected: Some(model.QuarantineReason{
+				Kind:    model.QuarantineDivergent,
+				Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: script.Protocol, Route: "CompareRates"}),
+			}),
+		},
+		{name: "IgnoreDoesNotCompareResults", eventType: "IgnoredRates", payload: tick, reference: `{"ok":true}`, candidate: `{"ok":false}`},
+		{name: "UndecidedResultsCompareAsMatch", eventType: "RefreshRates", payload: tick, reference: tick, candidate: tick},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			m := newMirror(t, None[[]state.KindNode](), runTimeout)
+			runs := m.receive(t)
+			id := m.handle(t, test.eventType, test.payload)
+			assert.Equal(t, test.eventType, next(t, runs).Type)
+			assert.Equal(t, http.StatusNoContent, result(t, m.reference, id, test.reference))
+			assert.Equal(t, http.StatusNoContent, result(t, m.candidate, id, test.candidate))
+			if expected, ok := test.expected.Get(); ok {
+				assert.Equal(t, expected, m.quarantine(t).Reason, assert.Exclude[string]())
+				return
+			}
+			m.assertStaysUnquarantined(t)
 		})
 	}
 }
@@ -432,7 +496,7 @@ func TestRunExpires(t *testing.T) {
 		id := m.handle(t, "RefreshRates", tick)
 		next(t, runs)
 		assert.Equal(t, http.StatusNoContent, result(t, m.candidate, id, `{}`))
-		time.Sleep(400 * time.Millisecond)
+		m.assertStaysUnquarantined(t)
 		assert.Equal(t, http.StatusNotFound, result(t, m.reference, id, `{}`))
 		m.assertNotQuarantined(t)
 	})
@@ -493,6 +557,61 @@ func TestTriggers(t *testing.T) {
 			}),
 		},
 		{
+			name: "CompareAcceptsPayloadsTheFunctionAccepts",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "CompareAudit", `{"at":"2026-11-24T01:00:00Z"}`, id))
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.candidate, "CompareAudit", `{"at":"2026-11-24T05:00:00Z"}`, id))
+			},
+		},
+		{
+			name: "CompareRejectsPayloadsTheFunctionRejects",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "CompareAudit", `{"at":"2026-11-24T01:00:00Z"}`, id))
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.candidate, "CompareAudit", `{"at":"2026-11-25T01:00:00Z"}`, id))
+			},
+			expected: Some(model.QuarantineReason{
+				Kind:    model.QuarantineDivergent,
+				Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: script.Protocol, Route: "CompareAudit"}),
+			}),
+		},
+		{
+			name: "NormalisedPayloadsPairByWhatNormaliseReturns",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "DayAudit", `{"at":"2026-11-24T01:00:00Z"}`, id))
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.candidate, "DayAudit", `{"at":"2026-11-24T05:00:00Z"}`, id))
+			},
+		},
+		{
+			name: "UndeclaredTypesPairByPayload",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "SendEmail", `{"to":"a"}`, id))
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.candidate, "SendEmail", `{"to":"a"}`, id))
+			},
+		},
+		{
+			name: "IgnoredReferenceTriggerIsNotPaired",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "IgnoredAudit", tick, id))
+			},
+		},
+		{
+			name: "IgnoredCandidateTriggerQuarantines",
+			trigger: func(t *testing.T, m *mirror, id Option[engine.RequestID]) {
+				t.Helper()
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "IgnoredAudit", tick, id))
+				assert.Equal(t, http.StatusNoContent, m.trigger(t, m.candidate, "IgnoredAudit", tick, id))
+			},
+			expected: Some(model.QuarantineReason{
+				Kind:    model.QuarantineUnmatched,
+				Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: script.Protocol, Route: "IgnoredAudit"}),
+			}),
+		},
+		{
 			name: "CandidateTriggerOutsideRequest",
 			trigger: func(t *testing.T, m *mirror, _ Option[engine.RequestID]) {
 				t.Helper()
@@ -515,8 +634,7 @@ func TestTriggers(t *testing.T) {
 				assert.Equal(t, expected, m.quarantine(t).Reason, assert.Exclude[string]())
 				return
 			}
-			time.Sleep(400 * time.Millisecond)
-			m.assertNotQuarantined(t)
+			m.assertStaysUnquarantined(t)
 		})
 	}
 }
