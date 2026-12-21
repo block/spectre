@@ -129,7 +129,7 @@ func (s *session) Reference(ctx context.Context, command normaliser.Command, rep
 		return normaliser.Offer{Ignored: true}, nil
 	}
 	if split, splits := resolved.Action().(rules.ActionSplit); splits {
-		return s.normaliser.split(ctx, resolved, split, reply)
+		return s.normaliser.split(ctx, resolved, split.Callback, reply)
 	}
 	route, key, exact := resolved.pairing()
 	if exact {
@@ -180,7 +180,7 @@ func (s *session) Candidate(ctx context.Context, command normaliser.Command, cla
 		return nil, normaliser.UnmatchedError{Route: normaliser.CommandRoute(statement.Query), Reason: "the reference's statement is ignored, so none answers it"}
 	}
 	if combine, combines := resolved.Action().(rules.ActionCombine); combines {
-		return s.normaliser.combine(ctx, statement, combine, claim)
+		return s.normaliser.combine(ctx, statement, combine.Callback, claim)
 	}
 	route, key, exact := resolved.pairing()
 	if exact {
@@ -265,8 +265,8 @@ func (n *Normaliser) check(ctx context.Context, action rules.ActionCompare, rout
 }
 
 // split offers the replies that a script splits a reference statement's reply into.
-func (n *Normaliser) split(ctx context.Context, resolved resolution, action rules.ActionSplit, reply normaliser.Reply) (normaliser.Offer, error) {
-	replaced := n.replacements[action.Callback]
+func (n *Normaliser) split(ctx context.Context, resolved resolution, callback int, reply normaliser.Reply) (normaliser.Offer, error) {
+	replaced := n.replacements[callback]
 	statement := resolved.Payload
 	rows, ok := reply.(normaliser.Rows)
 	if !ok {
@@ -301,7 +301,7 @@ func (n *Normaliser) split(ctx context.Context, resolved resolution, action rule
 		})
 	}
 	err = rules.Run(ctx, n.scripts, n.handle, func(callbacks rules.Callbacks) error {
-		return errors.WithStack(callbacks.Split(action.Callback, statementCodec(n.parser, statement), rowsCodec(), statement, labelled, offers))
+		return errors.WithStack(callbacks.Split(callback, statementCodec(n.parser, statement), rowsCodec(), statement, labelled, offers))
 	})
 	if err != nil {
 		return normaliser.Offer{}, failed(statement.Query, err)
@@ -325,9 +325,9 @@ func readOffer(arguments []sobek.Value) ([]normaliser.Value, []Row, error) {
 
 // combine answers a candidate statement with the rows a script builds from the reference
 // replies it claims. A claimed reply without rows answers the statement as it is.
-func (n *Normaliser) combine(ctx context.Context, statement normaliser.Statement, action rules.ActionCombine, claim normaliser.Claim,
+func (n *Normaliser) combine(ctx context.Context, statement normaliser.Statement, callback int, claim normaliser.Claim,
 ) (normaliser.Reply, error) { //nolint:ireturn // Replies are the contract's sum type.
-	replaced := n.replacements[action.Callback]
+	replaced := n.replacements[callback]
 	columns := []normaliser.Column{}
 	claims := make([]rules.Claim, 0, len(replaced.others()))
 	for _, source := range replaced.others() {
@@ -352,7 +352,7 @@ func (n *Normaliser) combine(ctx context.Context, statement normaliser.Statement
 	var rows []Row
 	err := rules.Run(ctx, n.scripts, n.handle, func(callbacks rules.Callbacks) error {
 		var combineErr error
-		rows, combineErr = callbacks.Combine(action.Callback, statementCodec(n.parser, statement), rowsCodec(), statement, claims)
+		rows, combineErr = callbacks.Combine(callback, statementCodec(n.parser, statement), rowsCodec(), statement, claims)
 		return errors.WithStack(combineErr)
 	})
 	if rowless, ok := errors.AsType[rowlessError](err); ok {
