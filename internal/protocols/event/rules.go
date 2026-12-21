@@ -59,11 +59,13 @@ func (r eventRules) deciding(chosen selection) rules.Rule[script.Selector] {
 	return rules.Rule[script.Selector]{Action: rules.ActionMatch{}}
 }
 
-// scripted reports whether a direction's rules may call a script function.
+// scripted reports whether a direction's rules may call a script function: to resolve events, to
+// translate a payload, or to compare.
 func (r eventRules) scripted(direction model.Direction) bool {
 	declared := r.of(direction)
 	return rules.Scripted(declared) || slices.ContainsFunc(declared, func(rule rules.Rule[script.Selector]) bool {
-		return rule.Selector.Translate.Ok()
+		compare, compares := rule.Action.(rules.ActionCompare)
+		return rule.Selector.Translate.Ok() || (compares && compare.Callback.Ok())
 	})
 }
 

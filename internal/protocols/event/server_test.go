@@ -101,9 +101,14 @@ type mirror struct {
 
 func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Duration) *mirror {
 	t.Helper()
+	return newMirrorWith(t, proactScript, nodes, runTimeout)
+}
+
+func newMirrorWith(t *testing.T, source string, nodes Option[[]state.KindNode], runTimeout time.Duration) *mirror {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	scripts, schemaDir := t.TempDir(), t.TempDir()
-	assert.NoError(t, os.WriteFile(filepath.Join(scripts, "events.ts"), []byte(proactScript), 0o600))
+	assert.NoError(t, os.WriteFile(filepath.Join(scripts, "events.ts"), []byte(source), 0o600))
 	assert.NoError(t, os.WriteFile(filepath.Join(schemaDir, "proact.d.ts"), []byte(proactSchema), 0o600))
 	config := engine.NewConfig()
 	config.Comparison.ScriptsDir = scripts
@@ -484,6 +489,28 @@ func TestRunResultsOfOtherRules(t *testing.T) {
 			m.assertCompared(t, test.eventType)
 		})
 	}
+}
+
+// compareScript declares only compare rules, which call script functions that nothing else needs.
+const compareScript = `import { egress, ingress } from "spectre";
+import type { Tick } from "proact";
+
+const sameDay = (reference: Tick, candidate: Tick) => reference.at.slice(0, 10) === candidate.at.slice(0, 10);
+ingress.event("CompareRates").compare<Tick>(sameDay);
+egress.event("CompareAudit").compare<Tick>(sameDay);
+`
+
+func TestCompareRulesRunTheirFunctionsAlone(t *testing.T) {
+	m := newMirrorWith(t, compareScript, None[[]state.KindNode](), runTimeout)
+	runs := m.receive(t)
+	id := m.handle(t, "CompareRates", tick)
+	next(t, runs)
+	assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, "CompareAudit", `{"at":"2026-11-24T01:00:00Z"}`, Some(id)))
+	assert.Equal(t, http.StatusNoContent, m.trigger(t, m.candidate, "CompareAudit", `{"at":"2026-11-24T05:00:00Z"}`, Some(id)))
+	assert.Equal(t, http.StatusNoContent, result(t, m.reference, id, `{"at":"2026-11-24T01:00:00Z"}`))
+	assert.Equal(t, http.StatusNoContent, result(t, m.candidate, id, `{"at":"2026-11-24T05:00:00Z"}`))
+	m.assertCompared(t, "CompareRates")
+	m.assertTriggersSettled(t, id)
 }
 
 func TestRunResultIsRejected(t *testing.T) {

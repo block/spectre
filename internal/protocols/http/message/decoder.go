@@ -355,16 +355,29 @@ func (d *Decoder) applyRules(callbacks rules.Callbacks, selected script.Selected
 	return payload, errors.WithStack(err)
 }
 
+// mappedStatus is a response's HTTP status, which a map rule may have removed.
+func mappedStatus(status Option[string]) (Option[int], error) {
+	text, ok := status.Get()
+	if !ok {
+		return None[int](), nil
+	}
+	code, err := strconv.Atoi(text)
+	if err != nil {
+		return None[int](), errors.Errorf("status %q is not an HTTP status", text)
+	}
+	return Some(code), nil
+}
+
 // comparer checks the responses a compare rule pairs with the rule's function.
 func (d *Decoder) comparer(action rules.ActionCompare, selected script.Selected) engine.Comparer {
 	return func(ctx context.Context, reference, candidate engine.Content) (bool, error) {
 		payloads := []script.Payload{}
 		for _, content := range []engine.Content{reference, candidate} {
-			code, err := strconv.Atoi(content.Status.Default(""))
+			code, err := mappedStatus(content.Status)
 			if err != nil {
-				return false, errors.Errorf("%s needs an HTTP status", describe(selected))
+				return false, errors.Wrap(err, describe(selected))
 			}
-			payloads = append(payloads, script.Payload{Status: Some(code), Body: content.Message})
+			payloads = append(payloads, script.Payload{Status: code, Body: content.Message})
 		}
 		index, ok := action.Callback.Get()
 		if !ok {

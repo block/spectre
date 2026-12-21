@@ -599,6 +599,27 @@ func TestCompareRulesCheckBothResponses(t *testing.T) {
 	}
 }
 
+func TestCompareRulesCheckMappedResponsesWithoutStatus(t *testing.T) {
+	decoder := newDecoder(t, `
+		spectre.ingress.http("GET /checked").map<spectre.Text, spectre.Text>(({ body }) => ({ body }));
+		spectre.ingress.http("GET /checked").compare<spectre.Text>((reference, candidate) => reference.status === undefined && reference.body === candidate.body);
+	`)
+	plan := decoder.Responses(http.MethodGet, "/checked", "", http.Header{})
+	normalised := func(side model.Side, status int) engine.Content {
+		content := plan.Decode(t.Context(), side, httpResponse(status, "text/plain", "same"))
+		var err error
+		content.Status, content.Message, err = content.Normalise.MustGet()(t.Context())
+		assert.NoError(t, err)
+		return content
+	}
+	reference, candidate := normalised(model.Reference, http.StatusOK), normalised(model.Candidate, http.StatusCreated)
+
+	equal, err := reference.Compare.MustGet()(t.Context(), reference, candidate)
+
+	assert.NoError(t, err)
+	assert.True(t, equal)
+}
+
 func TestRulesWithoutNormalisersLeaveResponses(t *testing.T) {
 	decoder := newDecoder(t, `spectre.ingress.http("GET /plain").match<spectre.Text>();`)
 
