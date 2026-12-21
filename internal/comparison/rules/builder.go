@@ -49,11 +49,12 @@ type Builder[S, T any] struct {
 	declared  Declared[S, T]
 	implied   []Rule[S]
 	functions *functions
+	optionals map[*sobek.Object]bool
 }
 
 // NewBuilder returns a builder of a protocol's rules in a scope's runtime.
 func NewBuilder[S, T any](scope *javascript.Scope, options Options[S, T]) *Builder[S, T] {
-	return &Builder[S, T]{scope: scope, runtime: scope.Runtime(), options: options, functions: newFunctions(scope)}
+	return &Builder[S, T]{scope: scope, runtime: scope.Runtime(), options: options, functions: newFunctions(scope), optionals: map[*sobek.Object]bool{}}
 }
 
 // Scope returns the scope that the builder defines its objects in.
@@ -82,8 +83,15 @@ func (b *Builder[S, T]) Rule(selector S) *sobek.Object {
 	return b.rule(selector, false)
 }
 
+// Narrowed returns the rule object for selector that is optional when rule is, so a modifier that
+// narrows the selector keeps what came before it.
+func (b *Builder[S, T]) Narrowed(rule *sobek.Object, selector S) *sobek.Object {
+	return b.rule(selector, b.optionals[rule])
+}
+
 func (b *Builder[S, T]) rule(selector S, optional bool) *sobek.Object {
 	object := b.runtime.NewObject()
+	b.optionals[object] = optional
 	declare := func(action Action) sobek.Value {
 		b.declared.Rules = append(b.declared.Rules, Rule[S]{Selector: selector, Optional: optional, Action: action})
 		return sobek.Undefined()

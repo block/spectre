@@ -34,6 +34,8 @@ func TestDeclaresRulesInOrder(t *testing.T) {
 		egress.test("a").tagged("x").map((payload) => payload);
 		egress.test("b").optional().match((payload) => payload);
 		egress.test("c").match();
+		egress.test("m").optional().tagged("x").match();
+		egress.test("n").tagged("y").optional().tagged("z").match();
 		egress.test("d").compare((reference, candidate) => true);
 		egress.test("e").compare({ slack: 3 });
 		egress.test("f").ignore();
@@ -47,6 +49,8 @@ func TestDeclaresRulesInOrder(t *testing.T) {
 			{Selector: selector{Pattern: "a", Tag: "x"}, Action: rules.ActionMap{Types: []schema.TypeRef{}, Callback: 0}},
 			{Selector: selector{Pattern: "b"}, Optional: true, Action: rules.ActionMatch{Types: []schema.TypeRef{}, Normalise: Some(0)}},
 			{Selector: selector{Pattern: "c"}, Action: match},
+			{Selector: selector{Pattern: "m", Tag: "x"}, Optional: true, Action: match},
+			{Selector: selector{Pattern: "n", Tag: "z"}, Optional: true, Action: match},
 			{Selector: selector{Pattern: "d"}, Action: rules.ActionCompare{Types: []schema.TypeRef{}, Callback: Some(0)}},
 			{Selector: selector{Pattern: "e"}, Action: rules.ActionCompare{Types: []schema.TypeRef{}, Tolerance: Some(0)}},
 			{Selector: selector{Pattern: "f"}, Action: rules.ActionIgnore{}},
@@ -190,7 +194,7 @@ var testBinding, testHandle = javascript.NewBinding(
 			Modifiers: Some(func(builder *rules.Builder[selector, int], object *sobek.Object, current selector) {
 				builder.Method(object, "EgressTestRule", "tagged", func(call sobek.FunctionCall) sobek.Value {
 					current.Tag = call.Argument(0).String()
-					return builder.Rule(current)
+					return builder.Narrowed(object, current)
 				})
 			}),
 		})
