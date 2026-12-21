@@ -18,7 +18,6 @@ import (
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/netaddr"
 	"github.com/block/spectre/internal/protocols"
-	"github.com/block/spectre/internal/schema"
 	"github.com/block/spectre/internal/server/client"
 	"github.com/block/spectre/internal/server/reporter"
 	"github.com/block/spectre/internal/state"
@@ -258,16 +257,15 @@ func (m *Mirror) runtime(built *shared, protocol model.Protocol) protocols.Runti
 // the node quarantiner, which names the migration state node that owns each route.
 func (m *Mirror) ingressSide(built *shared, protocol model.Protocol) protocols.Side {
 	return protocols.Side{
-		Reference:      built.Engine.IngressReference(protocol),
-		Candidate:      built.Engine.IngressCandidate(protocol),
-		Bypassed:       built.Engine.Bypassed(model.Ingress, protocol),
-		Candidates:     built.IngressCandidates,
-		Quarantiner:    built.IngressQuarantiner,
-		Quarantines:    built.IngressCandidates,
-		Health:         health.New(http.NotFoundHandler()),
-		Nodes:          m.nodes(model.Ingress, protocol),
-		Spools:         built.Spools,
-		SourceResponse: func(model.Route) Option[schema.TypeRef] { return None[schema.TypeRef]() },
+		Reference:   built.Engine.IngressReference(protocol),
+		Candidate:   built.Engine.IngressCandidate(protocol),
+		Bypassed:    built.Engine.Bypassed(model.Ingress, protocol),
+		Candidates:  built.IngressCandidates,
+		Quarantiner: built.IngressQuarantiner,
+		Quarantines: built.IngressCandidates,
+		Health:      health.New(http.NotFoundHandler()),
+		Nodes:       m.nodes(model.Ingress, protocol),
+		Spools:      built.Spools,
 	}
 }
 
@@ -284,9 +282,6 @@ func (m *Mirror) egressSide(built *shared, protocol model.Protocol) protocols.Si
 		Health:      health.New(http.NotFoundHandler()),
 		Nodes:       m.nodes(model.Egress, protocol),
 		Spools:      built.Spools,
-		SourceResponse: func(route model.Route) Option[schema.TypeRef] {
-			return comparison.EgressSourceResponse(protocol, route)
-		},
 	}
 }
 

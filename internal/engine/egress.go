@@ -12,14 +12,13 @@ import (
 	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/comparison"
-	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/future"
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/schema"
 )
 
-// endpoint identifies an egress endpoint by its declared pattern across protocols.
+// endpoint identifies an egress route across protocols.
 type endpoint struct {
 	protocol model.Protocol
 	pattern  string
@@ -38,12 +37,6 @@ type egressQueue struct {
 	scripts    *comparison.Scripts
 	window     time.Duration
 	quarantine Quarantiner
-	// replacements answers candidate requests to an endpoint from the source it replaces,
-	// and sourceResponses types the reference responses replacements read.
-	replacements    map[endpoint]javascript.Replacement
-	sourceResponses map[endpoint]schema.TypeRef
-	// optional holds the endpoints whose reference requests the candidate may leave out.
-	optional map[endpoint]bool
 	// mu guards every map. A key never has unused references and waiting
 	// candidates at the same time, because add hands over to a waiter first.
 	mu sync.Mutex
@@ -59,53 +52,22 @@ type egressQueue struct {
 	// deciding holds candidates that may diff against a near reference, from when they wait until
 	// they are answered or refused, so no reference they may decide about is left out first.
 	deciding map[*egressWaiter]struct{}
-	// sources keeps source references for the window, whether or not a candidate claims them.
-	sources map[egressKey][]*egressExchange
-	// replacing holds waiters that also accept a source reference, by source key. add hands each
-	// one reference and removes it from both maps under mu, so a match is never decided late.
-	replacing map[egressKey][]*egressWaiter
 	// unmirrored names the requests whose calls pass through unpaired.
 	unmirrored *unmirroredRequests
 }
 
 func newEgressQueue(scripts *comparison.Scripts, window time.Duration, quarantine Quarantiner, unmirrored *unmirroredRequests) *egressQueue {
-	replacements := map[endpoint]javascript.Replacement{}
-	sourceResponses := map[endpoint]schema.TypeRef{}
-	for _, replacement := range scripts.Replacements() {
-		replacements[endpoint{replacement.Protocol(), replacement.Pattern()}] = replacement
-		sourceResponses[endpoint{replacement.Protocol(), replacement.Source()}] = replacement.SourceResponse()
-	}
-	optional := map[endpoint]bool{}
-	for _, declared := range scripts.Endpoints() {
-		if declared.Direction() == model.Egress && declared.Optional() {
-			optional[endpoint{declared.Protocol(), declared.Pattern()}] = true
-		}
-	}
 	return &egressQueue{
-		scripts:         scripts,
-		window:          window,
-		quarantine:      quarantine,
-		replacements:    replacements,
-		sourceResponses: sourceResponses,
-		optional:        optional,
-		exchanges:       map[Exchange]*egressExchange{},
-		unused:          map[egressKey][]*egressExchange{},
-		waiting:         map[egressKey][]*egressWaiter{},
-		deciding:        map[*egressWaiter]struct{}{},
-		sources:         map[egressKey][]*egressExchange{},
-		replacing:       map[egressKey][]*egressWaiter{},
-		idle:            closedChannel(),
-		unmirrored:      unmirrored,
+		scripts:    scripts,
+		window:     window,
+		quarantine: quarantine,
+		exchanges:  map[Exchange]*egressExchange{},
+		unused:     map[egressKey][]*egressExchange{},
+		waiting:    map[egressKey][]*egressWaiter{},
+		deciding:   map[*egressWaiter]struct{}{},
+		idle:       closedChannel(),
+		unmirrored: unmirrored,
 	}
-}
-
-// sourceResponse returns the type a replacement reads an endpoint's reference responses as, if any does.
-func (q *egressQueue) sourceResponse(protocol model.Protocol, route model.Route) Option[schema.TypeRef] {
-	typeName, ok := q.sourceResponses[endpoint{protocol, string(route)}]
-	if !ok {
-		return None[schema.TypeRef]()
-	}
-	return Some(typeName)
 }
 
 func closedChannel() chan struct{} {
@@ -175,9 +137,7 @@ func (q *egressQueue) forward(ctx context.Context, requestID Option[RequestID], 
 	exchange := newExchange()
 	q.mu.Lock()
 	q.arrivals++
-	declared := endpoint{protocol, string(route)}
-	_, source := q.sourceResponses[declared]
-	pending := newEgressExchange(q.arrivals, protocol, route, source, q.optional[declared] || OptionalRequest(ctx))
+	pending := newEgressExchange(q.arrivals, protocol, route, OptionalRequest(ctx))
 	q.exchanges[exchange] = pending
 	q.startHashing()
 	q.mu.Unlock()
@@ -187,7 +147,6 @@ func (q *egressQueue) forward(ctx context.Context, requestID Option[RequestID], 
 		hash, normalised, err := q.hash(background, protocol, route, model.Reference, request)
 		if err != nil {
 			pending.abandon()
-			pending.forget()
 			q.quarantine.Quarantine(background, egressReason(model.QuarantineUnable, protocol, route, errors.Wrap(err, "identify reference request")))
 			return
 		}
@@ -201,7 +160,7 @@ func (q *egressQueue) forward(ctx context.Context, requestID Option[RequestID], 
 // match, such as one for an ingress request that was never mirrored. Its response is released on arrival.
 func (q *egressQueue) passThrough(ctx context.Context, protocol model.Protocol, route model.Route) Decision {
 	exchange := newExchange()
-	pending := newEgressExchange(0, protocol, route, false, false)
+	pending := newEgressExchange(0, protocol, route, false)
 	pending.abandon()
 	q.mu.Lock()
 	q.exchanges[exchange] = pending
@@ -220,9 +179,6 @@ func (q *egressQueue) intercept(ctx context.Context, requestID Option[RequestID]
 	if !mirrored {
 		err := errors.New("candidate request carries no SPECTRE request ID")
 		return nil, q.refuse(ctx, model.QuarantinePairing, protocol, route, err)
-	}
-	if replacement, replaces := q.replacements[endpoint{protocol, string(route)}]; replaces {
-		return q.answer(ctx, id, protocol, route, replacement, request)
 	}
 	raw, err := q.match(ctx, id, protocol, route, request)
 	if err != nil {
@@ -304,79 +260,6 @@ func (q *egressQueue) refuse(ctx context.Context, kind model.QuarantineKind, pro
 	return err
 }
 
-// answer answers a candidate request to a replacing endpoint with an equivalent reference
-// request to the endpoint, or else with a response translated from a source reference.
-func (q *egressQueue) answer(ctx context.Context, requestID RequestID, protocol model.Protocol, route model.Route,
-	replacement javascript.Replacement, request func(ctx context.Context) (schema.Value, error),
-) (Decision, error) {
-	decision, kind, err := q.respond(ctx, requestID, protocol, route, replacement, request)
-	if err != nil {
-		return nil, q.refuse(ctx, kind, protocol, route, err)
-	}
-	if _, intercepted := decision.(DecisionIntercept); intercepted {
-		logger.FromContext(ctx).InfoContext(ctx, "Candidate request matched a reference request",
-			"event", logger.EventCorrelation, "protocol", protocol, "route", route)
-		return decision, nil
-	}
-	logger.FromContext(ctx).InfoContext(ctx, "Candidate request was answered from a reference response",
-		"event", logger.EventCorrelation, "protocol", protocol, "route", route, "source", replacement.Source())
-	return decision, nil
-}
-
-// respond returns the decision for a candidate request to a replacing endpoint, or why there is none.
-func (q *egressQueue) respond(ctx context.Context, requestID RequestID, protocol model.Protocol, route model.Route,
-	replacement javascript.Replacement, request func(ctx context.Context) (schema.Value, error),
-) (Decision, model.QuarantineKind, error) {
-	arrival := q.arrive()
-	hash, value, err := q.identify(ctx, protocol, route, request)
-	if err != nil {
-		return nil, model.QuarantineUnable, err
-	}
-	sourceRequest, err := q.scripts.ReplaceRequest(ctx, replacement, value)
-	if err != nil {
-		return nil, model.QuarantineUnable, errors.Wrap(err, "map candidate request to a source request")
-	}
-	sourceHash, err := q.scripts.Hash(ctx, string(protocol)+" "+replacement.Source(), model.Candidate, sourceRequest)
-	if err != nil {
-		return nil, model.QuarantineUnable, errors.Wrap(err, "identify source request")
-	}
-	delivery, err := q.pick(ctx, arrival, egressKey{request: requestID, hash: hash}, egressKey{request: requestID, hash: sourceHash})
-	if err != nil {
-		return nil, model.QuarantineUnmatched, err
-	}
-	if delivery.direct {
-		raw, err := delivery.pending.wait(ctx)
-		if err != nil {
-			return nil, model.QuarantineUnable, err
-		}
-		return DecisionIntercept{Raw: raw}, "", nil
-	}
-	reference, err := delivery.pending.decoded(ctx)
-	if err != nil {
-		return nil, model.QuarantineUnable, err
-	}
-	answer, err := q.scripts.ReplaceResponse(ctx, replacement, value, reference)
-	if err != nil {
-		return nil, model.QuarantineUnable, errors.Wrap(err, "translate response")
-	}
-	return DecisionAnswer{Message: answer}, "", nil
-}
-
-// identify hashes a candidate request to a replacing endpoint, and returns it to translate.
-func (q *egressQueue) identify(ctx context.Context, protocol model.Protocol, route model.Route,
-	request func(ctx context.Context) (schema.Value, error),
-) (comparison.Hash, schema.Value, error) {
-	message, err := request(ctx)
-	if err != nil {
-		return comparison.Hash{}, nil, errors.Wrap(err, "identify candidate request")
-	}
-	hash, err := q.scripts.Hash(ctx, string(protocol)+" "+string(route), model.Candidate, message)
-	if err != nil {
-		return comparison.Hash{}, nil, errors.Wrap(err, "identify candidate request")
-	}
-	return hash, message, nil
-}
-
 func egressReason(kind model.QuarantineKind, protocol model.Protocol, route model.Route, err error) model.QuarantineReason {
 	reason := model.QuarantineReason{
 		Kind:    kind,
@@ -439,68 +322,14 @@ func (q *egressQueue) take(ctx context.Context, exchange Exchange) (*egressExcha
 func (q *egressQueue) add(ctx context.Context, key egressKey, pending *egressExchange) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if pending.isSource() {
-		// Every replacing waiter receives a source reference, and later ones find it for the window.
-		replacing := slices.Clone(q.replacing[key])
-		for _, waiter := range replacing {
-			q.unregister(waiter)
-			waiter.deliver(egressDelivery{pending: pending})
-		}
-		if len(replacing) > 0 {
-			pending.markMatched()
-		}
-		q.sources[key] = insertByArrival(q.sources[key], pending)
-		time.AfterFunc(q.window, func() { q.forget(key, pending) })
-	}
 	if waiters := q.waiting[key]; len(waiters) > 0 {
 		waiter := waiters[0]
 		q.unregister(waiter)
-		waiter.deliver(egressDelivery{pending: pending, direct: true})
+		waiter.deliver(egressDelivery{pending: pending})
 		return
 	}
 	q.unused[key] = insertByArrival(q.unused[key], pending)
 	pending.expireAfter(q.window, func() { q.expire(ctx, key, pending) })
-}
-
-// forget stops offering a source reference to replacing requests.
-func (q *egressQueue) forget(key egressKey, pending *egressExchange) {
-	pending.forget()
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	sources := q.sources[key]
-	if index := slices.Index(sources, pending); index >= 0 {
-		sources = slices.Delete(sources, index, index+1)
-	}
-	if len(sources) == 0 {
-		delete(q.sources, key)
-		return
-	}
-	q.sources[key] = sources
-}
-
-// pick waits up to the window for the earliest unused reference with key, which it claims and
-// reports as direct, or else the earliest source reference with sourceKey, which it never claims.
-func (q *egressQueue) pick(ctx context.Context, arrival uint64, key, sourceKey egressKey) (egressDelivery, error) {
-	q.mu.Lock()
-	if unused := q.unused[key]; len(unused) > 0 {
-		q.setUnused(key, unused[1:])
-		unused[0].stopExpiry()
-		q.mu.Unlock()
-		return egressDelivery{pending: unused[0], direct: true}, nil
-	}
-	if sources := q.sources[sourceKey]; len(sources) > 0 {
-		// forget edits the slice in place, so read it before unlocking.
-		source := sources[0]
-		source.markMatched()
-		q.mu.Unlock()
-		return egressDelivery{pending: source}, nil
-	}
-	// A replacing request never diffs against a near match, because it may pair with either endpoint.
-	waiter := newEgressWaiter(arrival, key, Some(sourceKey), None[endpoint]())
-	q.waiting[key] = insertByArrival(q.waiting[key], waiter)
-	q.replacing[sourceKey] = append(q.replacing[sourceKey], waiter)
-	q.mu.Unlock()
-	return q.await(ctx, waiter, "no matching reference or source reference request")
 }
 
 // claim takes the earliest unused reference for key, waiting up to the window for one to arrive. If none
@@ -512,9 +341,9 @@ func (q *egressQueue) claim(ctx context.Context, arrival uint64, key egressKey, 
 		q.setUnused(key, unused[1:])
 		unused[0].stopExpiry()
 		q.mu.Unlock()
-		return egressDelivery{pending: unused[0], direct: true}, nil
+		return egressDelivery{pending: unused[0]}, nil
 	}
-	waiter := newEgressWaiter(arrival, key, None[egressKey](), Some(endpoint{protocol, string(route)}))
+	waiter := newEgressWaiter(arrival, key, Some(endpoint{protocol, string(route)}))
 	q.waiting[key] = insertByArrival(q.waiting[key], waiter)
 	q.deciding[waiter] = struct{}{}
 	q.mu.Unlock()
@@ -572,15 +401,9 @@ func (q *egressQueue) await(ctx context.Context, waiter *egressWaiter, missing s
 	return egressDelivery{}, err
 }
 
-// unregister removes a waiter from every queue it waits in, reporting whether
-// it was still waiting. Callers hold q.mu.
+// unregister removes a waiter from its queue, reporting whether it was still waiting. Callers hold q.mu.
 func (q *egressQueue) unregister(waiter *egressWaiter) (waiting bool) {
-	key, source := waiter.keys()
-	waiting = removeWaiter(q.waiting, key, waiter)
-	if sourceKey, replacing := source.Get(); replacing {
-		removeWaiter(q.replacing, sourceKey, waiter)
-	}
-	return waiting
+	return removeWaiter(q.waiting, waiter.claimKey(), waiter)
 }
 
 // removeWaiter removes a waiter from the queue for key, reporting whether it was there.
@@ -600,7 +423,7 @@ func removeWaiter(queues map[egressKey][]*egressWaiter, key egressKey, waiter *e
 }
 
 // expire releases a reference that no candidate claimed within the window. The
-// candidate left it out, unless a replacing request matched it.
+// candidate left it out.
 func (q *egressQueue) expire(ctx context.Context, key egressKey, pending *egressExchange) {
 	q.mu.Lock()
 	unused := q.unused[key]
@@ -608,7 +431,7 @@ func (q *egressQueue) expire(ctx context.Context, key egressKey, pending *egress
 	if index >= 0 {
 		q.setUnused(key, slices.Delete(unused, index, index+1))
 	}
-	leftOut := index >= 0 && !pending.isMatched()
+	leftOut := index >= 0
 	if leftOut && q.awaited(key.request, pending.endpoint()) {
 		// A deciding candidate reports first, whether this is its near match or it is refused.
 		q.unused[key] = insertByArrival(q.unused[key], pending)
@@ -643,29 +466,25 @@ func insertByArrival[T interface{ arrived() uint64 }](queue []T, item T) []T {
 	return slices.Insert(queue, index, item)
 }
 
-// egressDelivery is the one reference a waiter receives. A direct reference is claimed,
-// and a source reference is only matched.
+// egressDelivery is the one reference a waiter receives.
 type egressDelivery struct {
 	pending *egressExchange
-	direct  bool
 	// near means the reference only shares the request and endpoint, and is claimed to be diffed.
 	near bool
 }
 
-// egressWaiter is a candidate waiting for a matching reference. One to a replacing endpoint
-// also accepts a source reference with source, and receives whichever add hands over first.
+// egressWaiter is a candidate waiting for a matching reference.
 type egressWaiter struct {
 	arrival uint64
 	key     egressKey
-	source  Option[egressKey]
 	// near is the endpoint whose only unclaimed reference the candidate diffs against, if it does.
 	near Option[endpoint]
 	// ready has one slot and receives at most one reference, so delivery never blocks.
 	ready chan egressDelivery
 }
 
-func newEgressWaiter(arrival uint64, key egressKey, source Option[egressKey], near Option[endpoint]) *egressWaiter {
-	return &egressWaiter{arrival: arrival, key: key, source: source, near: near, ready: make(chan egressDelivery, 1)}
+func newEgressWaiter(arrival uint64, key egressKey, near Option[endpoint]) *egressWaiter {
+	return &egressWaiter{arrival: arrival, key: key, near: near, ready: make(chan egressDelivery, 1)}
 }
 
 // diffs reports whether the candidate would diff against an unclaimed reference of request to declared.
@@ -678,9 +497,9 @@ func (w *egressWaiter) arrived() uint64 {
 	return w.arrival
 }
 
-// keys returns the key the waiter claims a reference with, and any source key it also accepts.
-func (w *egressWaiter) keys() (key egressKey, source Option[egressKey]) {
-	return w.key, w.source
+// claimKey is the key the waiter claims a reference with.
+func (w *egressWaiter) claimKey() egressKey {
+	return w.key
 }
 
 func (w *egressWaiter) deliver(delivery egressDelivery) {
@@ -702,8 +521,6 @@ type egressOutcome struct {
 	// cancelled means the reference gave up on the request, so its failure says
 	// nothing about the dependency.
 	cancelled bool
-	// content is the decoded response of a source reference.
-	content Option[Content]
 }
 
 // egressExchange is one forwarded reference request.
@@ -711,8 +528,6 @@ type egressExchange struct {
 	arrival  uint64
 	protocol model.Protocol
 	route    model.Route
-	// source reports that replacements read the response, so it is decoded when it finishes.
-	source bool
 	// optional reports that the candidate may leave the request out.
 	optional bool
 	outcome  *future.Future[egressOutcome]
@@ -721,17 +536,12 @@ type egressExchange struct {
 	// normalised is the request once it is hashed, kept to diff against a near match.
 	normalised Option[comparison.Normalised]
 	abandoned  bool
-	// matched reports that a replacing request used the source reference, which
-	// pairs it without claiming it.
-	matched bool
-	// forgotten reports that replacing requests no longer find the source reference.
-	forgotten bool
-	expiry    Option[*time.Timer]
+	expiry     Option[*time.Timer]
 }
 
-func newEgressExchange(arrival uint64, protocol model.Protocol, route model.Route, source, optional bool) *egressExchange {
+func newEgressExchange(arrival uint64, protocol model.Protocol, route model.Route, optional bool) *egressExchange {
 	return &egressExchange{
-		arrival: arrival, protocol: protocol, route: route, source: source, optional: optional,
+		arrival: arrival, protocol: protocol, route: route, optional: optional,
 		outcome: future.New[egressOutcome](),
 	}
 }
@@ -769,24 +579,6 @@ func (e *egressExchange) differsFrom(candidate comparison.Normalised) error {
 		return errors.New("the only unclaimed reference request on the route differs in no reported path")
 	}
 	return newRequestDifferenceError(differences, truncated)
-}
-
-// isSource reports whether replacements read the response.
-func (e *egressExchange) isSource() bool {
-	return e.source
-}
-
-// markMatched records that a replacing request used the source reference.
-func (e *egressExchange) markMatched() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.matched = true
-}
-
-func (e *egressExchange) isMatched() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.matched
 }
 
 // leftOut is why the candidate is quarantined when no request of its matched the reference.
@@ -827,9 +619,6 @@ func (e *egressExchange) finish(outcome egressOutcome) {
 	if e.abandoned {
 		e.release()
 	}
-	if e.forgotten {
-		e.releaseHold()
-	}
 }
 
 // abandon marks the exchange as one no candidate will replay.
@@ -840,14 +629,6 @@ func (e *egressExchange) abandon() {
 	e.release()
 }
 
-// forget marks the source reference as one replacements no longer find.
-func (e *egressExchange) forget() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.forgotten = true
-	e.releaseHold()
-}
-
 // release frees the recorded response, if there is one yet. Callers hold e.mu.
 func (e *egressExchange) release() {
 	outcome, finished := e.outcome.Get()
@@ -856,20 +637,6 @@ func (e *egressExchange) release() {
 	}
 	if raw, ok := outcome.raw.Get(); ok {
 		raw.Release()
-	}
-}
-
-// releaseHold frees the memory held for the decoded source response, if there is
-// one yet. Replacements already reading it keep it. Callers hold e.mu.
-func (e *egressExchange) releaseHold() {
-	outcome, finished := e.outcome.Get()
-	if !finished {
-		return
-	}
-	if content, ok := outcome.content.Get(); ok {
-		if hold, held := content.Hold.Get(); held {
-			hold.Release()
-		}
 	}
 }
 
@@ -891,33 +658,6 @@ func (e *egressExchange) wait(ctx context.Context) (Raw, error) {
 		return nil, errors.New("reference response is missing")
 	}
 	return raw, nil
-}
-
-// decoded waits for a source reference response and returns its message. It
-// outlives the recorded response, so it never claims or releases it.
-func (e *egressExchange) decoded(ctx context.Context) (schema.Value, error) {
-	outcome, err := e.outcome.Wait(ctx)
-	if err != nil {
-		return nil, errors.Wrap(err, "wait for source reference response")
-	}
-	if failure, failed := outcome.failure.Get(); failed {
-		if outcome.cancelled {
-			return nil, errors.Errorf("source %w: %w", errReferenceCancelled, failure)
-		}
-		return nil, errors.Wrap(failure, "source reference response failed")
-	}
-	content, ok := outcome.content.Get()
-	if !ok {
-		return nil, errors.New("source reference response was not decoded")
-	}
-	if failure, failed := content.Failure.Get(); failed {
-		return nil, errors.Wrap(failure, "decode source reference response")
-	}
-	message, ok := content.Message.Get()
-	if !ok {
-		return nil, errors.New("source reference response has no message")
-	}
-	return message, nil
 }
 
 // egressReference forwards every dependency request at once and hashes one of a mirrored request
@@ -943,11 +683,7 @@ func (r *egressReference) ProcessResponse(ctx context.Context, exchange Exchange
 		response.Raw.Release()
 		return
 	}
-	content := None[Content]()
-	if pending.isSource() {
-		content = Some(response.Decode(ctx))
-	}
-	pending.finish(egressOutcome{raw: Some(response.Raw), content: content})
+	pending.finish(egressOutcome{raw: Some(response.Raw)})
 }
 
 // Unable with a cancelled context means the reference gave up on the request,

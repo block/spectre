@@ -96,13 +96,13 @@ The engine creates one acceptor per point, so servers never know whether they ca
 | Ingress reference | Assigns a RequestID; forwards. Never reads the payload. | Stored without blocking the reference. |
 | Ingress candidate | Requires the reference's RequestID, passed along by the server; forwards. | Paired by RequestID, normalised, and diffed. Ignored routes are not compared. |
 | Egress reference | Forwards immediately. With a RequestID, hashes route and normalised payload in the background; without one, never hashes. | Stored for candidates with the same RequestID and hash, or released at once without a RequestID. |
-| Egress candidate | Requires a RequestID. Hashes, claims the earliest unused reference with the same RequestID and hash, waits for its response, and intercepts with its `Raw`. With no such reference, it is diffed against the only unclaimed reference with the same RequestID and route, if there is exactly one. A replacing endpoint can also be answered from a source reference. | Never called. |
+| Egress candidate | Requires a RequestID. Hashes, claims the earliest unused reference with the same RequestID and hash, waits for its response, and intercepts with its `Raw`. With no such reference, it is diffed against the only unclaimed reference with the same RequestID and route, if there is exactly one. | Never called. |
 
-At egress, the RequestID is the one the service carried from its ingress request. Egress pairs only within one RequestID, so requests made for different mirrored requests never answer each other. This includes source references. Egress pairs in arrival order. Each request is numbered when it arrives, before hashing, and both unused references and waiting candidates are kept in that order. A reference that is still being hashed is not waited for, so a candidate can claim a later reference of the same hash that finished hashing first.
+At egress, the RequestID is the one the service carried from its ingress request. Egress pairs only within one RequestID, so requests made for different mirrored requests never answer each other. Egress pairs in arrival order. Each request is numbered when it arrives, before hashing, and both unused references and waiting candidates are kept in that order. A reference that is still being hashed is not waited for, so a candidate can claim a later reference of the same hash that finished hashing first.
 
 ### Replacing endpoints
 
-A script can declare that a candidate's requests to one egress endpoint replace the reference's requests to others, the sources: `egress.http(pattern).replaces<S, U>(...sources).using<T, R>(combine)`. The protocol server does this work, as the other protocols do, through claims and offers. The engine only sees ordinary requests.
+A script can declare that a candidate's requests to one egress endpoint replace the reference's requests to others, the sources: `egress.http(pattern).replaces<S, U>(...sources).using<T, R>(combine)`. The engine has no notion of replacements, and does not read endpoint declarations. The protocol server does this work through claims and offers, and the engine only sees ordinary requests.
 
 - A claim is a candidate request to a source. The server asks the engine for the reference request it pairs with, as for any candidate request, and decodes the response it replays as `U`. A claimed reference answers nothing else.
 - `combine` builds the answer from the candidate's request and its claims. The server encodes it as a successful response in the request's wire format.
@@ -111,7 +111,7 @@ A script can declare that a candidate's requests to one egress endpoint replace 
 
 ### Pairing windows
 
-- An unused egress reference expires after `MatchWindow` (default 5s), releasing its `Raw`. Unless a replacement used it, the candidate left it out. A script marks an endpoint whose references the candidate may leave out with `optional()`.
+- An unused egress reference expires after `MatchWindow` (default 5s), releasing its `Raw`. The candidate left it out, unless its server marked the request optional, as an `optional()` rule does, when it passed the request to the engine.
 - An egress candidate waits up to `MatchWindow` for a matching reference.
 - When that wait ends, the candidate looks for a near match among the unclaimed references with its RequestID and route. A reference that would expire while such a candidate still waits is kept for another `MatchWindow`, so the candidate finds it whichever arrived first.
 - The server must call the ingress candidate's `ProcessRequest` before forwarding the reference. A reference that ends with no candidate joined is dropped at once.
@@ -127,13 +127,13 @@ Divergence, `Unable`, an unidentifiable request, an unmatched egress candidate, 
 
 - At ingress, `Unable` with a cancelled context never quarantines, because the caller gave up. Nor does a comparison that cancellation cut short.
 - The candidate timeout is SPECTRE's own limit, so it quarantines as unable when it ends the candidate's context. The reason says whether the candidate had not responded, the reference had not responded, or the comparison had not finished. The engine tells the timeout apart from other cancellation by the context's cause.
-- An egress reference that ends `Unable` with a cancelled context gave up on the request, most likely because its own ingress request was cancelled. A candidate request matching it, or answered from it as a source reference, is refused without quarantine. A failed reference otherwise quarantines a candidate that matches it.
+- An egress reference that ends `Unable` with a cancelled context gave up on the request, most likely because its own ingress request was cancelled. A candidate request matching it is refused without quarantine. A failed reference otherwise quarantines a candidate that matches it.
 - An egress candidate that gives up before it is answered is quarantined, because the reference's call was not mirrored. Giving up while no reference request matches its own is unmatched, because the reference made no such request. Giving up at any later step, such as waiting for the reference response, is unable.
 - Egress work the proxy stops, cancelled with `ErrCandidateStopped`, never quarantines. The proxy stops candidate work only when it shuts down or quarantines the candidate.
 - An egress candidate that waits out `MatchWindow` without a matching reference claims the only unclaimed reference with its RequestID and route, if there is exactly one. The two normalised requests are diffed, and the candidate is quarantined as divergent with a [difference report](007-difference-reports.md): paths and how each differs, never values. The claimed reference is released and does not expire as left out.
 - With no such reference the candidate is unmatched. With several it is also unmatched, and the reason says how many there were, because the engine never guesses which one the candidate meant. Those references still expire as left out.
-- A near match is never looked for when the candidate gives up before `MatchWindow` ends, because its reference may not have arrived, or for a request to a replacing endpoint, because it may pair with either endpoint.
-- An egress reference that expires unclaimed and unused by any replacement is quarantined as unmatched, because the candidate left that request out. This holds for every protocol. A reference to an optional endpoint is logged instead.
+- A near match is never looked for when the candidate gives up before `MatchWindow` ends, because its reference may not have arrived.
+- An egress reference that expires unclaimed is quarantined as unmatched, because the candidate left that request out. This holds for every protocol. A reference request its server marked optional is logged instead.
 - An egress candidate without a RequestID is quarantined as pairing, because no reference request can answer it.
 - An egress reference without a RequestID belongs to no mirrored request, such as one for an ingress request that was not mirrored or for work no request started. It is forwarded but never paired, so it never quarantines.
 - A server tells the engine when it starts stopping candidate work, so references that expire during shutdown never quarantine. One that expires after quarantine changes nothing, because only the first reason is kept.

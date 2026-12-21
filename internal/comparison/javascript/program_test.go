@@ -16,7 +16,6 @@ import (
 
 	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/comparison/javascript/javascripttest"
-	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/schema"
 )
 
@@ -42,7 +41,6 @@ func TestProgramOwnsDeclarations(t *testing.T) {
 	})
 	assert.NoError(t, err)
 
-	assert.Equal(t, []endpoint{{"fake", "GET weather.example/v1/forecast", "test.v1.Response"}}, endpoints(program, model.Egress))
 	assert.Equal(t, []javascript.FieldTarget{javascript.NewFieldTarget("test.v1.Response", "value")}, program.Fields())
 	assert.Equal(t, []javascript.MessageTarget{javascript.NewMessageTarget("test.v1.User", "test.v1.User", true)}, program.Messages())
 	assert.Equal(t, []schema.Method{{Interface: "test.v1.UserService", Name: "GetUser", Parameter: "test.v1.User", Result: "test.v1.User"}}, program.Schema().Methods())
@@ -70,35 +68,10 @@ func TestFieldNormaliserCannotRemoveRequiredField(t *testing.T) {
 	assert.Contains(t, err.Error(), "Type 'undefined' is not assignable to type 'string'")
 }
 
-func TestDeclaresOptionalEgressEndpoints(t *testing.T) {
-	program, err := compile(t, fstest.MapFS{
-		"weather.ts": script(`
-			spectre.egress.fake("GET weather.example/v1/forecast").match<v1.Response>();
-			spectre.egress.fake("GET weather.example/v1/users").optional().match<v1.User>();
-			spectre.egress.fake("GET weather.example/v1/user").optional().replaces<v1.User, v1.User>("GET weather.example/v1/users").using<v1.User, v1.User>(
-				(request) => request,
-				(_request, reference) => reference,
-			);
-		`),
-	})
-	assert.NoError(t, err)
-
-	optional := map[string]bool{}
-	for _, declared := range program.Endpoints(model.Egress) {
-		optional[declared.Pattern()] = declared.Optional()
-	}
-	assert.Equal(t, map[string]bool{
-		"GET weather.example/v1/forecast": false,
-		"GET weather.example/v1/users":    true,
-		"GET weather.example/v1/user":     true,
-	}, optional)
-}
-
 func TestLoadsEmptyScriptsDirectory(t *testing.T) {
 	program, err := compile(t, fstest.MapFS{"README.md": {Data: []byte("Not a script.")}})
 	assert.NoError(t, err)
 
-	assert.Equal(t, []endpoint{}, endpoints(program, model.Egress))
 	assert.Equal(t, []javascript.FieldTarget{}, program.Fields())
 	assert.Equal(t, 0, len(program.Messages()))
 	evaluator, err := program.NewEvaluator(t.Context())
@@ -255,7 +228,6 @@ func TestReadsVariables(t *testing.T) {
 	program, err := javascript.NewProgram(t.Context(), time.Second, declarations(), files, map[string]string{"environment": "staging"}, bindings())
 	assert.NoError(t, err)
 
-	assert.Equal(t, []endpoint{{"fake", "GET forecasts.staging.example/v1/forecast", "test.v1.Response"}}, endpoints(program, model.Egress))
 	evaluator, err := program.NewEvaluator(t.Context())
 	assert.NoError(t, err)
 	defer evaluator.Close()
@@ -657,20 +629,6 @@ func TestFieldRegistrationsPreserveExplicitTypeAndPath(t *testing.T) {
 	}
 }
 
-type endpoint struct {
-	protocol model.Protocol
-	pattern  string
-	typeName schema.TypeRef
-}
-
-func endpoints(program *javascript.Program, direction model.Direction) []endpoint {
-	declared := []endpoint{}
-	for _, value := range program.Endpoints(direction) {
-		declared = append(declared, endpoint{value.Protocol(), value.Pattern(), value.Type()})
-	}
-	return declared
-}
-
 // untyped bypasses the checker so tests can reach the runtime's own argument checks.
 const untyped = `
 	const { ingress, egress } = spectre as unknown as Record<string, Record<string, (...args: unknown[]) => any>>;
@@ -692,7 +650,7 @@ func compile(t *testing.T, files fstest.MapFS) (*javascript.Program, error) {
 	return javascript.NewProgram(t.Context(), time.Second, declarations(), files, nil, bindings())
 }
 
-// bindings are the script bindings of the fake protocol, which declares endpoints and replacements.
+// bindings are the script bindings of the fake protocol.
 func bindings() []javascript.Binding {
 	return []javascript.Binding{javascripttest.Binding()}
 }

@@ -513,8 +513,6 @@ func (e *Egress) claim(ctx context.Context, writer nethttp.ResponseWriter, reque
 		return
 	}
 	switch decision := decision.(type) {
-	case engine.DecisionAnswer:
-		e.answer(writer, request, route, decision.Message)
 	case engine.DecisionIntercept:
 		if !e.accepts(ctx, route, resolved, decision.Raw) {
 			decision.Raw.Release()

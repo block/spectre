@@ -15,7 +15,6 @@ import (
 	"github.com/alecthomas/errors"
 	"github.com/grafana/sobek"
 
-	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/schema"
 )
 
@@ -122,22 +121,6 @@ func (p *Program) declarations() []declaredSnapshot {
 // Schema returns the payload types the scripts were checked against.
 func (p *Program) Schema() *schema.Schema {
 	return p.schema
-}
-
-// Endpoints returns the endpoints declared for a direction, in declaration order.
-func (p *Program) Endpoints(direction model.Direction) []Endpoint {
-	endpoints := []Endpoint{}
-	for _, endpoint := range p.registered.endpoints {
-		if endpoint.Direction() == direction {
-			endpoints = append(endpoints, endpoint)
-		}
-	}
-	return endpoints
-}
-
-// Replacements returns the egress replacements in declaration order.
-func (p *Program) Replacements() []Replacement {
-	return slices.Clone(p.registered.replacements)
 }
 
 // Fields returns the declared type names and JSON field paths, sorted by type then path.

@@ -172,7 +172,7 @@ func (c *candidateService) pair(ctx context.Context, id Option[engine.RequestID]
 	case engine.DecisionIntercept:
 		defer decision.Raw.Release()
 		c.check(ctx, eventType, prepared, decision.Raw)
-	case engine.DecisionForward, engine.DecisionAnswer:
+	case engine.DecisionForward:
 		logger.FromContext(ctx).ErrorContext(ctx, "Egress did not intercept a candidate trigger", "decision", decision)
 	}
 }

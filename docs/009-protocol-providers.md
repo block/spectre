@@ -64,7 +64,7 @@ The shared script module keeps only what applies to every protocol: field and me
 - A script that names a protocol the binary lacks, or a direction a protocol does not proxy, fails its type check.
 - Each provider declares the payload types it creates in its own modules under the `spectre.` namespace. HTTP declares `spectre.connect` and MySQL declares `spectre.mysql`. A schema cannot declare those modules, and two providers cannot declare the same one.
 - Each provider runs its own script callbacks, such as HTTP's rule selectors and normalisers and MySQL's statement replacements. The script loader provides only the runtime, value conversion and time limits.
-- The engine still pairs egress endpoints and replacements, so providers declare those through the shared loader.
+- Providers declare and apply their own endpoints and replacements. The engine only pairs the requests they report.
 
 ### Engine
 

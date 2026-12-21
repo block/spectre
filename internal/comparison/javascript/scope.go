@@ -29,18 +29,6 @@ func (s *Scope) Schema() *schema.Schema {
 	return s.schema
 }
 
-// DeclareEndpoint records an endpoint that the engine pairs by. Called from a script
-// function, it throws a TypeError for an endpoint the scripts already declared.
-func (s *Scope) DeclareEndpoint(endpoint Endpoint) {
-	s.registry.declareEndpoint(endpoint)
-}
-
-// DeclareReplacement records a replacement that the engine pairs by, with the script
-// functions that map its requests and build its responses.
-func (s *Scope) DeclareReplacement(replacement Replacement, request, response sobek.Callable) {
-	s.registry.declareReplacement(replacement, replacementCallbacks{request: request, response: response})
-}
-
 // Call runs a script callback under the evaluator's timeout, converting values as JSON.
 // An undefined result is None. It is available once the scripts have been evaluated.
 func (s *Scope) Call(callback sobek.Callable, arguments ...schema.Value) (Option[schema.Value], error) {

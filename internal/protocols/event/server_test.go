@@ -26,7 +26,6 @@ import (
 	"github.com/block/spectre/internal/protocols/event"
 	"github.com/block/spectre/internal/protocols/event/script"
 	"github.com/block/spectre/internal/proxy"
-	"github.com/block/spectre/internal/schema"
 	"github.com/block/spectre/internal/state"
 )
 
@@ -121,19 +120,18 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 	pairing, err := engine.NewEngine(ctx, config, []javascript.Binding{provider.Scripts()}, ingressCandidates, egressCandidates,
 		Some[engine.CallCounter](calls), Some[engine.RequestCounter](requests))
 	assert.NoError(t, err)
-	noSource := func(model.Route) Option[schema.TypeRef] { return None[schema.TypeRef]() }
 	runtime := protocols.Runtime{
 		Schema:  pairing.Schema(),
 		Scripts: pairing.Scripts(),
 		Ingress: Some(protocols.Side{
 			Reference: pairing.IngressReference(script.Protocol), Candidate: pairing.IngressCandidate(script.Protocol),
 			Bypassed: pairing.Bypassed(model.Ingress, script.Protocol), Candidates: ingressCandidates, Quarantiner: ingressCandidates,
-			Health: health.New(http.NotFoundHandler()), Nodes: nodes, SourceResponse: noSource,
+			Health: health.New(http.NotFoundHandler()), Nodes: nodes,
 		}),
 		Egress: Some(protocols.Side{
 			Reference: pairing.EgressReference(script.Protocol), Candidate: pairing.EgressCandidate(script.Protocol),
 			Bypassed: pairing.Bypassed(model.Egress, script.Protocol), Candidates: egressCandidates, Quarantiner: egressCandidates,
-			Health: health.New(http.NotFoundHandler()), SourceResponse: noSource,
+			Health: health.New(http.NotFoundHandler()),
 		}),
 		Sockets: map[string]protocols.Socket{"events": {
 			Policy: protocols.Pair, Protocol: script.Protocol, Candidate: "127.0.0.1:0", Reference: "127.0.0.1:0",

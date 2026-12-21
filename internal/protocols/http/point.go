@@ -131,10 +131,6 @@ func (p *point) respond(writer nethttp.ResponseWriter, request *nethttp.Request,
 		return p.forward(writer, request, decision, upstream, decode)
 	case engine.DecisionIntercept:
 		p.replay(writer, request, decision.Raw)
-	case engine.DecisionAnswer:
-		// Only egress candidates are answered, and they encode answers themselves.
-		logger.FromContext(request.Context()).ErrorContext(request.Context(), "Answer decision reached a point that cannot encode it")
-		writer.WriteHeader(nethttp.StatusBadGateway)
 	}
 	return false
 }

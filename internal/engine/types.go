@@ -81,8 +81,8 @@ type Response struct {
 	Raw Raw
 	// Latency is the time to the first response byte, or zero if unmeasured.
 	Latency time.Duration
-	// Decode is called to compare, on the candidate's time rather than the reference's,
-	// or when a replacement's source response finishes. The engine still holds Raw.
+	// Decode is called to compare, on the candidate's time rather than the reference's.
+	// The engine still holds Raw.
 	Decode func(ctx context.Context) Content
 }
 
@@ -109,9 +109,6 @@ type Content struct {
 	// Compare checks the candidate's content against the reference's, instead of comparing messages
 	// and statuses, when both responses have it.
 	Compare Option[Comparer]
-	// Hold is the memory reserved for Message while the engine keeps it after Raw
-	// is released. The engine releases it once it stops offering Message.
-	Hold Option[Raw]
 }
 
 // Decision tells a server what to do with a request.
@@ -130,10 +127,5 @@ type DecisionForward struct {
 // server releases Raw once replay finishes.
 type DecisionIntercept struct{ Raw Raw }
 
-// DecisionAnswer answers the request with Message, which the server encodes as
-// a successful response, instead of sending it.
-type DecisionAnswer struct{ Message schema.Value }
-
 func (DecisionForward) decision()   {}
 func (DecisionIntercept) decision() {}
-func (DecisionAnswer) decision()    {}

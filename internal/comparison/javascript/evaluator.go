@@ -128,45 +128,6 @@ func (e *Evaluator) boundMembers() []boundMembers {
 	return e.registry.boundMembers()
 }
 
-// ReplaceRequest maps a request to a replacing endpoint to the source request it pairs with.
-func (e *Evaluator) ReplaceRequest(replacement Replacement, request schema.Value) (schema.Value, error) {
-	callbacks, ok := e.registry.replacer(replacement.Index())
-	if !ok {
-		return nil, errors.Errorf("JavaScript request function of %s is unavailable", replacement)
-	}
-	return e.replace(replacement, "request", callbacks.request, request)
-}
-
-// ReplaceResponse builds the answer to a request to a replacing endpoint from a
-// reference response to its source.
-func (e *Evaluator) ReplaceResponse(replacement Replacement, request, reference schema.Value) (schema.Value, error) {
-	callbacks, ok := e.registry.replacer(replacement.Index())
-	if !ok {
-		return nil, errors.Errorf("JavaScript response function of %s is unavailable", replacement)
-	}
-	return e.replace(replacement, "response", callbacks.response, request, reference)
-}
-
-func (e *Evaluator) replace(replacement Replacement, function string, callback sobek.Callable, values ...schema.Value) (schema.Value, error) {
-	arguments := make([]sobek.Value, 0, len(values))
-	for _, value := range values {
-		argument, err := e.argument(Some(value))
-		if err != nil {
-			return nil, errors.Wrapf(err, "clone %s argument", function)
-		}
-		arguments = append(arguments, argument)
-	}
-	result, err := callback(sobek.Undefined(), arguments...)
-	if err != nil {
-		return nil, errors.Errorf("JavaScript %s function of %s threw an exception", function, replacement)
-	}
-	if sobek.IsUndefined(result) {
-		return nil, errors.Errorf("JavaScript %s function of %s returned undefined", function, replacement)
-	}
-	value, err := e.result(result)
-	return value, errors.Wrapf(err, "%s function of %s", function, replacement)
-}
-
 // normalise returns an undefined result as None so callers can remove the node.
 func (e *Evaluator) normalise(callback sobek.Callable, value Option[schema.Value]) (Option[schema.Value], error) {
 	argument, err := e.argument(value)
