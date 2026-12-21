@@ -203,9 +203,13 @@ func (r *referenceConn) followTransaction(sent command.Sent, reply resp.Value) {
 		if !ok {
 			return
 		}
+		resolved, ok := r.server.resolveAll(r.ctx, model.Reference, opened.queued())
+		if !ok {
+			return
+		}
 		r.server.offer(r.ctx, unit{
-			requestID: requestID, route: scripted.TransactionRoute, pairing: opened.pairing(r.db), reply: reply,
-			protocol: r.protocol, shapes: opened.shapes(), transaction: true,
+			requestID: requestID, route: scripted.TransactionRoute, pairing: transactionPairing(r.db, resolved), reply: reply,
+			protocol: r.protocol, shapes: opened.shapes(), commands: commandsOf(resolved), transaction: true,
 		})
 	}
 }
@@ -220,15 +224,27 @@ func (r *referenceConn) followPaired(sent command.Sent, reply resp.Value) {
 		opened.queue(sent, read, shape)
 		return
 	}
-	route, optional := r.server.route(read)
-	requestID, ok := r.requestID(route, sent.RequestID, sent.Malformed)
+	resolved, ok := r.server.resolve(r.ctx, model.Reference, read)
 	if !ok {
 		return
 	}
-	r.server.offer(r.ctx, unit{
-		requestID: requestID, route: route, optional: optional, reply: reply, protocol: r.protocol,
-		pairing: command.Pairing{DB: r.db, Command: Some(read)}, shapes: []command.Reply{shape},
-	})
+	if _, ignored := resolved.Action.(scripted.ActionIgnore); ignored {
+		return
+	}
+	requestID, ok := r.requestID(resolved.Route, sent.RequestID, sent.Malformed)
+	if !ok {
+		return
+	}
+	offered := unit{
+		requestID: requestID, route: resolved.Route, optional: resolved.Optional, reply: reply, protocol: r.protocol,
+		pairing: command.Pairing{DB: r.db, Command: Some(resolved.Pairing)}, shapes: []command.Reply{shape},
+		commands: []command.Command{resolved.Command},
+	}
+	if split, splits := resolved.Action.(scripted.ActionSplit); splits {
+		r.server.split(r.ctx, split, offered)
+		return
+	}
+	r.server.offer(r.ctx, offered)
 }
 
 // requestID returns the request a reference command names, if it names a valid one. A malformed ID

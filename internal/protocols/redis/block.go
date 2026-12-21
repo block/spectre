@@ -45,9 +45,9 @@ func (b *block) shapes() []command.Reply {
 	return b.replies
 }
 
-// pairing is what the block pairs by, in the database selected.
-func (b *block) pairing(db int) command.Pairing {
-	return command.Pairing{DB: db, Transaction: b.commands}
+// queued are the block's commands, as read.
+func (b *block) queued() []command.Command {
+	return b.commands
 }
 
 // requestID is the request that the block's commands name, or why they name no valid one.

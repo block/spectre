@@ -6,9 +6,11 @@ import (
 	"net"
 	"strings"
 
+	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/engine"
+	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/redis/command"
 	"github.com/block/spectre/internal/protocols/redis/resp"
@@ -67,39 +69,97 @@ func (c *candidateConn) handle(sent command.Sent) (reply resp.Value, quit bool) 
 	case command.Unsupported, command.Paired:
 	}
 	read, shape := command.Read(sent.Arguments)
-	route, _ := c.server.route(read)
-	if class == command.Unsupported {
-		c.server.unable(c.ctx, route, unsupported)
-		return refusal(unsupported), false
-	}
-	if opened, ok := c.multi.Get(); ok {
+	if opened, ok := c.multi.Get(); ok && class == command.Paired {
 		opened.queue(sent, read, shape)
 		return resp.SimpleText("QUEUED"), false
 	}
-	pairing := command.Pairing{DB: c.db, Command: Some(read)}
-	return c.claim(route, sent.RequestID, sent.Malformed, pairing, []command.Reply{shape}), false
+	resolved, ok := c.server.resolve(c.ctx, model.Candidate, read)
+	if !ok {
+		return refusal("a Redis rule failed"), false
+	}
+	if class == command.Unsupported {
+		c.server.unable(c.ctx, resolved.Route, unsupported)
+		return refusal(unsupported), false
+	}
+	return c.answer(sent, resolved, shape), false
+}
+
+// answer answers a command as the rule that resolved it says: from the reference's reply to the
+// same command, or from a replacement's. A command whose rule ignores the reference's has no answer.
+func (c *candidateConn) answer(sent command.Sent, resolved scripted.Resolved, shape command.Reply) resp.Value {
+	switch action := resolved.Action.(type) {
+	case scripted.ActionIgnore:
+		c.server.quarantine(c.ctx, model.QuarantineUnmatched, resolved.Route, "candidate sent a command whose rule ignores the reference's")
+		return refusal("the reference's commands are ignored")
+	case scripted.ActionCombine:
+		return c.combine(sent, action, resolved.Route, resolved.Command)
+	case scripted.ActionMatch, scripted.ActionMap, scripted.ActionCompare, scripted.ActionSplit:
+	}
+	pairing := command.Pairing{DB: c.db, Command: Some(resolved.Pairing)}
+	return c.claim(resolved.Route, sent.RequestID, sent.Malformed, pairing, []command.Reply{shape}, []scripted.Resolved{resolved})
+}
+
+// start admits a command of a request as candidate work that stop cancels, or returns the refusal
+// it gets instead. finish ends the command.
+func (c *candidateConn) start(ctx context.Context, stop context.CancelFunc, route model.Route, malformed Option[error]) (finish func(), refused Option[resp.Value]) {
+	finish, admitted := c.server.admit(ctx, stop)
+	if !admitted {
+		return finish, Some(refusal("candidate commands are refused"))
+	}
+	if invalid, ok := malformed.Get(); ok {
+		c.server.unpaired(ctx, route, invalid)
+		return finish, Some(refusal("request ID is invalid"))
+	}
+	return finish, None[resp.Value]()
+}
+
+// combine answers a command with the reply a replacement builds from the reference replies it claims.
+func (c *candidateConn) combine(sent command.Sent, action scripted.ActionCombine, route model.Route, read command.Command) resp.Value {
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+	finish, refused := c.start(ctx, cancel, route, sent.Malformed)
+	defer finish()
+	if refusing, ok := refused.Get(); ok {
+		return refusing
+	}
+	claims := make([]scripted.Claim, 0, len(action.Sources))
+	for _, source := range action.Sources {
+		claims = append(claims, func(arguments []string) (resp.Value, error) {
+			return c.server.claimSource(ctx, sent.RequestID, c.db, source, arguments)
+		})
+	}
+	reply, err := c.server.combine(ctx, action, read, claims)
+	if failed, claimFailed := errors.AsType[claimError](err); claimFailed {
+		logger.FromContext(ctx).DebugContext(ctx, "Candidate Redis replacement claimed no reference reply", "error", failed)
+		return refusal("no matching reference reply")
+	}
+	if err != nil {
+		c.server.unable(ctx, route, "Redis replacement failed: "+err.Error())
+		return refusal("the replacement failed")
+	}
+	// The script builds its reply as RESP2 has it, which RESP3 clients also read.
+	return reply
 }
 
 // claim answers a command or MULTI block with the reply of its reference pair, as admitted candidate work.
 func (c *candidateConn) claim(route model.Route, requestID Option[engine.RequestID], malformed Option[error],
-	pairing command.Pairing, shapes []command.Reply,
+	pairing command.Pairing, shapes []command.Reply, resolved []scripted.Resolved,
 ) resp.Value {
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
-	finish, admitted := c.server.admit(ctx, cancel)
-	if !admitted {
-		return refusal("candidate commands are refused")
-	}
+	finish, refused := c.start(ctx, cancel, route, malformed)
 	defer finish()
-	if invalid, ok := malformed.Get(); ok {
-		c.server.unpaired(ctx, route, invalid)
-		return refusal("request ID is invalid")
+	if refusing, ok := refused.Get(); ok {
+		return refusing
 	}
 	saved, err := c.server.claim(ctx, requestID, route, pairing)
 	if err != nil {
 		return refusal("no matching reference reply")
 	}
 	defer saved.Release()
+	if !c.server.compare(ctx, saved.referenceCommands(), resolved) {
+		return refusal("candidate command differs from the reference's")
+	}
 	reply, err := saved.answer(shapes, c.protocol)
 	if err != nil {
 		c.server.unable(ctx, route, err.Error())
@@ -134,7 +194,11 @@ func (c *candidateConn) transaction(sent command.Sent) resp.Value {
 	c.multi = None[*block]()
 	opened.note(sent)
 	requestID, malformed := opened.requestID()
-	return c.claim(scripted.TransactionRoute, requestID, malformed, opened.pairing(c.db), opened.shapes())
+	resolved, ok := c.server.resolveAll(c.ctx, model.Candidate, opened.queued())
+	if !ok {
+		return refusal("a Redis rule failed")
+	}
+	return c.claim(scripted.TransactionRoute, requestID, malformed, transactionPairing(c.db, resolved), opened.shapes(), resolved)
 }
 
 // watched answers WATCH and UNWATCH, inside or outside a MULTI block.

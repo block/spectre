@@ -23,8 +23,13 @@ const feePlanRoute = "GET fee_plan:{merchant}"
 
 func redisMirror(t *testing.T) *it.Mirror {
 	t.Helper()
+	return redisMirrorWith(t, redisScript)
+}
+
+func redisMirrorWith(t *testing.T, script string) *it.Mirror {
+	t.Helper()
 	return it.Start(t,
-		it.Scripts(redisScript),
+		it.Scripts(script),
 		it.WithRedis(),
 		it.Reference(sampleService()),
 		it.Candidate(sampleService()),
@@ -120,4 +125,106 @@ func TestRedisBlockingCommandQuarantines(t *testing.T) {
 	err := m.Redis().Candidate.Do(t.Context(), it.InTestRedisRequest("BLPOP", "queue", "0")...).Err()
 	assert.EqualError(t, err, "ERR SPECTRE: BLPOP is not supported, because it blocks")
 	m.ExpectQuarantine(it.RedisQuarantine(model.QuarantineUnable, "BLPOP", "BLPOP is not supported, because it blocks"))
+}
+
+func TestRedisMapRulesPairRenamedKeys(t *testing.T) {
+	redis := redisMirrorWith(t, `
+		import { egress } from "spectre";
+
+		egress.redis("GET feeplan:*").map((command) =>
+			command.kind === "generic" ? { ...command, arguments: [command.arguments[0].replace("feeplan:", "fee_plan:")] } : command);
+		egress.redis("GET fee_plan:{merchant}").match();
+	`).Redis()
+	redis.Server.Set("fee_plan:7", "flat")
+
+	assert.NoError(t, redis.Reference.Do(t.Context(), it.InTestRedisRequest("GET", "fee_plan:7")...).Err())
+	reply, err := redis.Candidate.Do(t.Context(), it.InTestRedisRequest("GET", "feeplan:7")...).Text()
+	assert.NoError(t, err)
+	assert.Equal(t, "flat", reply)
+}
+
+func TestRedisMatchRulesPairNormalisedCommands(t *testing.T) {
+	redis := redisMirrorWith(t, `
+		import { egress } from "spectre";
+
+		egress.redis("SET fee_plan:*").match((command) =>
+			command.kind === "set" ? { ...command, value: JSON.stringify(JSON.parse(command.value), ["a", "b"]) } : command);
+	`).Redis()
+
+	assert.NoError(t, redis.Reference.Do(t.Context(), it.InTestRedisRequest("SET", "fee_plan:7", `{"b":1,"a":2}`)...).Err())
+	reply, err := redis.Candidate.Do(t.Context(), it.InTestRedisRequest("SET", "fee_plan:7", `{"a":2,"b":1}`)...).Text()
+	assert.NoError(t, err)
+	assert.Equal(t, "OK", reply)
+}
+
+const sessionScript = `
+	import { egress } from "spectre";
+
+	egress.redis("SET session:*").compare({ expireMs: 1000 });
+`
+
+func TestRedisCompareRulesAllowExpiriesWithinTolerance(t *testing.T) {
+	redis := redisMirrorWith(t, sessionScript).Redis()
+
+	assert.NoError(t, redis.Reference.Do(t.Context(), it.InTestRedisRequest("SET", "session:1", "v", "PX", "60000")...).Err())
+	reply, err := redis.Candidate.Do(t.Context(), it.InTestRedisRequest("SETEX", "session:1", "59", "v")...).Text()
+	assert.NoError(t, err)
+	assert.Equal(t, "OK", reply)
+}
+
+func TestRedisCompareRulesQuarantineExpiriesBeyondTolerance(t *testing.T) {
+	m := redisMirrorWith(t, sessionScript)
+	redis := m.Redis()
+
+	assert.NoError(t, redis.Reference.Do(t.Context(), it.InTestRedisRequest("SET", "session:1", "v", "PX", "60000")...).Err())
+	assert.Error(t, redis.Candidate.Do(t.Context(), it.InTestRedisRequest("SET", "session:1", "v", "PX", "50000")...).Err())
+	m.ExpectQuarantine(it.RedisQuarantine(model.QuarantineDivergent, "SET session:*", "candidate command differs from the reference command it pairs with"))
+}
+
+func TestRedisIgnoredCommandsAreNeverPaired(t *testing.T) {
+	m := redisMirrorWith(t, `
+		import { egress } from "spectre";
+
+		egress.redis("INCR hits").ignore();
+	`)
+	redis := m.Redis()
+
+	assert.NoError(t, redis.Reference.Do(t.Context(), it.InTestRedisRequest("INCR", "hits")...).Err())
+	assert.Error(t, redis.Candidate.Do(t.Context(), it.InTestRedisRequest("INCR", "hits")...).Err())
+	m.ExpectQuarantine(it.RedisQuarantine(model.QuarantineUnmatched, "INCR hits", "candidate sent a command whose rule ignores the reference's"))
+}
+
+func TestRedisCandidateCommandCombinesReferenceReplies(t *testing.T) {
+	redis := redisMirrorWith(t, `
+		import { egress } from "spectre";
+
+		egress.redis("MGET").replaces("GET fee_plan:*").using((command, [get]) =>
+			command.kind === "generic" ? command.arguments.map((key) => get(key)) : null);
+	`).Redis()
+	redis.Server.Set("fee_plan:7", "flat")
+
+	assert.NoError(t, redis.Reference.Do(t.Context(), it.InTestRedisRequest("GET", "fee_plan:7")...).Err())
+	assert.IsError(t, redis.Reference.Do(t.Context(), it.InTestRedisRequest("GET", "fee_plan:8")...).Err(), goredis.Nil)
+	reply, err := redis.Candidate.Do(t.Context(), it.InTestRedisRequest("MGET", "fee_plan:7", "fee_plan:8")...).Result()
+	assert.NoError(t, err)
+	assert.Equal(t, any([]any{"flat", nil}), reply)
+}
+
+func TestRedisReferenceReplySplitsIntoCandidateReplies(t *testing.T) {
+	redis := redisMirrorWith(t, `
+		import { egress } from "spectre";
+
+		egress.redis.commands("GET fee_plan:*").replaces("MGET").using((command, reply, [get]) => {
+			if (command.kind === "generic" && Array.isArray(reply)) {
+				command.arguments.forEach((key, index) => get(key, reply[index]));
+			}
+		});
+	`).Redis()
+	redis.Server.Set("fee_plan:7", "flat")
+
+	assert.NoError(t, redis.Reference.Do(t.Context(), it.InTestRedisRequest("MGET", "fee_plan:7", "fee_plan:8")...).Err())
+	reply, err := redis.Candidate.Do(t.Context(), it.InTestRedisRequest("GET", "fee_plan:7")...).Text()
+	assert.NoError(t, err)
+	assert.Equal(t, "flat", reply)
+	assert.IsError(t, redis.Candidate.Do(t.Context(), it.InTestRedisRequest("GET", "fee_plan:8")...).Err(), goredis.Nil)
 }

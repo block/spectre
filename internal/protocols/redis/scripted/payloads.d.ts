@@ -14,7 +14,7 @@ declare module "spectre.redis" {
   }
 
   /** A command, read so that its spellings pair: SETEX reads as SET with an expiry. */
-  type Command = Set | HSet | Del | Expire | Generic;
+  type Command = Set | HSet | Del | Expire | Generic | Compared;
 
   /** When a key expires: after a number of milliseconds, or at a Unix time in milliseconds. */
   interface Expiry {
@@ -59,5 +59,12 @@ declare module "spectre.redis" {
     kind: "generic";
     name: string;
     arguments: string[];
+  }
+
+  /** A command that a compare rule pairs by its name and first key, and checks the rest of once paired. */
+  interface Compared {
+    kind: "compared";
+    name: string;
+    key?: string;
   }
 }

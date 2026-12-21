@@ -13,6 +13,7 @@ import (
 	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/redis/command"
+	"github.com/block/spectre/internal/protocols/redis/resp"
 	"github.com/block/spectre/internal/protocols/redis/scripted"
 	"github.com/block/spectre/internal/schema"
 )
@@ -20,38 +21,55 @@ import (
 func TestDeclaresRulesInOrder(t *testing.T) {
 	loaded, handle, err := load(t, `
 		egress.redis("GET fee_plan:{merchant}").match();
-		egress.redis("lpush request_log:**").optional().match();
+		egress.redis("lpush request_log:**").optional().match((command) => command);
+		egress.redis("GET plan:*").map((command) => command);
+		egress.redis("SET session:*").compare({ expireMs: 1000 });
+		egress.redis("SET lock:*").compare((reference, candidate) => true);
+		egress.redis("INCR hits").ignore();
+		egress.redis("MGET").replaces("GET fee_plan:*").using((command, claims) => null);
+		egress.redis.commands("GET a:*", "GET b:*").replaces("MGET").using((command, reply, offers) => {});
 		egress.redis("PING").optional();
 	`)
 	assert.NoError(t, err)
 
 	assert.Equal(t, scripted.Declarations{Rules: []scripted.Rule{
-		{Pattern: "GET fee_plan:{merchant}"},
-		{Pattern: "lpush request_log:**", Optional: true},
+		{Pattern: "GET fee_plan:{merchant}", Action: scripted.ActionMatch{}},
+		{Pattern: "lpush request_log:**", Optional: true, Action: scripted.ActionMatch{Normalise: Some(0)}},
+		{Pattern: "GET plan:*", Action: scripted.ActionMap{Callback: 0}},
+		{Pattern: "SET session:*", Action: scripted.ActionCompare{ExpireMs: Some[int64](1000)}},
+		{Pattern: "SET lock:*", Action: scripted.ActionCompare{Callback: Some(0)}},
+		{Pattern: "INCR hits", Action: scripted.ActionIgnore{}},
+		{Pattern: "MGET", Action: scripted.ActionCombine{Replacement: 0, Sources: []string{"GET fee_plan:*"}}},
+		{Pattern: "MGET", Action: scripted.ActionSplit{Replacement: 1, Commands: []string{"GET a:*", "GET b:*"}}},
 	}}, handle.Declared(loaded.Program()))
 }
 
-func TestRejectsInvalidPatterns(t *testing.T) {
-	for name, pattern := range map[string]string{
-		"Empty":           ``,
-		"WildcardCommand": `* key`,
-		"TwoKeyPatterns":  `GET a b`,
+func TestRejectsInvalidRules(t *testing.T) {
+	for name, rule := range map[string]string{
+		"Empty":              `egress.redis("").match();`,
+		"WildcardCommand":    `egress.redis("* key").match();`,
+		"TwoKeyPatterns":     `egress.redis("GET a b").match();`,
+		"MapWithoutFunction": `egress.redis("GET a").map();`,
+		"CompareUnknown":     `egress.redis("SET a").compare({ ttl: 1 } as never);`,
+		"CompareFraction":    `egress.redis("SET a").compare({ expireMs: 0.5 });`,
+		"NoSources":          `egress.redis("MGET").replaces().using(() => null);`,
+		"TwoSplitSources":    `egress.redis.commands("GET a").replaces("MGET", "MGET" as never).using(() => {});`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, _, err := load(t, `egress.redis("`+pattern+`").match();`)
+			_, _, err := load(t, rule)
 			assert.Error(t, err)
 		})
 	}
 }
 
-func TestRoutesNameCommandsByTheFirstMatchingRule(t *testing.T) {
-	routes, err := scripted.NewRoutes([]scripted.Rule{
-		{Pattern: "GET fee_plan:{merchant}"},
-		{Pattern: "GET fee_plan:**", Optional: true},
-		{Pattern: "lpush request_log:*", Optional: true},
-		{Pattern: "DEL"},
-	})
-	assert.NoError(t, err)
+func TestResolvesCommandsByTheFirstMatchingRule(t *testing.T) {
+	routes := newRoutes(t, `
+		egress.redis("GET fee_plan:{merchant}").match();
+		egress.redis("GET fee_plan:**").optional().match();
+		egress.redis("lpush request_log:*").optional().match();
+		egress.redis("DEL").match();
+		egress.redis("MGET").replaces("GET source:*").using(() => null);
+	`)
 	for name, test := range map[string]struct {
 		arguments []string
 		route     model.Route
@@ -63,14 +81,90 @@ func TestRoutesNameCommandsByTheFirstMatchingRule(t *testing.T) {
 		"AnyKey":         {arguments: []string{"DEL", "b", "a"}, route: "DEL"},
 		"OtherKey":       {arguments: []string{"GET", "lock:7"}, route: "GET"},
 		"Unmatched":      {arguments: []string{"INCR", "counter"}, route: "INCR"},
+		"Source":         {arguments: []string{"GET", "source:7"}, route: "GET source:*"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			read, _ := command.Read(toArguments(test.arguments...))
-			route, optional := routes.Route(read)
-			assert.Equal(t, test.route, route)
-			assert.Equal(t, test.optional, optional)
+			resolved := resolve(t, routes, model.Reference, test.arguments...)
+			assert.Equal(t, test.route, resolved.Route)
+			assert.Equal(t, test.optional, resolved.Optional)
 		})
 	}
+}
+
+func TestMapRulesMapCommandsForTheLaterRules(t *testing.T) {
+	routes := newRoutes(t, `
+		import type { RedisCommand } from "spectre";
+
+		egress.redis("GET feeplan:*").map((command: RedisCommand, side) =>
+			command.kind === "generic" && side === "candidate"
+				? { ...command, arguments: [command.arguments[0].replace("feeplan:", "fee_plan:")] }
+				: command);
+		egress.redis("GET fee_plan:{merchant}").match();
+	`)
+	mapped := command.Generic{Name: "GET", Arguments: []string{"fee_plan:7"}}
+
+	assert.Equal(t, scripted.Resolved{
+		Route: "GET fee_plan:{merchant}", Command: mapped, Pairing: mapped, Action: scripted.ActionMatch{},
+	}, resolve(t, routes, model.Candidate, "GET", "feeplan:7"))
+	assert.Equal(t, model.Route("GET"), resolve(t, routes, model.Reference, "GET", "feeplan:7").Route)
+}
+
+func TestMatchRulesPairByTheNormalisedCommand(t *testing.T) {
+	routes := newRoutes(t, `
+		import type { RedisCommand } from "spectre";
+
+		const sorted = (value: unknown): unknown =>
+			Array.isArray(value) ? value.map(sorted)
+			: value && typeof value === "object"
+				? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, sorted(v)]))
+				: value;
+		egress.redis("SET fee_plan:*").match((command: RedisCommand) =>
+			command.kind === "set" ? { ...command, value: JSON.stringify(sorted(JSON.parse(command.value))) } : command);
+	`)
+
+	assert.Equal(t,
+		resolve(t, routes, model.Reference, "SET", "fee_plan:7", `{"b":1,"a":2}`).Pairing,
+		resolve(t, routes, model.Candidate, "SET", "fee_plan:7", `{"a":2,"b":1}`).Pairing)
+}
+
+func TestCompareRulesCheckPairedCommands(t *testing.T) {
+	routes := newRoutes(t, `
+		egress.redis("SET session:*").compare({ expireMs: 1000 });
+		egress.redis("SET lock:*").compare((reference, candidate) =>
+			reference.kind === "set" && candidate.kind === "set" && reference.value.length === candidate.value.length);
+	`)
+	for name, test := range map[string]struct {
+		reference, candidate []string
+		equivalent           bool
+	}{
+		"ExpiryWithin":    {reference: []string{"SET", "session:1", "v", "PX", "60000"}, candidate: []string{"SETEX", "session:1", "59", "v"}, equivalent: true},
+		"ExpiryBeyond":    {reference: []string{"SET", "session:1", "v", "PX", "60000"}, candidate: []string{"SET", "session:1", "v", "PX", "58000"}},
+		"ExpiryMissing":   {reference: []string{"SET", "session:1", "v", "PX", "60000"}, candidate: []string{"SET", "session:1", "v"}},
+		"ExpiryKind":      {reference: []string{"SET", "session:1", "v", "PX", "60000"}, candidate: []string{"SET", "session:1", "v", "PXAT", "60000"}},
+		"ValueDiffers":    {reference: []string{"SET", "session:1", "v", "PX", "60000"}, candidate: []string{"SET", "session:1", "w", "PX", "60000"}},
+		"FunctionAccepts": {reference: []string{"SET", "lock:1", "abc"}, candidate: []string{"SET", "lock:1", "xyz"}, equivalent: true},
+		"FunctionRejects": {reference: []string{"SET", "lock:1", "abc"}, candidate: []string{"SET", "lock:1", "wxyz"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reference := resolve(t, routes, model.Reference, test.reference...)
+			candidate := resolve(t, routes, model.Candidate, test.candidate...)
+			assert.Equal(t, reference.Pairing, candidate.Pairing)
+			action, compares := candidate.Action.(scripted.ActionCompare)
+			assert.True(t, compares)
+			equivalent, err := routes.Compare(t.Context(), action, reference.Command, candidate.Command)
+			assert.NoError(t, err)
+			assert.Equal(t, test.equivalent, equivalent)
+		})
+	}
+}
+
+func TestArgumentsMustMatchTheirPattern(t *testing.T) {
+	built, err := scripted.Arguments("GET fee_plan:*", []string{"fee_plan:7"})
+	assert.NoError(t, err)
+	assert.Equal(t, toArguments("GET", "fee_plan:7"), built)
+
+	_, err = scripted.Arguments("GET fee_plan:*", []string{"lock:7"})
+	assert.EqualError(t, err, `a GET command with these arguments does not match "GET fee_plan:*"`)
 }
 
 func TestFieldNormalisersApplyToPayloads(t *testing.T) {
@@ -109,10 +203,63 @@ func load(t *testing.T, script string) (*comparison.Scripts, scripted.Handle, er
 	return loaded, handle, err
 }
 
+func newRoutes(t *testing.T, script string) *scripted.Routes {
+	t.Helper()
+	loaded, handle, err := load(t, script)
+	assert.NoError(t, err)
+	routes, err := scripted.NewRoutes(loaded, handle)
+	assert.NoError(t, err)
+	return routes
+}
+
+func resolve(t *testing.T, routes *scripted.Routes, side model.Side, arguments ...string) scripted.Resolved {
+	t.Helper()
+	read, _ := command.Read(toArguments(arguments...))
+	resolved, err := routes.Resolve(t.Context(), side, read)
+	assert.NoError(t, err)
+	return resolved
+}
+
 func toArguments(words ...string) [][]byte {
 	read := make([][]byte, len(words))
 	for index, word := range words {
 		read[index] = []byte(word)
 	}
 	return read
+}
+
+func TestReplacementsCombineAndSplitReplies(t *testing.T) {
+	routes := newRoutes(t, `
+		egress.redis("MGET").replaces("GET fee_plan:*").using((command, [get]) =>
+			command.kind === "generic" ? command.arguments.map((key) => get(key)) : null);
+		egress.redis.commands("GET fee_plan:*").replaces("MGET").using((command, reply, [get]) => {
+			if (command.kind === "generic" && Array.isArray(reply)) {
+				command.arguments.forEach((key, index) => get(key, reply[index]));
+			}
+		});
+	`)
+	claimed := []string{}
+	claim := func(arguments []string) (resp.Value, error) {
+		claimed = append(claimed, arguments...)
+		return resp.Bulk([]byte("plan " + arguments[0])), nil
+	}
+	mget := resolve(t, routes, model.Candidate, "MGET", "fee_plan:7", "fee_plan:8")
+
+	reply, err := routes.Combine(t.Context(), mget.Action.(scripted.ActionCombine), mget.Command, []scripted.Claim{claim})
+	assert.NoError(t, err)
+	assert.Equal(t, resp.List(resp.Bulk([]byte("plan fee_plan:7")), resp.Bulk([]byte("plan fee_plan:8"))), reply)
+	assert.Equal(t, []string{"fee_plan:7", "fee_plan:8"}, claimed)
+
+	type offer struct {
+		arguments []string
+		reply     resp.Value
+	}
+	offers := []offer{}
+	replied := scripted.Replied{Command: mget.Command, Reply: resp.List(resp.Bulk([]byte("flat")), resp.NilBulk())}
+	split := routes.Split(t.Context(), scripted.ActionSplit{Replacement: 1, Commands: []string{"GET fee_plan:*"}}, replied, func(_ int, arguments []string, reply resp.Value) error {
+		offers = append(offers, offer{arguments: arguments, reply: reply})
+		return nil
+	})
+	assert.NoError(t, split)
+	assert.Equal(t, []offer{{arguments: []string{"fee_plan:7"}, reply: resp.Bulk([]byte("flat"))}, {arguments: []string{"fee_plan:8"}, reply: resp.NilBulk()}}, offers)
 }

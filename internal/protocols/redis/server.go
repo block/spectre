@@ -63,7 +63,7 @@ func New(config Config, handle scripted.Handle, runtime protocols.Runtime) (*Ser
 	if err != nil {
 		return nil, err
 	}
-	routes, err := scripted.NewRoutes(handle.Declared(runtime.Scripts.Program()).Rules)
+	routes, err := scripted.NewRoutes(runtime.Scripts, handle)
 	if err != nil {
 		return nil, errors.Wrap(err, "read Redis rules")
 	}
@@ -229,6 +229,8 @@ type unit struct {
 	protocol int
 	// shapes are the reply shapes of each command's spelling.
 	shapes []command.Reply
+	// commands are the reference's commands, once mapped, which compare rules check the candidate's against.
+	commands []command.Command
 	// transaction reports whether the unit is a MULTI block, whose reply holds one for each command.
 	transaction bool
 }
@@ -291,9 +293,80 @@ func (s *Server) admit(ctx context.Context, stop context.CancelFunc) (finish fun
 	return func() { s.candidates.Finish(run) }, true
 }
 
-// route names a command's traffic, and reports whether the candidate may leave it out.
-func (s *Server) route(read command.Command) (model.Route, bool) {
-	return s.routes.Route(read)
+// resolve is what the rules make of a command from side. A rule's function that fails quarantines the candidate.
+func (s *Server) resolve(ctx context.Context, side model.Side, read command.Command) (scripted.Resolved, bool) {
+	resolved, err := s.routes.Resolve(ctx, side, read)
+	if err != nil {
+		//nolint:typeboundary // A command whose rule failed is routed by its name.
+		s.unable(ctx, model.Route(read.CommandName()), "Redis rule failed: "+err.Error())
+		return scripted.Resolved{}, false
+	}
+	return resolved, true
+}
+
+// resolveAll resolves the commands of a MULTI block.
+func (s *Server) resolveAll(ctx context.Context, side model.Side, reads []command.Command) ([]scripted.Resolved, bool) {
+	all := make([]scripted.Resolved, 0, len(reads))
+	for _, read := range reads {
+		resolved, ok := s.resolve(ctx, side, read)
+		if !ok {
+			return nil, false
+		}
+		all = append(all, resolved)
+	}
+	return all, true
+}
+
+// compare reports whether the candidate's commands that compare rules resolve pass their checks against
+// the reference's. A failed check quarantines the candidate.
+func (s *Server) compare(ctx context.Context, references []command.Command, candidates []scripted.Resolved) bool {
+	if len(references) != len(candidates) {
+		return true
+	}
+	for index, candidate := range candidates {
+		action, compares := candidate.Action.(scripted.ActionCompare)
+		if !compares {
+			continue
+		}
+		equivalent, err := s.routes.Compare(ctx, action, references[index], candidate.Command)
+		if err != nil {
+			s.unable(ctx, candidate.Route, "Redis compare failed: "+err.Error())
+			return false
+		}
+		if !equivalent {
+			s.quarantine(ctx, model.QuarantineDivergent, candidate.Route, "candidate command differs from the reference command it pairs with")
+			return false
+		}
+	}
+	return true
+}
+
+// split offers the parts that a replacement splits a reference command's reply into, in its stead.
+func (s *Server) split(ctx context.Context, action scripted.ActionSplit, whole unit) {
+	offered := []unit{}
+	replied := scripted.Replied{Command: whole.commands[0], Reply: whole.reply}
+	err := s.routes.Split(ctx, action, replied, func(index int, arguments []string, part resp.Value) error {
+		built, err := scripted.Arguments(action.Commands[index], arguments)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		target, shape := command.Read(built)
+		offered = append(offered, unit{requestID: whole.requestID, reply: part, protocol: 2, shapes: []command.Reply{shape}, commands: []command.Command{target}})
+		return nil
+	})
+	if err != nil {
+		s.unable(ctx, whole.route, "Redis split failed: "+err.Error())
+		return
+	}
+	for _, part := range offered {
+		target, ok := s.resolve(ctx, model.Candidate, part.commands[0])
+		if !ok {
+			return
+		}
+		part.route, part.optional, part.commands = target.Route, target.Optional, []command.Command{target.Command}
+		part.pairing = command.Pairing{DB: whole.pairing.DB, Command: Some(target.Pairing)}
+		s.offer(ctx, part)
+	}
 }
 
 // unable quarantines the candidate for a command that cannot be answered.
@@ -339,6 +412,7 @@ type savedReply struct {
 	reply       resp.Value
 	protocol    int
 	shapes      []command.Reply
+	commands    []command.Command
 	transaction bool
 	budget      *proxy.Budget
 	size        int
@@ -352,13 +426,19 @@ func reserveReply(budget *proxy.Budget, offered unit) (*savedReply, bool) {
 		return nil, false
 	}
 	return &savedReply{
-		reply: offered.reply, protocol: offered.protocol, shapes: offered.shapes, transaction: offered.transaction, budget: budget, size: size,
+		reply: offered.reply, protocol: offered.protocol, shapes: offered.shapes, commands: offered.commands,
+		transaction: offered.transaction, budget: budget, size: size,
 	}, true
 }
 
 // Release returns the reply's memory to the budget. It is safe to call more than once.
 func (s *savedReply) Release() {
 	s.once.Do(func() { s.budget.Release(s.size) })
+}
+
+// referenceCommands are the reference's commands, once mapped, that the reply answered.
+func (s *savedReply) referenceCommands() []command.Command {
+	return s.commands
 }
 
 // ranCommands reports whether a MULTI block's reply holds the replies of count commands, rather
@@ -404,4 +484,63 @@ func (s *savedReply) translate(shapes []command.Reply) (resp.Value, error) {
 		elements[index] = translated
 	}
 	return resp.Value{Kind: s.reply.Kind, Elements: elements}, nil
+}
+
+// combine answers a candidate command from claims of the reference's commands, one per source.
+func (s *Server) combine(ctx context.Context, action scripted.ActionCombine, read command.Command, claims []scripted.Claim) (resp.Value, error) {
+	return errors.WithStack2(s.routes.Combine(ctx, action, read, claims))
+}
+
+// claimSource returns the reply of the reference's command of a source pattern with arguments after its name.
+func (s *Server) claimSource(ctx context.Context, requestID Option[engine.RequestID], db int, source string, arguments []string) (resp.Value, error) {
+	built, err := scripted.Arguments(source, arguments)
+	if err != nil {
+		return resp.Value{}, errors.WithStack(err)
+	}
+	read, shape := command.Read(built)
+	target, err := s.routes.Resolve(ctx, model.Reference, read)
+	if err != nil {
+		return resp.Value{}, errors.WithStack(err)
+	}
+	saved, err := s.claim(ctx, requestID, target.Route, command.Pairing{DB: db, Command: Some(target.Pairing)})
+	if err != nil {
+		return resp.Value{}, newClaimError(err)
+	}
+	defer saved.Release()
+	return saved.translate([]command.Reply{shape})
+}
+
+// claimError is a claim's failure, which the engine has already reported.
+type claimError struct {
+	err error
+}
+
+func newClaimError(err error) claimError {
+	return claimError{err: err}
+}
+
+func (c claimError) Error() string {
+	return c.err.Error()
+}
+
+func (c claimError) Unwrap() error {
+	return c.err
+}
+
+// transactionPairing is what a MULTI block of resolved commands pairs by.
+func transactionPairing(db int, resolved []scripted.Resolved) command.Pairing {
+	pairings := make([]command.Command, 0, len(resolved))
+	for _, each := range resolved {
+		pairings = append(pairings, each.Pairing)
+	}
+	return command.Pairing{DB: db, Transaction: pairings}
+}
+
+// commandsOf are the resolved commands, once mapped.
+func commandsOf(resolved []scripted.Resolved) []command.Command {
+	read := make([]command.Command, 0, len(resolved))
+	for _, each := range resolved {
+		read = append(read, each.Command)
+	}
+	return read
 }

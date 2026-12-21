@@ -1260,6 +1260,63 @@ pattern without one.
 The `field` and `message` normalisers apply to the `spectre.redis` payload
 types as they do to any other.
 
+Rules apply in the order scripts declare them, and the first rule that selects
+a command decides how it pairs, except for `map` rules, which pass on what they
+return:
+
+- `.match()` pairs commands by their payload. `.match(normalise)` pairs them by
+  what `normalise` returns for each side's payload, while the candidate still
+  gets the reference's reply.
+- `.map((command, side) => command)` maps each side's commands, then applies
+  the later rules to the result, such as to pair keys that the two services
+  name differently. Replies are not mapped.
+- `.compare({ expireMs })` pairs commands by name and first key, then lets
+  their expiries differ by up to `expireMs` milliseconds and requires the rest
+  to be equal. Both expiries must be relative, or both absolute.
+  `.compare((reference, candidate) => boolean)` decides with a function
+  instead. A candidate command that fails the check quarantines the candidate
+  as `divergent`.
+- `.ignore()` never pairs the reference's commands, such as ones that only the
+  reference sends. A candidate command that the rule selects quarantines the
+  candidate as `unmatched`, as nothing answers it.
+
+The functions see commands as their `spectre.redis` payloads. A compare rule
+pairs a command by a `Compared` payload, which holds only its name and first
+key, and `map`, `normalise` and `compare` also apply to the commands of a
+`MULTI` block.
+
+Replacements answer the candidate's commands from reference commands of other
+patterns, when the two services read the same data with different commands.
+One candidate command can combine the replies of several reference commands,
+and one reference command's reply can split into replies to several candidate
+commands:
+
+```ts
+// The candidate reads with one MGET what the reference read with a GET per key.
+egress.redis("MGET").replaces("GET fee_plan:*").using((command, [get]) =>
+  command.kind === "generic" ? command.arguments.map((key) => get(key)) : null);
+
+// The candidate reads with a GET per key what the reference read with one MGET.
+egress.redis.commands("GET fee_plan:*").replaces("MGET").using((command, reply, [get]) => {
+  if (command.kind === "generic" && Array.isArray(reply)) {
+    command.arguments.forEach((key, index) => get(key, reply[index]));
+  }
+});
+```
+
+A combining `using` function gets the candidate's command and one claim per
+source pattern. A claim takes the source command's arguments after its name,
+waits for the reference's reply to that command in the same request, and
+returns it. A reply that a claim takes answers nothing else. The function
+returns the candidate's reply. A splitting `using` function gets the
+reference's command, its reply, and one offer per candidate pattern. An offer
+takes a candidate command's arguments after its name, then the reply that
+command gets. Replies are as RESP2 has them: a bulk string is a string, an
+integer a number, a null `null`, an array an array, and status and error
+replies `{ status }` and `{ error }`. A claim or offer whose arguments do not
+match their pattern, or a function that throws, quarantines the candidate as
+`unable`.
+
 ### StatsD metrics
 
 Both services usually push StatsD metrics to the same metrics agent, so the
