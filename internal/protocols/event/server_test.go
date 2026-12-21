@@ -97,6 +97,7 @@ type mirror struct {
 	ingressCandidates *proxy.Candidates
 	egressCandidates  *proxy.Candidates
 	requests          *proxy.RequestCounter
+	calls             *proxy.CallCounter
 }
 
 func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Duration) *mirror {
@@ -116,9 +117,9 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 	ingressCandidates := proxy.NewCandidates(ingressConfig, model.Ingress, quarantine)
 	egressCandidates := proxy.NewCandidates(proxy.NewCandidatesConfig(), model.Egress, quarantine)
 	provider := event.NewProvider()
-	requests := proxy.NewRequestCounter()
+	requests, calls := proxy.NewRequestCounter(), proxy.NewCallCounter()
 	pairing, err := engine.NewEngine(ctx, config, []javascript.Binding{provider.Scripts()}, ingressCandidates, egressCandidates,
-		None[engine.CallCounter](), Some[engine.RequestCounter](requests))
+		Some[engine.CallCounter](calls), Some[engine.RequestCounter](requests))
 	assert.NoError(t, err)
 	noSource := func(model.Route) Option[schema.TypeRef] { return None[schema.TypeRef]() }
 	runtime := protocols.Runtime{
@@ -164,6 +165,7 @@ func newMirror(t *testing.T, nodes Option[[]state.KindNode], runTimeout time.Dur
 		ingressCandidates: ingressCandidates,
 		egressCandidates:  egressCandidates,
 		requests:          requests,
+		calls:             calls,
 	}
 }
 
@@ -279,21 +281,32 @@ func next(t *testing.T, runs <-chan run) run {
 	}
 }
 
+// await calls condition with a growing delay until it holds, and fails the test after a timeout.
+func await(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for delay := time.Millisecond; !condition(); delay = min(2*delay, 50*time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		select {
+		case <-time.After(delay):
+		case <-t.Context().Done():
+			t.Fatalf("test ended while waiting for %s", what)
+		}
+	}
+}
+
 // quarantine waits for the quarantine, which both directions share.
 func (m *mirror) quarantine(t *testing.T) model.Quarantine {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if quarantine, ok := m.ingressCandidates.QuarantineStatus().Get(); ok {
-			return quarantine
-		}
-		select {
-		case <-time.After(10 * time.Millisecond):
-		case <-t.Context().Done():
-		}
-	}
-	t.Fatal("candidate was never quarantined")
-	return model.Quarantine{}
+	var found model.Quarantine
+	await(t, "a quarantine", func() bool {
+		quarantine, ok := m.ingressCandidates.QuarantineStatus().Get()
+		found = quarantine
+		return ok
+	})
+	return found
 }
 
 func (m *mirror) assertNotQuarantined(t *testing.T) {
@@ -301,15 +314,26 @@ func (m *mirror) assertNotQuarantined(t *testing.T) {
 	assert.False(t, m.ingressCandidates.QuarantineStatus().Ok())
 }
 
-// assertStaysUnquarantined waits out the match window and the comparisons that follow it, which
-// is the only way to observe that nothing quarantines the candidate.
-func (m *mirror) assertStaysUnquarantined(t *testing.T) {
+// assertCompared waits until ingress has compared the results of a run of eventType, and checks
+// that the comparison did not quarantine the candidate. Ingress counts a run after its comparison.
+func (m *mirror) assertCompared(t *testing.T, eventType string) {
 	t.Helper()
-	select {
-	case <-time.After(400 * time.Millisecond):
-	case <-t.Context().Done():
-	}
+	await(t, "the run's comparison", func() bool { return m.calls.Calls().Routes[model.Route(eventType)] > 0 })
 	m.assertNotQuarantined(t)
+}
+
+// probe is the event type of the unpaired triggers that assertTriggersSettled reports.
+const probe = "Probe"
+
+// assertTriggersSettled reports a trigger that nothing pairs with, which quarantines the candidate
+// once the earlier triggers' match windows have passed, and checks that only it did.
+func (m *mirror) assertTriggersSettled(t *testing.T, id engine.RequestID) {
+	t.Helper()
+	assert.Equal(t, http.StatusNoContent, m.trigger(t, m.reference, probe, tick, Some(id)))
+	assert.Equal(t, model.QuarantineReason{
+		Kind:    model.QuarantineUnmatched,
+		Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: script.Protocol, Route: probe}),
+	}, m.quarantine(t).Reason, assert.Exclude[string]())
 }
 
 // assertJSON compares JSON by value, because encoding sorts object keys.
@@ -418,7 +442,7 @@ func TestRunResultsCompare(t *testing.T) {
 				assert.Equal(t, expected, m.quarantine(t).Reason, assert.Exclude[string]())
 				return
 			}
-			m.assertStaysUnquarantined(t)
+			m.assertCompared(t, "VerifySiretWorker")
 		})
 	}
 }
@@ -459,7 +483,7 @@ func TestRunResultsOfOtherRules(t *testing.T) {
 				assert.Equal(t, expected, m.quarantine(t).Reason, assert.Exclude[string]())
 				return
 			}
-			m.assertStaysUnquarantined(t)
+			m.assertCompared(t, test.eventType)
 		})
 	}
 }
@@ -496,9 +520,16 @@ func TestRunExpires(t *testing.T) {
 		id := m.handle(t, "RefreshRates", tick)
 		next(t, runs)
 		assert.Equal(t, http.StatusNoContent, result(t, m.candidate, id, `{}`))
-		m.assertStaysUnquarantined(t)
+		// The next run expires after this one, and the candidate reports no result for it, so
+		// the candidate is quarantined once both have expired. Only the second may have caused it.
+		later := m.handle(t, "CompareRates", tick)
+		next(t, runs)
+		assert.Equal(t, http.StatusNoContent, result(t, m.reference, later, tick))
+		assert.Equal(t, model.QuarantineReason{
+			Kind:    model.QuarantineUnable,
+			Traffic: Some(model.Traffic{Direction: model.Ingress, Protocol: script.Protocol, Route: "CompareRates"}),
+		}, m.quarantine(t).Reason, assert.Exclude[string]())
 		assert.Equal(t, http.StatusNotFound, result(t, m.reference, id, `{}`))
-		m.assertNotQuarantined(t)
 	})
 }
 
@@ -634,7 +665,7 @@ func TestTriggers(t *testing.T) {
 				assert.Equal(t, expected, m.quarantine(t).Reason, assert.Exclude[string]())
 				return
 			}
-			m.assertStaysUnquarantined(t)
+			m.assertTriggersSettled(t, id)
 		})
 	}
 }
