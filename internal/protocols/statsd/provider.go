@@ -83,7 +83,7 @@ func (p *Provider) New(ctx context.Context, config Config, runtime protocols.Run
 	if err != nil {
 		return nil, errors.Wrap(err, "configure StatsD")
 	}
-	if resolver.declared() && paired.Socket.Reference == "" {
+	if resolver.hasRules() && paired.Socket.Reference == "" {
 		logger.FromContext(ctx).WarnContext(ctx, "Scripts declare StatsD rules, but comparing needs a StatsD socket with a reference")
 	}
 	return newServer(config, paired, side, resolver), nil

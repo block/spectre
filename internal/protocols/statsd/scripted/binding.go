@@ -1,6 +1,6 @@
 // Package scripted is the StatsD binding of the spectre script module. Scripts declare
-// rules that map, compare or ignore both sides' metrics. A mapping passes the mapped
-// series on to the later rules; a comparison or an ignore decides.
+// the shared rules for both sides' metrics. A mapping passes the mapped series on to the
+// later rules; any other rule decides.
 package scripted
 
 import (
@@ -14,6 +14,7 @@ import (
 	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/statsd/metric"
 )
@@ -25,13 +26,11 @@ const Protocol model.Protocol = "statsd"
 var membersDeclaration string
 
 // Handle reads the rules that scripts declared through the StatsD binding, and runs
-// their callbacks. Only the StatsD server holds it.
-type Handle = javascript.Handle[Declarations, Callbacks]
+// their functions. Only the StatsD server holds it.
+type Handle = javascript.Handle[Declared, rules.Callbacks]
 
-// Declarations are the StatsD rules that scripts declare, in declaration order.
-type Declarations struct {
-	Rules []Rule
-}
+// Declared are the StatsD rules that scripts declare, and the comparisons that compare rules name.
+type Declared = rules.Declared[Selector, Comparison]
 
 // Selector selects metrics by a name pattern and tags.
 type Selector struct {
@@ -62,29 +61,14 @@ type TagScript struct {
 func (TagValue) tagSelector()  {}
 func (TagScript) tagSelector() {}
 
-// Rule selects metrics and says what happens to them.
-type Rule struct {
-	Selector Selector
-	Action   Action
+// Exact checks every statistic and tolerates no difference, as a match rule does.
+func Exact() Comparison {
+	checks := []Check{}
+	for _, statistic := range metric.Statistics() {
+		checks = append(checks, Check{Statistic: statistic})
+	}
+	return Comparison{Checks: checks}
 }
-
-// Action is what a rule does with the metrics it selects.
-//
-//sumtype:decl
-type Action interface{ action() }
-
-// ActionMap maps the metrics with a script function, then passes them on to the later rules.
-type ActionMap struct{ Callback int }
-
-// ActionCompare expects both sides to send the series, and checks the comparison's statistics.
-type ActionCompare struct{ Comparison Comparison }
-
-// ActionIgnore drops the metrics from both sides.
-type ActionIgnore struct{}
-
-func (ActionMap) action()     {}
-func (ActionCompare) action() {}
-func (ActionIgnore) action()  {}
 
 // Comparison is the statistics a rule checks, in order, and how far each may differ.
 type Comparison struct {

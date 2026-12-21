@@ -7,12 +7,14 @@ declare module "spectre" {
     readonly name: string;
     readonly type: MetricType;
     readonly tags: Readonly<Record<string, string>>;
-    readonly side: "reference" | "candidate";
   }
-  /** The series a metric becomes. Leaving out tags keeps the metric's own; scale multiplies its values. */
-  export interface MappedMetric {
+  /** The series a metric is paired as. Leaving out tags keeps the metric's own; the type is always the metric's. */
+  export interface MetricIdentity {
     name: string;
     tags?: Record<string, string>;
+  }
+  /** The series a metric becomes. Scale multiplies its values. */
+  export interface MappedMetric extends MetricIdentity {
     scale?: number;
   }
   /** Selects by a tag's value, or by a function of it, which receives undefined when the tag is absent. */
@@ -43,15 +45,31 @@ declare module "spectre" {
     p95?: Tolerance;
     p99?: Tolerance;
   }
-  /** Selects metrics of both sides. Rules apply in declaration order, and a series that no rule compares or ignores quarantines. */
+  /** A series' statistics in one window. Only the statistics the series' type has are present, and none of the percentiles when a mapped scale made a value too large for them. */
+  export interface MetricStatistics {
+    total?: number;
+    mean?: number;
+    members?: number;
+    count?: number;
+    p50?: number;
+    p75?: number;
+    p90?: number;
+    p95?: number;
+    p99?: number;
+  }
+  /** Selects metrics of both sides. Rules apply in declaration order; a series that no rule decides is matched. */
   export interface EgressStatsDRule {
     /** Narrows the rule to metrics whose tag matches. */
     tag(name: string, select: TagSelect): EgressStatsDRule;
-    /** Maps the selected metrics, then applies the later rules to the result; returning undefined ignores a metric. */
-    map(mapping: (metric: Metric) => MappedMetric | undefined): void;
-    /** Expects both sides to send the selected series, and checks the comparison's statistics in each window. */
-    compare(comparison: MetricComparison): void;
-    /** Ignores the selected metrics, so they are neither compared nor expected. */
+    /** Lets the candidate leave out the selected series, which then pass without quarantine. */
+    optional(): EgressStatsDRule;
+    /** Maps each side's selected metrics, then applies the later rules to the result. Use ignore() to drop a series. */
+    map(mapping: (metric: Metric, side: Side) => MappedMetric): void;
+    /** Pairs the selected series by the metric, or by what normalise returns for it, and expects every statistic to be equal. */
+    match(normalise?: (metric: Metric) => MetricIdentity): void;
+    /** Expects both sides to send the selected series, and checks the comparison's statistics, or the function of both sides' statistics in each window. */
+    compare(check: MetricComparison | ((reference: MetricStatistics, candidate: MetricStatistics) => boolean)): void;
+    /** Drops the selected series from both sides, so they are neither compared nor expected. */
     ignore(): void;
   }
   export interface Egress {

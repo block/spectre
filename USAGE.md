@@ -1078,14 +1078,29 @@ also compares the two sides' metrics. Each rule selects metrics by name, where
 `*` matches within a dot-separated segment and `**` across segments, and
 optionally by tag. Rules apply in declaration order:
 
-- `map(fn)` maps a metric to the series it is compared as, then passes it on
-  to the later rules. `fn` receives the metric's `name`, `type`, `tags` and
-  `side`, never its values, and returns a `name`, optional `tags` that replace
-  the metric's own, and an optional `scale` for its values. Returning
-  `undefined` ignores the metric.
-- `compare(statistics)` expects both sides to send the series, and checks the
-  statistics it names in each window.
+- `map(fn)` maps each side's metric to the series it is compared as, then
+  passes it on to the later rules. `fn` receives the metric's `name`, `type`
+  and `tags`, never its values, and the `side` it came from. It returns a
+  `name`, optional `tags` that replace the metric's own, and an optional
+  `scale` for its values. It always returns a metric: `ignore()` drops series.
+- `match(normalise?)` expects both sides to send the series, and every
+  statistic to be equal. With `normalise`, which receives the metric and
+  returns a `name` and optional `tags`, it pairs the series by what `normalise`
+  returns.
+- `compare(comparison)` expects both sides to send the series, and checks the
+  statistics the comparison names in each window. Instead of a comparison,
+  `compare(check)` takes a function of the reference's and the candidate's
+  statistics in the window, such as `{ count: 12, p95: 40, ... }` with the
+  statistics the series' type has, and returns whether they are acceptable. A
+  function that returns `false` quarantines the candidate as `divergent`.
 - `ignore()` drops the series from both sides.
+- `optional()` before `match` or `compare` lets the candidate leave out the
+  series, which then passes in the windows where it sends none. The candidate
+  may not send a series that the reference does not.
+
+`tag(name, value)` narrows a rule to metrics whose tag equals `value` or that a
+function of the tag accepts, before or after `optional()`. A series that no
+rule decides is matched as `match()` does.
 
 ```ts
 import { egress } from "spectre";
@@ -1099,6 +1114,8 @@ egress.statsd("framework.actions.service_api.response_codes").map((m) => ({
   name: "framework.http.response_codes",
   tags: { endpoint: m.tags.api, code: m.tags.code },
 }));
+egress.statsd("framework.http.cache_hits").optional().compare((reference, candidate) =>
+  candidate.total! >= 0.9 * reference.total!);
 egress.statsd("framework.http.response_codes").compare({ total: { upper: 0.05, lower: 0.05 } });
 egress.statsd("framework.http.response_times").compare({
   count: { upper: 0.05, lower: 0.05 },
@@ -1128,7 +1145,8 @@ other statistics are compared per window.
 
 A series is checked only on the statistics its type has, so one rule can
 compare counters and distributions. A rule whose statistics a series' type has
-none of quarantines it as `unable`.
+none of quarantines it as `unable`. `match` checks every statistic of the
+series' type with a tolerance of 0.
 
 Each statistic takes a tolerance in fractions of the reference's value, where
 `0.1` is 10%. `upper` fails a candidate more than that fraction above the
@@ -1146,6 +1164,9 @@ lets the candidate leave it out, and a slack of at least the candidate's value
 lets it send a series the reference does not. Without such a check, and always
 for gauges, a series that one side leaves out of a window fails.
 
+A compare function receives the statistics of one window, including `total`
+and `count`, which a comparison checks on running totals.
+
 A series that fails in `--statsd-failing-windows` (3) of its windows in a row
 quarantines the candidate. A window in which it matches ends the run, and a
 window without it does not. A rule that cannot judge a series quarantines the
@@ -1154,10 +1175,10 @@ candidate at once. The reasons are:
 - `unmatched` when the reference sends a compared series that the candidate
   leaves out, or the other way round, beyond the tolerance.
 - `divergent` when both send it and a statistic differs beyond its tolerance.
-- `unable` when a series reaches no rule that compares or ignores it, none
-  of its rule's statistics fit its type, or a mapped scale makes a value too
-  large to take percentiles of. End the scripts with
-  `egress.statsd("**").ignore()` to ignore every other series.
+- `unable` when none of a rule's statistics fit a series' type, a compare
+  function throws, or a mapped scale makes a value too large to take
+  percentiles of. End the scripts with `egress.statsd("**").ignore()` to ignore
+  every series that no other rule decides, which the proxy otherwise matches.
 - `capacity` when a window holds more than `--statsd-max-series` series.
 
 Comparison starts with the window in which the candidate first sends a

@@ -13,6 +13,7 @@ import (
 
 	"github.com/block/spectre/internal/comparison"
 	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/statsd/metric"
 	"github.com/block/spectre/internal/protocols/statsd/scripted"
@@ -24,9 +25,10 @@ const feeplansScript = `
 	egress.statsd("jvm.**").ignore();
 	egress.statsd("framework.actions.service_api.response_codes").tag("code", (code) => code !== undefined && code.endsWith("s")).ignore();
 	egress.statsd("framework.actions.service_api.response_codes").map((m) => ({ name: "http.responses", tags: { endpoint: m.tags.api, code: m.tags.code } }));
-	egress.statsd("framework.http.response_codes").map((m) => m.side === "reference"
+	egress.statsd("framework.http.response_codes").map((m, side) => side === "reference"
 		? { name: "http.responses", tags: { endpoint: m.tags.controller + "#" + m.tags.action, code: m.tags.code } }
-		: undefined);
+		: { name: "ignored.response_codes" });
+	egress.statsd("ignored.**").ignore();
 	egress.statsd("framework.actions.*.*.response_times").map((m) => ({ name: "http.latency", tags: { endpoint: m.name.split(".")[3] } }));
 	egress.statsd("http.responses").compare({ total: { upper: 0.1, lower: 0.1 } });
 	egress.statsd("http.latency").compare({ count: { upper: 0.1, lower: 0.1 }, p95: { upper: 0.2, lower: 1 } });
@@ -45,9 +47,9 @@ func TestResolverMapsComparesAndIgnores(t *testing.T) {
 		"IgnoredByTag":    {side: model.Candidate, series: series("framework.actions.service_api.response_codes", metric.Counter, map[string]string{"code": "200s"}), outcome: ignored, resolved: "framework.actions.service_api.response_codes{code:200s}"},
 		"MappedCandidate": {side: model.Candidate, series: series("framework.actions.service_api.response_codes", metric.Counter, map[string]string{"api": "fees#show", "code": "200"}), outcome: compared, resolved: "http.responses{code:200,endpoint:fees#show}"},
 		"MappedReference": {side: model.Reference, series: series("framework.http.response_codes", metric.Counter, map[string]string{"controller": "fees", "action": "show", "code": "200"}), outcome: compared, resolved: "http.responses{code:200,endpoint:fees#show}"},
-		"IgnoredBySide":   {side: model.Candidate, series: series("framework.http.response_codes", metric.Counter, map[string]string{}), outcome: ignored, resolved: "framework.http.response_codes"},
+		"IgnoredBySide":   {side: model.Candidate, series: series("framework.http.response_codes", metric.Counter, map[string]string{}), outcome: ignored, resolved: "ignored.response_codes"},
 		"MappedByName":    {side: model.Candidate, series: series("framework.actions.Fees.show.response_times", metric.Distribution, map[string]string{}), outcome: compared, resolved: "http.latency{endpoint:show}"},
-		"Uncovered":       {side: model.Reference, series: series("ruby.gc.count", metric.Gauge, map[string]string{}), outcome: uncovered, resolved: "ruby.gc.count"},
+		"Matched":         {side: model.Reference, series: series("ruby.gc.count", metric.Gauge, map[string]string{}), outcome: compared, resolved: "ruby.gc.count"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resolutions, fresh, err := resolve.resolve(t.Context(), test.side, []metric.Series{test.series})
@@ -72,7 +74,39 @@ func TestResolverRejectsATagFunctionThatReturnsANonBoolean(t *testing.T) {
 func TestResolverRejectsAMapWithANonFiniteScale(t *testing.T) {
 	resolve := newScriptResolver(t, `egress.statsd("http.**").map((m) => ({ name: m.name, scale: Infinity }));`)
 	_, _, err := resolve.resolve(t.Context(), model.Reference, []metric.Series{series("http.latency", metric.Timer, map[string]string{})})
-	assert.EqualError(t, err, "StatsD rules for http.latency: StatsD map function must return a finite scale")
+	assert.EqualError(t, err, "StatsD rules for http.latency: map function: must return a finite scale")
+}
+
+func TestResolverRejectsAMapThatReturnsNothing(t *testing.T) {
+	resolve := newScriptResolver(t, `egress.statsd("http.**").map(() => undefined as never);`)
+	_, _, err := resolve.resolve(t.Context(), model.Reference, []metric.Series{series("http.latency", metric.Timer, map[string]string{})})
+	assert.EqualError(t, err, "StatsD rules for http.latency: map function: must return a metric; ignore() drops series")
+}
+
+func TestResolverResolvesMatchOptionalAndCompareFunctions(t *testing.T) {
+	resolve := newScriptResolver(t, `
+		egress.statsd("exact").match();
+		egress.statsd("pooled.*").match((m) => ({ name: "pooled" }));
+		egress.statsd("retries").optional().compare({ total: { upper: 0.1 } });
+		egress.statsd("checked").compare((reference, candidate) => true);
+	`)
+	for name, test := range map[string]struct {
+		series   metric.Series
+		expected resolution
+	}{
+		"Match":      {series: series("exact", metric.Counter, nil), expected: resolution{outcome: compared, series: series("exact", metric.Counter, nil), scale: 1, comparison: scripted.Exact()}},
+		"Normalised": {series: series("pooled.a", metric.Counter, nil), expected: resolution{outcome: compared, series: series("pooled", metric.Counter, nil), scale: 1, comparison: scripted.Exact()}},
+		"Optional": {series: series("retries", metric.Counter, nil), expected: resolution{outcome: compared, series: series("retries", metric.Counter, nil), scale: 1, optional: true,
+			comparison: scripted.Comparison{Checks: []scripted.Check{{Statistic: metric.Total, Tolerance: scripted.Tolerance{Upper: 0.1}}}}}},
+		"Function":  {series: series("checked", metric.Counter, nil), expected: resolution{outcome: compared, series: series("checked", metric.Counter, nil), scale: 1, comparison: scripted.Exact(), function: Some(0)}},
+		"Undecided": {series: series("other", metric.Counter, nil), expected: resolution{outcome: compared, series: series("other", metric.Counter, nil), scale: 1, comparison: scripted.Exact()}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resolutions, _, err := resolve.resolve(t.Context(), model.Candidate, []metric.Series{test.series})
+			assert.NoError(t, err)
+			assert.Equal(t, []resolution{test.expected}, resolutions)
+		})
+	}
 }
 
 func TestWindowVerdicts(t *testing.T) {
@@ -89,6 +123,8 @@ func TestWindowVerdicts(t *testing.T) {
 	latencyAsCounter := resolution{outcome: compared, series: series("http.latency", metric.Counter, map[string]string{}), scale: 1, comparison: latencyComparison}
 	depth := resolution{outcome: compared, series: series("queue.depth", metric.Gauge, map[string]string{}), scale: 1,
 		comparison: scripted.Comparison{Checks: []scripted.Check{{Statistic: metric.Mean, Tolerance: scripted.Tolerance{}}}}}
+	exact := resolution{outcome: compared, series: series("queue.exact", metric.Gauge, map[string]string{}), scale: 1, comparison: scripted.Exact()}
+	optionalExact := resolution{outcome: compared, series: series("queue.exact", metric.Gauge, map[string]string{}), scale: 1, optional: true, comparison: scripted.Exact()}
 	optional := resolution{outcome: compared, series: series("http.retries", metric.Counter, map[string]string{}), scale: 1,
 		comparison: scripted.Comparison{Checks: []scripted.Check{{Statistic: metric.Total, Tolerance: scripted.Tolerance{Upper: 0.1, Lower: 1}}}}}
 	changed := func(statistics ...metric.Statistic) []model.Difference {
@@ -124,7 +160,11 @@ func TestWindowVerdicts(t *testing.T) {
 		"StatisticNotOfType": {resolved: latencyAsCounter, reference: []string{"r:1|c"}, candidate: []string{"r:1|c"}, kind: model.QuarantineUnable, detail: "the StatsD rule compares count and p95, which counter http.latency does not have"},
 		"GaugeMissing":       {resolved: depth, reference: []string{"r:3|g"}, kind: model.QuarantineUnmatched, detail: "candidate left out gauge queue.depth that the reference sent"},
 		"GaugeDiffers":       {resolved: depth, reference: []string{"r:3|g"}, candidate: []string{"r:4|g"}, kind: model.QuarantineDivergent, differences: changed(metric.Mean), detail: "gauge queue.depth: mean above the 0% upper bound"},
-		"Uncovered":          {resolved: resolution{outcome: uncovered, series: series("ruby.gc", metric.Counter, map[string]string{"pid": "42"}), scale: 1}, reference: []string{"r:1|c"}, kind: model.QuarantineUnable, detail: "no StatsD rule compares or ignores counter ruby.gc{pid} from the reference"},
+		"ExactEqual":         {resolved: exact, reference: []string{"r:3|g"}, candidate: []string{"r:3|g"}},
+		"ExactDiffers":       {resolved: exact, reference: []string{"r:3|g"}, candidate: []string{"r:4|g"}, kind: model.QuarantineDivergent, differences: changed(metric.Mean), detail: "gauge queue.exact: mean above the 0% upper bound"},
+		"ExactLeftOut":       {resolved: exact, reference: []string{"r:3|g"}, kind: model.QuarantineUnmatched, detail: "candidate left out gauge queue.exact that the reference sent"},
+		"OptionalLeftOut":    {resolved: optionalExact, reference: []string{"r:3|g"}},
+		"OptionalExtra":      {resolved: optionalExact, candidate: []string{"r:3|g"}, kind: model.QuarantineUnmatched, detail: "candidate sent gauge queue.exact that the reference did not"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			start := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
@@ -139,7 +179,7 @@ func TestWindowVerdicts(t *testing.T) {
 				}
 			}
 			reason, failed := None[model.QuarantineReason]().Get()
-			for _, judged := range counted.judge(newRunningTotals(), test.minimum) {
+			for _, judged := range counted.judge(newRunningTotals(), test.minimum, None[rules.Callbacks]()) {
 				if reason, failed = judged.reason.Get(); failed {
 					break
 				}
@@ -273,6 +313,63 @@ func TestComparatorStopsOnceTheCandidateIsQuarantined(t *testing.T) {
 	compare.judge(t.Context(), compare.origin.Add(2*time.Minute))
 
 	assert.Equal(t, 0, len(quarantines.reasons))
+}
+
+// Each rule decides what a comparator quarantines once a window is judged.
+func TestComparatorAppliesEachAction(t *testing.T) {
+	for name, test := range map[string]struct {
+		script    string
+		reference []string
+		candidate []string
+		kind      model.QuarantineKind
+		detail    string
+	}{
+		"MappedThenCompared":     {script: `egress.statsd("b").map(() => ({ name: "a" })); egress.statsd("a").compare({ total: {} });`, reference: []string{"a:10|c"}, candidate: []string{"b:10|c"}},
+		"MappedThenDiverges":     {script: `egress.statsd("b").map(() => ({ name: "a" })); egress.statsd("a").compare({ total: {} });`, reference: []string{"a:10|c"}, candidate: []string{"b:11|c"}, kind: model.QuarantineDivergent, detail: "counter a: running total above the 0% upper bound"},
+		"MatchedByNormalise":     {script: `egress.statsd("pool.*").match((m) => ({ name: "pool" }));`, reference: []string{"pool.1:4|c"}, candidate: []string{"pool.2:4|c"}},
+		"NormalisedDiverges":     {script: `egress.statsd("pool.*").match((m) => ({ name: "pool" }));`, reference: []string{"pool.1:4|c"}, candidate: []string{"pool.2:5|c"}, kind: model.QuarantineDivergent, detail: "counter pool: running total above the 0% upper bound"},
+		"FunctionAccepts":        {script: `egress.statsd("depth").compare((reference, candidate) => Math.abs(reference.mean! - candidate.mean!) <= 1);`, reference: []string{"depth:3|g"}, candidate: []string{"depth:4|g"}},
+		"FunctionRejects":        {script: `egress.statsd("depth").compare((reference, candidate) => Math.abs(reference.mean! - candidate.mean!) <= 1);`, reference: []string{"depth:3|g"}, candidate: []string{"depth:5|g"}, kind: model.QuarantineDivergent, detail: "gauge depth: the compare function rejected the statistics"},
+		"FunctionReadsCounts":    {script: `egress.statsd("latency").compare((reference, candidate) => reference.count === 2 && candidate.count === 1 && reference.p50 !== undefined && candidate.total === undefined);`, reference: []string{"latency:5:5|ms"}, candidate: []string{"latency:5|ms"}},
+		"FunctionLeftOut":        {script: `egress.statsd("depth").compare(() => true);`, reference: []string{"depth:3|g"}, kind: model.QuarantineUnmatched, detail: "candidate left out gauge depth that the reference sent"},
+		"FunctionThrows":         {script: `egress.statsd("depth").compare(() => { throw new Error("boom"); });`, reference: []string{"depth:3|g"}, candidate: []string{"depth:3|g"}, kind: model.QuarantineUnable, detail: "StatsD compare function for gauge depth failed: compare function threw an exception"},
+		"IgnoredReference":       {script: `egress.statsd("noise").ignore();`, reference: []string{"noise:3|c"}},
+		"IgnoredCandidate":       {script: `egress.statsd("noise").ignore();`, candidate: []string{"noise:3|c"}},
+		"OptionalLeftOut":        {script: `egress.statsd("retries").optional().compare({ total: {} }); egress.statsd("noise").ignore();`, reference: []string{"retries:3|c"}, candidate: []string{"noise:1|c"}},
+		"OptionalSent":           {script: `egress.statsd("retries").optional().compare({ total: {} });`, reference: []string{"retries:3|c"}, candidate: []string{"retries:3|c"}},
+		"OptionalDiverges":       {script: `egress.statsd("retries").optional().compare({ total: {} });`, reference: []string{"retries:3|c"}, candidate: []string{"retries:4|c"}, kind: model.QuarantineDivergent, detail: "counter retries: running total above the 0% upper bound"},
+		"RequiredLeftOut":        {script: `egress.statsd("retries").compare({ total: {} }); egress.statsd("noise").ignore();`, reference: []string{"retries:3|c"}, candidate: []string{"noise:1|c"}, kind: model.QuarantineUnmatched, detail: "candidate left out counter retries that the reference sent: running total below the 0% lower bound"},
+		"UndecidedMatches":       {script: `egress.statsd("noise").ignore();`, reference: []string{"depth:3|g"}, candidate: []string{"depth:3|g"}},
+		"UndecidedDiverges":      {script: `egress.statsd("noise").ignore();`, reference: []string{"depth:3|g"}, candidate: []string{"depth:4|g"}, kind: model.QuarantineDivergent, detail: "gauge depth: mean above the 0% upper bound"},
+		"UndecidedLeftOut":       {script: `egress.statsd("noise").ignore();`, reference: []string{"depth:3|g"}, candidate: []string{"noise:1|g"}, kind: model.QuarantineUnmatched, detail: "candidate left out gauge depth that the reference sent"},
+		"UndecidedCandidateOnly": {script: `egress.statsd("noise").ignore();`, candidate: []string{"depth:3|g"}, kind: model.QuarantineUnmatched, detail: "candidate sent gauge depth that the reference did not"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			quarantines := &recordingQuarantiner{}
+			config := NewConfig()
+			config.Window, config.Settle, config.CandidateStartupTimeout = time.Minute, 0, 0
+			config.FailingWindows, config.MinTotal = 1, 0
+			compare, err := newComparator(t.Context(), config, newScriptResolver(t, test.script), quarantines, proxy.NewCandidates(proxy.NewCandidatesConfig(), model.Egress, proxy.NewSharedQuarantine()))
+			assert.NoError(t, err)
+			at := compare.origin.Add(time.Second)
+			for _, datagram := range test.reference {
+				compare.add(t.Context(), observation{side: model.Reference, at: at, datagram: []byte(datagram)})
+			}
+			for _, datagram := range test.candidate {
+				compare.add(t.Context(), observation{side: model.Candidate, at: at, datagram: []byte(datagram)})
+			}
+
+			compare.judge(t.Context(), compare.origin.Add(2*time.Minute))
+
+			if test.kind == "" {
+				assert.Equal(t, []model.QuarantineReason(nil), quarantines.reasons)
+				return
+			}
+			assert.Equal(t, 1, len(quarantines.reasons))
+			assert.Equal(t, test.kind, quarantines.reasons[0].Kind)
+			assert.Contains(t, quarantines.reasons[0].Detail, test.detail)
+		})
+	}
 }
 
 // recordingQuarantiner records quarantine reasons.

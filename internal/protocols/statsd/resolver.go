@@ -8,7 +8,7 @@ import (
 	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/comparison"
-	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/statsd/metric"
 	"github.com/block/spectre/internal/protocols/statsd/scripted"
@@ -22,54 +22,20 @@ const (
 	compared outcome = "compared"
 	// ignored series are dropped.
 	ignored outcome = "ignored"
-	// uncovered series reached no rule that compares or ignores them.
-	uncovered outcome = "uncovered"
 )
 
 // resolution is what the rules make of one side's series: the series it is compared as,
 // the factor for its values, and how it is compared.
 type resolution struct {
-	outcome    outcome
-	series     metric.Series
-	scale      float64
+	outcome outcome
+	series  metric.Series
+	scale   float64
+	// optional lets the candidate leave the series out.
+	optional bool
+	// comparison is the statistics checked when function is absent.
 	comparison scripted.Comparison
-}
-
-// rule is a declared rule with its compiled name pattern.
-type rule struct {
-	declared scripted.Rule
-	name     *regexp.Regexp
-}
-
-// selects reports whether the rule selects series, running its tag callbacks.
-func (r rule) selects(callbacks scripted.Callbacks, series metric.Series) (bool, error) {
-	if !r.name.MatchString(series.Name) {
-		return false, nil
-	}
-	for _, tag := range r.declared.Selector.Tags {
-		switch tag := tag.(type) {
-		case scripted.TagValue:
-			if !tag.Selects(tagValue(series, tag.Name)) {
-				return false, nil
-			}
-		case scripted.TagScript:
-			selected, err := callbacks.Selects(tag.Callback, tagValue(series, tag.Name))
-			if err != nil || !selected {
-				return false, errors.WithStack(err)
-			}
-		}
-	}
-	return true, nil
-}
-
-func newRule(declared scripted.Rule) (rule, error) {
-	name, err := scripted.PatternExpression(declared.Selector.Pattern)
-	return rule{declared: declared, name: name}, errors.WithStack(err)
-}
-
-// action is what the rule does with the series it selects.
-func (r rule) action() scripted.Action {
-	return r.declared.Action
+	// function is the compare function that checks the sides' statistics.
+	function Option[int]
 }
 
 // tagValue is a series' tag, absent when the series has no such tag.
@@ -85,26 +51,27 @@ func tagValue(series metric.Series, name string) Option[string] {
 type resolver struct {
 	scripts  *comparison.Scripts
 	handle   scripted.Handle
-	rules    []rule
+	declared scripted.Declared
+	names    map[string]*regexp.Regexp
 	resolved map[string]resolution
 }
 
 func newResolver(scripts *comparison.Scripts, handle scripted.Handle) (*resolver, error) {
-	declared := handle.Declared(scripts.Program()).Rules
-	rules := make([]rule, 0, len(declared))
-	for _, declaredRule := range declared {
-		compiled, err := newRule(declaredRule)
+	declared := handle.Declared(scripts.Program())
+	names := map[string]*regexp.Regexp{}
+	for _, rule := range declared.Rules {
+		name, err := scripted.PatternExpression(rule.Selector.Pattern)
 		if err != nil {
-			return nil, err
+			return nil, errors.WithStack(err)
 		}
-		rules = append(rules, compiled)
+		names[rule.Selector.Pattern] = name
 	}
-	return &resolver{scripts: scripts, handle: handle, rules: rules, resolved: map[string]resolution{}}, nil
+	return &resolver{scripts: scripts, handle: handle, declared: declared, names: names, resolved: map[string]resolution{}}, nil
 }
 
-// declared reports whether scripts declared any StatsD rule.
-func (r *resolver) declared() bool {
-	return len(r.rules) > 0
+// hasRules reports whether scripts declared any StatsD rule.
+func (r *resolver) hasRules() bool {
+	return len(r.declared.Rules) > 0
 }
 
 // size is how many distinct series the resolver remembers.
@@ -112,7 +79,7 @@ func (r *resolver) size() int {
 	return len(r.resolved)
 }
 
-// resolve returns the resolution of each of side's series, running the rules' callbacks
+// resolve returns the resolution of each of side's series, running the rules' functions
 // in one evaluator for those not seen before. fresh lists the series seen for the first time.
 func (r *resolver) resolve(ctx context.Context, side model.Side, series []metric.Series) (resolutions []resolution, fresh []int, err error) {
 	resolutions = make([]resolution, len(series))
@@ -126,8 +93,7 @@ func (r *resolver) resolve(ctx context.Context, side model.Side, series []metric
 	if len(fresh) == 0 {
 		return resolutions, nil, nil
 	}
-	err = r.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
-		callbacks := r.handle.Instance(evaluator)
+	err = r.run(ctx, func(callbacks rules.Callbacks) error {
 		for _, index := range fresh {
 			resolved, err := r.apply(callbacks, side, series[index])
 			if err != nil {
@@ -141,36 +107,71 @@ func (r *resolver) resolve(ctx context.Context, side model.Side, series []metric
 	return resolutions, fresh, errors.WithStack(err)
 }
 
-// apply runs the rules in order: a mapping passes its series on, and a comparison or an ignore decides.
-func (r *resolver) apply(callbacks scripted.Callbacks, side model.Side, raw metric.Series) (resolution, error) {
-	current := resolution{outcome: uncovered, series: raw, scale: 1}
-	for _, candidateRule := range r.rules {
-		selected, err := candidateRule.selects(callbacks, current.series)
-		if err != nil {
-			return resolution{}, err
+// run calls run with the rules' functions in a fresh evaluator.
+func (r *resolver) run(ctx context.Context, run func(callbacks rules.Callbacks) error) error {
+	return errors.WithStack(rules.Run(ctx, r.scripts, r.handle, run))
+}
+
+// selects reports whether the selector selects a series, running its tag functions. The first
+// failure is left in failure, and selects nothing after it.
+func (r *resolver) selects(callbacks rules.Callbacks, failure *error) func(selector scripted.Selector, payload scripted.Mapped) bool {
+	return func(selector scripted.Selector, payload scripted.Mapped) bool {
+		if *failure != nil || !r.names[selector.Pattern].MatchString(payload.Series.Name) {
+			return false
 		}
-		if !selected {
-			continue
+		for _, tag := range selector.Tags {
+			switch tag := tag.(type) {
+			case scripted.TagValue:
+				if !tag.Selects(tagValue(payload.Series, tag.Name)) {
+					return false
+				}
+			case scripted.TagScript:
+				selected, err := scripted.Selects(callbacks, tag.Callback, tagValue(payload.Series, tag.Name))
+				if err != nil {
+					*failure = err
+				}
+				if err != nil || !selected {
+					return false
+				}
+			}
 		}
-		switch action := candidateRule.action().(type) {
-		case scripted.ActionMap:
-			mapped, err := callbacks.Map(action.Callback, side, current.series)
+		return true
+	}
+}
+
+// apply resolves a series by the rules in order: a map rule passes its series on, and the first
+// other rule that selects it decides. A series that no rule decides is matched.
+func (r *resolver) apply(callbacks rules.Callbacks, side model.Side, raw metric.Series) (resolution, error) {
+	var failure error
+	mapping := func(action rules.ActionMap, side model.Side, payload scripted.Mapped) (scripted.Mapped, error) {
+		mapped, err := callbacks.Map(action.Callback, scripted.MapCodec(payload.Series), side, payload)
+		mapped.Scale *= payload.Scale
+		return mapped, errors.WithStack(err)
+	}
+	resolved, err := rules.Resolve(r.declared.Rules, side, scripted.Mapped{Series: raw, Scale: 1}, r.selects(callbacks, &failure), mapping)
+	if err != nil || failure != nil {
+		return resolution{}, errors.WithStack(errors.Join(err, failure))
+	}
+	payload := resolved.Payload
+	current := resolution{outcome: compared, series: payload.Series, scale: payload.Scale, optional: resolved.Optional(), comparison: scripted.Exact()}
+	switch action := resolved.Action().(type) {
+	case rules.ActionIgnore:
+		current.outcome = ignored
+	case rules.ActionMatch:
+		if normalise, normalises := action.Normalise.Get(); normalises {
+			normalised, err := callbacks.Normalise(normalise, scripted.NormaliseCodec(payload.Series), payload)
 			if err != nil {
 				return resolution{}, errors.WithStack(err)
 			}
-			value, kept := mapped.Get()
-			if !kept {
-				current.outcome = ignored
-				return current, nil
-			}
-			current.series, current.scale = value.Series, current.scale*value.Scale
-		case scripted.ActionCompare:
-			current.outcome, current.comparison = compared, action.Comparison
-			return current, nil
-		case scripted.ActionIgnore:
-			current.outcome = ignored
-			return current, nil
+			current.series = normalised.Series
 		}
+	case rules.ActionCompare:
+		if tolerance, tolerates := action.Tolerance.Get(); tolerates {
+			current.comparison = r.declared.Tolerances[tolerance]
+		}
+		current.function = action.Callback
+	case rules.ActionMap, rules.ActionCombine, rules.ActionSplit:
+		return resolution{}, errors.New("StatsD rule has an action that StatsD does not support")
 	}
 	return current, nil
 }

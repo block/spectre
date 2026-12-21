@@ -21,10 +21,26 @@ const statsdScript = `
 	egress.statsd("**").ignore();
 `
 
+// statsdRulesScript lets the candidate leave out retries, compares depth by a function, and
+// drops noise. Series sort by name, so a sentinel named last is judged after the others.
+const statsdRulesScript = `
+	import { egress } from "spectre";
+
+	egress.statsd("retries").optional().compare({ total: {} });
+	egress.statsd("depth").compare((reference, candidate) => candidate.mean! <= reference.mean!);
+	egress.statsd("zz.sentinel").match();
+	egress.statsd("**").ignore();
+`
+
 func statsdMirror(t *testing.T) *it.Mirror {
 	t.Helper()
+	return statsdMirrorWith(t, statsdScript)
+}
+
+func statsdMirrorWith(t *testing.T, script string) *it.Mirror {
+	t.Helper()
 	return it.Start(t,
-		it.Scripts(statsdScript),
+		it.Scripts(script),
 		it.WithStatsD(),
 		it.Reference(sampleService()),
 		it.Candidate(sampleService()),
@@ -60,4 +76,21 @@ func TestDivergentStatsDTotalQuarantinesCandidate(t *testing.T) {
 	m.StatsD().SendCandidate("framework.actions.search.responses:20|c|#code:200")
 	m.StatsD().ExpectForwarded("framework.actions.search.responses:10|c|#code:200")
 	m.ExpectQuarantineDetailPrefix(it.DivergentStatsD("http.responses{code}", model.Difference{Path: "total", Change: model.ChangeChanged, Count: 1}), "counter http.responses{code}: running total above the 10% upper bound, in the 200ms window from ")
+}
+
+func TestOptionalAndIgnoredStatsDMetricsPassWhenTheCandidateLeavesThemOut(t *testing.T) {
+	m := statsdMirrorWith(t, statsdRulesScript)
+
+	m.StatsD().SendReference("retries:3|c\nnoise.requests:4|c\nzz.sentinel:1|c")
+	m.StatsD().ExpectForwarded("retries:3|c\nnoise.requests:4|c\nzz.sentinel:1|c")
+	m.ExpectQuarantineDetailPrefix(it.UnmatchedStatsD("zz.sentinel"), "candidate left out counter zz.sentinel that the reference sent: running total below the 0% lower bound, in the 200ms window from ")
+}
+
+func TestStatsDCompareFunctionRejectingTheStatisticsQuarantinesCandidate(t *testing.T) {
+	m := statsdMirrorWith(t, statsdRulesScript)
+
+	m.StatsD().SendReference("depth:3|g")
+	m.StatsD().SendCandidate("depth:5|g")
+	m.StatsD().ExpectForwarded("depth:3|g")
+	m.ExpectQuarantineDetailPrefix(it.DivergentStatsD("depth", model.Difference{Path: "statistics", Change: model.ChangeChanged, Count: 1}), "gauge depth: the compare function rejected the statistics, in the 200ms window from ")
 }

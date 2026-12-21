@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/DataDog/sketches-go/ddsketch/mapping"
+	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/statsd/metric"
 	"github.com/block/spectre/internal/protocols/statsd/scripted"
@@ -67,16 +69,21 @@ type judgement struct {
 	reason Option[model.QuarantineReason]
 }
 
+// scripted reports whether judging the window runs a rule's function.
+func (w *window) scripted() bool {
+	return slices.ContainsFunc(slices.Collect(maps.Values(w.series)), (*windowSeries).comparesByFunction)
+}
+
 // judge adds the window's totals and counts to the running totals, then judges each series
 // in key order. Running totals are compared once either side's reaches minimum.
-func (w *window) judge(totals *runningTotals, minimum float64) []judgement {
+func (w *window) judge(totals *runningTotals, minimum float64, callbacks Option[rules.Callbacks]) []judgement {
 	keys := slices.Sorted(maps.Keys(w.series))
 	for _, key := range keys {
 		w.series[key].accumulate(key, totals)
 	}
 	judgements := make([]judgement, 0, len(keys))
 	for _, key := range keys {
-		judgements = append(judgements, judgement{key: key, reason: w.series[key].verdict(totals.sides(key), minimum)})
+		judgements = append(judgements, judgement{key: key, reason: w.series[key].verdict(totals.sides(key), minimum, callbacks)})
 	}
 	return judgements
 }
@@ -104,7 +111,7 @@ func (s *windowSeries) add(side model.Side, sample metric.Sample, scale float64)
 // accumulate adds each side's total or count to the running totals, if the rule compares it.
 func (s *windowSeries) accumulate(key string, totals *runningTotals) {
 	measure := s.resolution.series.Type.Class().Measure()
-	if s.resolution.outcome != compared || !measure.Accumulates() {
+	if s.resolution.outcome != compared || s.resolution.function.Ok() || !measure.Accumulates() || s.leftOut() {
 		return
 	}
 	for side, values := range s.sides {
@@ -112,16 +119,26 @@ func (s *windowSeries) accumulate(key string, totals *runningTotals) {
 	}
 }
 
+// comparesByFunction reports whether judging the series runs a compare function, which needs both sides.
+func (s *windowSeries) comparesByFunction() bool {
+	return s.resolution.function.Ok() && len(s.sides) == 2
+}
+
+// leftOut reports whether the candidate sent an optional series in no part of the window.
+func (s *windowSeries) leftOut() bool {
+	_, fromCandidate := s.sides[model.Candidate]
+	return s.resolution.optional && !fromCandidate
+}
+
 // verdict is why the series quarantines the candidate, if it does. Totals and counts are
 // judged on the sides' running totals. Reasons never quote values.
-func (s *windowSeries) verdict(running map[model.Side]float64, minimum float64) Option[model.QuarantineReason] {
+func (s *windowSeries) verdict(running map[model.Side]float64, minimum float64, callbacks Option[rules.Callbacks]) Option[model.QuarantineReason] {
 	series := s.resolution.series
-	if s.resolution.outcome == uncovered {
-		sender := model.Reference
-		if _, fromReference := s.sides[model.Reference]; !fromReference {
-			sender = model.Candidate
-		}
-		return s.fail(model.QuarantineUnable, nil, "no StatsD rule compares or ignores %s %s from the %s", series.Type, series.Route(), sender)
+	if s.leftOut() {
+		return None[model.QuarantineReason]()
+	}
+	if function, compares := s.resolution.function.Get(); compares {
+		return s.verdictByFunction(function, callbacks)
 	}
 	class := series.Type.Class()
 	checks := s.resolution.comparison.For(class)
@@ -169,6 +186,30 @@ func (s *windowSeries) verdict(running map[model.Side]float64, minimum float64) 
 		return s.fail(model.QuarantineUnmatched, nil, "candidate left out %s %s that the reference sent: %s", class, series.Route(), reasons)
 	}
 	return s.fail(model.QuarantineDivergent, differences, "%s %s: %s", class, series.Route(), reasons)
+}
+
+// verdictByFunction judges the series by a compare function of both sides' statistics, which
+// both sides must have sent in the window.
+func (s *windowSeries) verdictByFunction(function int, callbacks Option[rules.Callbacks]) Option[model.QuarantineReason] {
+	series := s.resolution.series
+	class := series.Type.Class()
+	reference, hasReference := s.sides[model.Reference]
+	candidate, hasCandidate := s.sides[model.Candidate]
+	switch {
+	case !hasReference:
+		return s.fail(model.QuarantineUnmatched, nil, "candidate sent %s %s that the reference did not", class, series.Route())
+	case !hasCandidate:
+		return s.fail(model.QuarantineUnmatched, nil, "candidate left out %s %s that the reference sent", class, series.Route())
+	}
+	accepted, err := compareByFunction(callbacks, function, reference.statistics(), candidate.statistics())
+	switch {
+	case err != nil:
+		return s.fail(model.QuarantineUnable, nil, "StatsD compare function for %s %s failed: %v", class, series.Route(), err)
+	case !accepted:
+		differences := []model.Difference{{Path: "statistics", Change: model.ChangeChanged, Count: 1}}
+		return s.fail(model.QuarantineDivergent, differences, "%s %s: the compare function rejected the statistics", class, series.Route())
+	}
+	return None[model.QuarantineReason]()
 }
 
 // presence judges a series that only one side sent in the window, and whose rule checks no
@@ -223,4 +264,14 @@ func joinStatistics(statistics []metric.Statistic) string {
 		return strings.Join(names, "")
 	}
 	return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+}
+
+// compareByFunction runs a compare function, which needs the rules' callbacks.
+func compareByFunction(callbacks Option[rules.Callbacks], function int, reference, candidate scripted.Statistics) (bool, error) {
+	available, ok := callbacks.Get()
+	if !ok {
+		return false, errors.New("no evaluator for the compare function")
+	}
+	accepted, err := available.Compare(function, scripted.StatisticsCodec(), reference, candidate)
+	return accepted, errors.WithStack(err)
 }
