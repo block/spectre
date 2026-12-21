@@ -214,7 +214,7 @@ func TestRedisReferenceReplySplitsIntoCandidateReplies(t *testing.T) {
 	redis := redisMirrorWith(t, `
 		import { egress } from "spectre";
 
-		egress.redis.commands("GET fee_plan:*").replaces("MGET").using((command, reply, [get]) => {
+		egress.redis("MGET").replacedBy("GET fee_plan:*").using((command, reply, [get]) => {
 			if (command.kind === "generic" && Array.isArray(reply)) {
 				command.arguments.forEach((key, index) => get(key, reply[index]));
 			}

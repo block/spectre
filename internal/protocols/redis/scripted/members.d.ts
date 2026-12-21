@@ -20,26 +20,24 @@ declare module "spectre" {
     /** Reports the selected commands under the rule's pattern, and pairs them by their payload, or by what normalise returns for it. */
     match(normalise?: (command: RedisCommand) => RedisCommand): void;
     /** Maps each side's selected commands, then applies the later rules to the result. Replies are not mapped. */
-    map(mapping: (command: RedisCommand, side: "reference" | "candidate") => RedisCommand): void;
+    map(mapping: Mapping<RedisCommand, RedisCommand>): void;
     /** Pairs the selected commands by name and first key, then checks the rest by the comparison, or by the function. */
     compare(comparison: RedisComparison | ((reference: RedisCommand, candidate: RedisCommand) => boolean)): void;
     /** Never pairs the reference's selected commands. The candidate's are quarantined, as nothing answers them. */
     ignore(): void;
     /** Answers the selected candidate commands from the reference's commands that the source patterns select. */
     replaces(...sources: string[]): EgressRedisCombination;
+    /** Splits the reply of the selected reference commands into replies to the candidate's commands that the target patterns select. */
+    replacedBy(...targets: string[]): EgressRedisSplit;
   }
   /** Answers a candidate command from the reference commands it claims. */
   export interface EgressRedisCombination {
     /** Returns a candidate command's reply from the command and claims, one per source; a claimed reply answers nothing else. */
     using(combine: (command: RedisCommand, claims: RedisClaim[]) => RedisReply): void;
   }
-  /** Names the one reference command that the candidate's commands replace. */
-  export interface EgressRedisCommands {
-    replaces(source: string): EgressRedisSplit;
-  }
   /** Splits a reference command's reply into replies to the candidate's commands. */
   export interface EgressRedisSplit {
-    /** Offers each reference reply's parts, one offer per candidate pattern; a candidate command claims the part offered with its arguments. */
+    /** Offers each reference reply's parts, one offer per target; a candidate command claims the part offered with its arguments. */
     using(split: (command: RedisCommand, reply: RedisReply, offers: RedisOffer[]) => void): void;
   }
   /**
@@ -47,13 +45,7 @@ declare module "spectre" {
    * the command's first key. In it, "*" and "{name}" match within a ":"-separated segment, and "**"
    * across segments.
    */
-  export interface EgressRedis {
-    (pattern: string): EgressRedisRule;
-    /** Starts a replacement of one reference command by candidate commands matching the patterns. */
-    commands(...patterns: string[]): EgressRedisCommands;
-  }
   export interface Egress {
-    /** The service's Redis commands. */
-    redis: EgressRedis;
+    redis(pattern: string): EgressRedisRule;
   }
 }

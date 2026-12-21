@@ -14,6 +14,7 @@ import (
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/httpservice/health"
 	"github.com/block/spectre/internal/logger"
@@ -324,7 +325,7 @@ func (s *Server) compare(ctx context.Context, references []command.Command, cand
 		return true
 	}
 	for index, candidate := range candidates {
-		action, compares := candidate.Action.(scripted.ActionCompare)
+		action, compares := candidate.Action.(rules.ActionCompare)
 		if !compares {
 			continue
 		}
@@ -342,11 +343,11 @@ func (s *Server) compare(ctx context.Context, references []command.Command, cand
 }
 
 // split offers the parts that a replacement splits a reference command's reply into, in its stead.
-func (s *Server) split(ctx context.Context, action scripted.ActionSplit, whole unit) {
+func (s *Server) split(ctx context.Context, callback int, targets []string, whole unit) {
 	offered := []unit{}
 	replied := scripted.Replied{Command: whole.commands[0], Reply: whole.reply}
-	err := s.routes.Split(ctx, action, replied, func(index int, arguments []string, part resp.Value) error {
-		built, err := scripted.Arguments(action.Commands[index], arguments)
+	err := s.routes.Split(ctx, callback, targets, replied, func(index int, arguments []string, part resp.Value) error {
+		built, err := scripted.Arguments(targets[index], arguments)
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -486,9 +487,10 @@ func (s *savedReply) translate(shapes []command.Reply) (resp.Value, error) {
 	return resp.Value{Kind: s.reply.Kind, Elements: elements}, nil
 }
 
-// combine answers a candidate command from claims of the reference's commands, one per source.
-func (s *Server) combine(ctx context.Context, action scripted.ActionCombine, read command.Command, claims []scripted.Claim) (resp.Value, error) {
-	return errors.WithStack2(s.routes.Combine(ctx, action, read, claims))
+// combine answers a candidate command, with the using function at callback, from claims of the
+// reference's commands, one per source.
+func (s *Server) combine(ctx context.Context, callback int, read command.Command, claims []scripted.Claim) (resp.Value, error) {
+	return errors.WithStack2(s.routes.Combine(ctx, callback, read, claims))
 }
 
 // claimSource returns the reply of the reference's command of a source pattern with arguments after its name.

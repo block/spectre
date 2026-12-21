@@ -11,6 +11,7 @@ import (
 
 	"github.com/block/spectre/internal/comparison"
 	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/redis/command"
 	"github.com/block/spectre/internal/protocols/redis/resp"
@@ -27,21 +28,28 @@ func TestDeclaresRulesInOrder(t *testing.T) {
 		egress.redis("SET lock:*").compare((reference, candidate) => true);
 		egress.redis("INCR hits").ignore();
 		egress.redis("MGET").replaces("GET fee_plan:*").using((command, claims) => null);
-		egress.redis.commands("GET a:*", "GET b:*").replaces("MGET").using((command, reply, offers) => {});
+		egress.redis("MGET").replacedBy("GET a:*", "GET b:*").using((command, reply, offers) => {});
 		egress.redis("PING").optional();
 	`)
 	assert.NoError(t, err)
 
-	assert.Equal(t, scripted.Declarations{Rules: []scripted.Rule{
-		{Pattern: "GET fee_plan:{merchant}", Action: scripted.ActionMatch{}},
-		{Pattern: "lpush request_log:**", Optional: true, Action: scripted.ActionMatch{Normalise: Some(0)}},
-		{Pattern: "GET plan:*", Action: scripted.ActionMap{Callback: 0}},
-		{Pattern: "SET session:*", Action: scripted.ActionCompare{ExpireMs: Some[int64](1000)}},
-		{Pattern: "SET lock:*", Action: scripted.ActionCompare{Callback: Some(0)}},
-		{Pattern: "INCR hits", Action: scripted.ActionIgnore{}},
-		{Pattern: "MGET", Action: scripted.ActionCombine{Replacement: 0, Sources: []string{"GET fee_plan:*"}}},
-		{Pattern: "MGET", Action: scripted.ActionSplit{Replacement: 1, Commands: []string{"GET a:*", "GET b:*"}}},
-	}}, handle.Declared(loaded.Program()))
+	none := []schema.TypeRef{}
+	assert.Equal(t, scripted.Declarations{
+		Rules: []rules.Rule[string]{
+			{Selector: "GET fee_plan:{merchant}", Action: rules.ActionMatch{Types: none}},
+			{Selector: "lpush request_log:**", Optional: true, Action: rules.ActionMatch{Types: none, Normalise: Some(0)}},
+			{Selector: "GET plan:*", Action: rules.ActionMap{Types: none, Callback: 0}},
+			{Selector: "SET session:*", Action: rules.ActionCompare{Types: none, Tolerance: Some(0)}},
+			{Selector: "SET lock:*", Action: rules.ActionCompare{Types: none, Callback: Some(0)}},
+			{Selector: "INCR hits", Action: rules.ActionIgnore{}},
+			{Selector: "MGET", Action: rules.ActionCombine{Callback: 0, Sources: []string{"GET fee_plan:*"}}},
+			{Selector: "MGET", Action: rules.ActionSplit{Callback: 1, Targets: []string{"GET a:*", "GET b:*"}}},
+			{Selector: "GET fee_plan:*", Action: rules.ActionMatch{}},
+			{Selector: "GET a:*", Action: rules.ActionMatch{}},
+			{Selector: "GET b:*", Action: rules.ActionMatch{}},
+		},
+		Tolerances: []int64{1000},
+	}, handle.Declared(loaded.Program()))
 }
 
 func TestRejectsInvalidRules(t *testing.T) {
@@ -53,7 +61,7 @@ func TestRejectsInvalidRules(t *testing.T) {
 		"CompareUnknown":     `egress.redis("SET a").compare({ ttl: 1 } as never);`,
 		"CompareFraction":    `egress.redis("SET a").compare({ expireMs: 0.5 });`,
 		"NoSources":          `egress.redis("MGET").replaces().using(() => null);`,
-		"TwoSplitSources":    `egress.redis.commands("GET a").replaces("MGET", "MGET" as never).using(() => {});`,
+		"NoTargets":          `egress.redis("MGET").replacedBy().using(() => {});`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, _, err := load(t, rule)
@@ -104,7 +112,7 @@ func TestMapRulesMapCommandsForTheLaterRules(t *testing.T) {
 	mapped := command.Generic{Name: "GET", Arguments: []string{"fee_plan:7"}}
 
 	assert.Equal(t, scripted.Resolved{
-		Route: "GET fee_plan:{merchant}", Command: mapped, Pairing: mapped, Action: scripted.ActionMatch{},
+		Route: "GET fee_plan:{merchant}", Command: mapped, Pairing: mapped, Action: rules.ActionMatch{},
 	}, resolve(t, routes, model.Candidate, "GET", "feeplan:7"))
 	assert.Equal(t, model.Route("GET"), resolve(t, routes, model.Reference, "GET", "feeplan:7").Route)
 }
@@ -149,7 +157,7 @@ func TestCompareRulesCheckPairedCommands(t *testing.T) {
 			reference := resolve(t, routes, model.Reference, test.reference...)
 			candidate := resolve(t, routes, model.Candidate, test.candidate...)
 			assert.Equal(t, reference.Pairing, candidate.Pairing)
-			action, compares := candidate.Action.(scripted.ActionCompare)
+			action, compares := candidate.Action.(rules.ActionCompare)
 			assert.True(t, compares)
 			equivalent, err := routes.Compare(t.Context(), action, reference.Command, candidate.Command)
 			assert.NoError(t, err)
@@ -183,7 +191,7 @@ func TestFieldNormalisersApplyToPayloads(t *testing.T) {
 		assert.NoError(t, err)
 		payload, err := schema.Decode(declared, data)
 		assert.NoError(t, err)
-		hashed, err := loaded.Hash(t.Context(), "redis", model.Reference, payload)
+		hashed, _, err := loaded.Identify(t.Context(), "redis", model.Reference, payload)
 		assert.NoError(t, err)
 		return hashed
 	}
@@ -232,7 +240,7 @@ func TestReplacementsCombineAndSplitReplies(t *testing.T) {
 	routes := newRoutes(t, `
 		egress.redis("MGET").replaces("GET fee_plan:*").using((command, [get]) =>
 			command.kind === "generic" ? command.arguments.map((key) => get(key)) : null);
-		egress.redis.commands("GET fee_plan:*").replaces("MGET").using((command, reply, [get]) => {
+		egress.redis("MGET").replacedBy("GET fee_plan:*").using((command, reply, [get]) => {
 			if (command.kind === "generic" && Array.isArray(reply)) {
 				command.arguments.forEach((key, index) => get(key, reply[index]));
 			}
@@ -245,7 +253,7 @@ func TestReplacementsCombineAndSplitReplies(t *testing.T) {
 	}
 	mget := resolve(t, routes, model.Candidate, "MGET", "fee_plan:7", "fee_plan:8")
 
-	reply, err := routes.Combine(t.Context(), mget.Action.(scripted.ActionCombine), mget.Command, []scripted.Claim{claim})
+	reply, err := routes.Combine(t.Context(), mget.Action.(rules.ActionCombine).Callback, mget.Command, []scripted.Claim{claim})
 	assert.NoError(t, err)
 	assert.Equal(t, resp.List(resp.Bulk([]byte("plan fee_plan:7")), resp.Bulk([]byte("plan fee_plan:8"))), reply)
 	assert.Equal(t, []string{"fee_plan:7", "fee_plan:8"}, claimed)
@@ -256,7 +264,7 @@ func TestReplacementsCombineAndSplitReplies(t *testing.T) {
 	}
 	offers := []offer{}
 	replied := scripted.Replied{Command: mget.Command, Reply: resp.List(resp.Bulk([]byte("flat")), resp.NilBulk())}
-	split := routes.Split(t.Context(), scripted.ActionSplit{Replacement: 1, Commands: []string{"GET fee_plan:*"}}, replied, func(_ int, arguments []string, reply resp.Value) error {
+	split := routes.Split(t.Context(), 1, []string{"GET fee_plan:*"}, replied, func(_ int, arguments []string, reply resp.Value) error {
 		offers = append(offers, offer{arguments: arguments, reply: reply})
 		return nil
 	})

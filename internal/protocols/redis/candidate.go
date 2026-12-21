@@ -9,6 +9,7 @@ import (
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
@@ -88,12 +89,12 @@ func (c *candidateConn) handle(sent command.Sent) (reply resp.Value, quit bool) 
 // same command, or from a replacement's. A command whose rule ignores the reference's has no answer.
 func (c *candidateConn) answer(sent command.Sent, resolved scripted.Resolved, shape command.Reply) resp.Value {
 	switch action := resolved.Action.(type) {
-	case scripted.ActionIgnore:
+	case rules.ActionIgnore:
 		c.server.quarantine(c.ctx, model.QuarantineUnmatched, resolved.Route, "candidate sent a command whose rule ignores the reference's")
 		return refusal("the reference's commands are ignored")
-	case scripted.ActionCombine:
+	case rules.ActionCombine:
 		return c.combine(sent, action, resolved.Route, resolved.Command)
-	case scripted.ActionMatch, scripted.ActionMap, scripted.ActionCompare, scripted.ActionSplit:
+	case rules.ActionMatch, rules.ActionMap, rules.ActionCompare, rules.ActionSplit:
 	}
 	pairing := command.Pairing{DB: c.db, Command: Some(resolved.Pairing)}
 	return c.claim(resolved.Route, sent.RequestID, sent.Malformed, pairing, []command.Reply{shape}, []scripted.Resolved{resolved})
@@ -114,7 +115,9 @@ func (c *candidateConn) start(ctx context.Context, stop context.CancelFunc, rout
 }
 
 // combine answers a command with the reply a replacement builds from the reference replies it claims.
-func (c *candidateConn) combine(sent command.Sent, action scripted.ActionCombine, route model.Route, read command.Command) resp.Value {
+//
+//nolint:narrowdeps // The action is the replacement that the command's rule declares.
+func (c *candidateConn) combine(sent command.Sent, action rules.ActionCombine, route model.Route, read command.Command) resp.Value {
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
 	finish, refused := c.start(ctx, cancel, route, sent.Malformed)
@@ -128,7 +131,7 @@ func (c *candidateConn) combine(sent command.Sent, action scripted.ActionCombine
 			return c.server.claimSource(ctx, sent.RequestID, c.db, source, arguments)
 		})
 	}
-	reply, err := c.server.combine(ctx, action, read, claims)
+	reply, err := c.server.combine(ctx, action.Callback, read, claims)
 	if failed, claimFailed := errors.AsType[claimError](err); claimFailed {
 		logger.FromContext(ctx).DebugContext(ctx, "Candidate Redis replacement claimed no reference reply", "error", failed)
 		return refusal("no matching reference reply")

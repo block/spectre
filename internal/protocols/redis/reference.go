@@ -9,6 +9,7 @@ import (
 
 	. "github.com/alecthomas/types/optional"
 
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/logger"
 	"github.com/block/spectre/internal/model"
@@ -228,7 +229,7 @@ func (r *referenceConn) followPaired(sent command.Sent, reply resp.Value) {
 	if !ok {
 		return
 	}
-	if _, ignored := resolved.Action.(scripted.ActionIgnore); ignored {
+	if _, ignored := resolved.Action.(rules.ActionIgnore); ignored {
 		return
 	}
 	requestID, ok := r.requestID(resolved.Route, sent.RequestID, sent.Malformed)
@@ -240,8 +241,8 @@ func (r *referenceConn) followPaired(sent command.Sent, reply resp.Value) {
 		pairing: command.Pairing{DB: r.db, Command: Some(resolved.Pairing)}, shapes: []command.Reply{shape},
 		commands: []command.Command{resolved.Command},
 	}
-	if split, splits := resolved.Action.(scripted.ActionSplit); splits {
-		r.server.split(r.ctx, split, offered)
+	if split, splits := resolved.Action.(rules.ActionSplit); splits {
+		r.server.split(r.ctx, split.Callback, split.Targets, offered)
 		return
 	}
 	r.server.offer(r.ctx, offered)

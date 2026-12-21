@@ -1277,7 +1277,7 @@ return:
   instead. A candidate command that fails the check quarantines the candidate
   as `divergent`.
 - `.ignore()` never pairs the reference's commands, such as ones that only the
-  reference sends. A candidate command that the rule selects quarantines the
+  reference sends, whether or not they belong to a request. A candidate command that the rule selects quarantines the
   candidate as `unmatched`, as nothing answers it.
 
 The functions see commands as their `spectre.redis` payloads. A compare rule
@@ -1297,7 +1297,7 @@ egress.redis("MGET").replaces("GET fee_plan:*").using((command, [get]) =>
   command.kind === "generic" ? command.arguments.map((key) => get(key)) : null);
 
 // The candidate reads with a GET per key what the reference read with one MGET.
-egress.redis.commands("GET fee_plan:*").replaces("MGET").using((command, reply, [get]) => {
+egress.redis("MGET").replacedBy("GET fee_plan:*").using((command, reply, [get]) => {
   if (command.kind === "generic" && Array.isArray(reply)) {
     command.arguments.forEach((key, index) => get(key, reply[index]));
   }
@@ -1308,8 +1308,9 @@ A combining `using` function gets the candidate's command and one claim per
 source pattern. A claim takes the source command's arguments after its name,
 waits for the reference's reply to that command in the same request, and
 returns it. A reply that a claim takes answers nothing else. The function
-returns the candidate's reply. A splitting `using` function gets the
-reference's command, its reply, and one offer per candidate pattern. An offer
+returns the candidate's reply. A splitting `using` function, declared with
+`replacedBy` on the reference's command, gets that command, its reply, and one
+offer per target pattern. An offer
 takes a candidate command's arguments after its name, then the reply that
 command gets. Replies are as RESP2 has them: a bulk string is a string, an
 integer a number, a null `null`, an array an array, and status and error

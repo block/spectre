@@ -4,13 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"slices"
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 
 	"github.com/block/spectre/internal/comparison"
-	"github.com/block/spectre/internal/comparison/javascript"
+	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/model"
 	"github.com/block/spectre/internal/protocols/redis/command"
 	"github.com/block/spectre/internal/protocols/redis/resp"
@@ -18,33 +17,12 @@ import (
 
 // Routes resolves commands by the rules that scripts declared.
 type Routes struct {
-	scripts *comparison.Scripts
-	handle  Handle
-	rules   []compiled
+	scripts  *comparison.Scripts
+	handle   Handle
+	declared Declarations
+	patterns map[string]pattern
 	// scripted reports whether resolving a command may call a rule's function.
 	scripted bool
-}
-
-// compiled is a rule with its pattern read.
-type compiled struct {
-	rule    Rule
-	pattern pattern
-}
-
-func newCompiled(rule Rule) (compiled, error) {
-	read, err := compile(rule.Pattern)
-	return compiled{rule: rule, pattern: read}, err
-}
-
-// matches reports whether the rule selects a command.
-func (c compiled) matches(read command.Command) bool {
-	return c.pattern.matches(read)
-}
-
-// mapping is the rule's map action, if it is a map rule.
-func (c compiled) mapping() (ActionMap, bool) {
-	mapping, maps := c.rule.Action.(ActionMap)
-	return mapping, maps
 }
 
 // Resolved is what the rules make of a command.
@@ -58,143 +36,105 @@ type Resolved struct {
 	// Pairing is what the command pairs by.
 	Pairing command.Command
 	// Action is the deciding rule's action, which is matching for a command no rule selects.
-	Action Action
+	Action rules.Action
 }
 
-// NewRoutes reads the rules that scripts declared through the handle's binding. The other side's
-// patterns of replacements route as match rules, after the declared rules.
+// NewRoutes reads the rules that scripts declared through the handle's binding.
 func NewRoutes(scripts *comparison.Scripts, handle Handle) (*Routes, error) {
-	declared := handle.Declared(scripts.Program()).Rules
-	routes := &Routes{scripts: scripts, handle: handle, scripted: slices.ContainsFunc(declared, resolvesWithFunction)}
-	implied := []Rule{}
-	for _, rule := range declared {
-		implied = append(implied, impliedRules(rule.Action)...)
-	}
-	for _, rule := range append(declared, implied...) {
-		read, err := newCompiled(rule)
+	declared := handle.Declared(scripts.Program())
+	routes := &Routes{scripts: scripts, handle: handle, declared: declared, patterns: map[string]pattern{}, scripted: rules.Scripted(declared.Rules)}
+	for _, rule := range declared.Rules {
+		read, err := compile(rule.Selector)
 		if err != nil {
 			return nil, err
 		}
-		routes.rules = append(routes.rules, read)
+		routes.patterns[rule.Selector] = read
 	}
 	return routes, nil
-}
-
-// resolvesWithFunction reports whether resolving a command that the rule selects calls a function.
-func resolvesWithFunction(rule Rule) bool {
-	switch action := rule.Action.(type) {
-	case ActionMatch:
-		return action.Normalise.Ok()
-	case ActionMap:
-		return true
-	case ActionCompare, ActionIgnore, ActionCombine, ActionSplit:
-	}
-	return false
-}
-
-// impliedRules are the match rules of the patterns on the other side of a replacement.
-func impliedRules(action Action) []Rule {
-	switch action := action.(type) {
-	case ActionCombine:
-		return matchRules(action.Sources)
-	case ActionSplit:
-		return matchRules(action.Commands)
-	case ActionMatch, ActionMap, ActionCompare, ActionIgnore:
-	}
-	return nil
-}
-
-func matchRules(patterns []string) []Rule {
-	rules := make([]Rule, 0, len(patterns))
-	for _, pattern := range patterns {
-		rules = append(rules, Rule{Pattern: pattern, Action: ActionMatch{}})
-	}
-	return rules
 }
 
 // Resolve applies the map rules that select a command from side, then returns what the first other rule
 // that selects the result makes of it.
 func (r *Routes) Resolve(ctx context.Context, side model.Side, read command.Command) (Resolved, error) {
 	if !r.scripted {
-		var unscripted Callbacks
+		var unscripted rules.Callbacks
 		return r.resolve(unscripted, side, read)
 	}
 	var resolved Resolved
-	err := r.run(ctx, func(callbacks Callbacks) error {
+	err := rules.Run(ctx, r.scripts, r.handle, func(callbacks rules.Callbacks) error {
 		var err error
 		resolved, err = r.resolve(callbacks, side, read)
 		return err
 	})
-	return resolved, err
+	return resolved, errors.WithStack(err)
 }
 
-func (r *Routes) resolve(callbacks Callbacks, side model.Side, read command.Command) (Resolved, error) {
-	for _, rule := range r.rules {
-		if !rule.matches(read) {
-			continue
-		}
-		mapping, maps := rule.mapping()
-		if !maps {
-			return rule.resolve(callbacks, read)
-		}
-		mapped, err := callbacks.Map(mapping.Callback, side, read)
-		if err != nil {
-			return Resolved{}, err
-		}
-		read = mapped
+func (r *Routes) resolve(callbacks rules.Callbacks, side model.Side, read command.Command) (Resolved, error) {
+	selects := func(selector string, read command.Command) bool { return r.patterns[selector].matches(read) }
+	mapping := func(action rules.ActionMap, side model.Side, read command.Command) (command.Command, error) {
+		return errors.WithStack2(callbacks.Map(action.Callback, commandCodec(), side, read))
 	}
-	//nolint:typeboundary // A command no rule names is routed by its name.
-	return Resolved{Route: model.Route(read.CommandName()), Command: read, Pairing: read, Action: ActionMatch{}}, nil
-}
-
-// resolve is what the rule, which is not a map rule, makes of a command it selects.
-func (c compiled) resolve(callbacks Callbacks, read command.Command) (Resolved, error) {
-	resolved := Resolved{Route: model.Route(c.rule.Pattern), Optional: c.rule.Optional, Command: read, Pairing: read, Action: c.rule.Action}
-	switch action := c.rule.Action.(type) {
-	case ActionMatch:
+	decided, err := rules.Resolver[string, command.Command]{Selects: selects, Mapping: mapping}.Resolve(r.declared.Rules, side, read)
+	if err != nil {
+		return Resolved{}, errors.WithStack(err)
+	}
+	read = decided.Payload
+	rule, decides := decided.Rule.Get()
+	if !decides {
+		//nolint:typeboundary // A command no rule names is routed by its name.
+		return Resolved{Route: model.Route(read.CommandName()), Command: read, Pairing: read, Action: rules.ActionMatch{}}, nil
+	}
+	resolved := Resolved{Route: model.Route(rule.Selector), Optional: rule.Optional, Command: read, Pairing: read, Action: rule.Action}
+	switch action := rule.Action.(type) {
+	case rules.ActionMatch:
 		if index, ok := action.Normalise.Get(); ok {
-			normalised, err := callbacks.Normalise(index, read)
+			normalised, err := callbacks.Normalise(index, commandCodec(), read)
 			if err != nil {
-				return Resolved{}, err
+				return Resolved{}, errors.WithStack(err)
 			}
 			resolved.Pairing = normalised
 		}
-	case ActionCompare:
+	case rules.ActionCompare:
 		resolved.Pairing = command.ComparedOf(read)
-	case ActionMap, ActionIgnore, ActionCombine, ActionSplit:
+	case rules.ActionMap, rules.ActionIgnore, rules.ActionCombine, rules.ActionSplit:
 	}
 	return resolved, nil
 }
 
 // Compare reports whether a compare rule accepts the candidate's command as the reference's.
-func (r *Routes) Compare(ctx context.Context, action ActionCompare, reference, candidate command.Command) (equivalent bool, err error) {
+func (r *Routes) Compare(ctx context.Context, action rules.ActionCompare, reference, candidate command.Command) (equivalent bool, err error) {
 	if index, ok := action.Callback.Get(); ok {
-		err = r.run(ctx, func(callbacks Callbacks) error {
+		err = rules.Run(ctx, r.scripts, r.handle, func(callbacks rules.Callbacks) error {
 			var compareErr error
-			equivalent, compareErr = callbacks.Compare(index, reference, candidate)
-			return compareErr
+			equivalent, compareErr = callbacks.Compare(index, commandCodec(), reference, candidate)
+			return errors.WithStack(compareErr)
 		})
-		return equivalent, err
+		return equivalent, errors.WithStack(err)
 	}
-	return withinExpiry(reference, candidate, action.ExpireMs.Default(0))
+	slack := int64(0)
+	if index, ok := action.Tolerance.Get(); ok {
+		slack = r.declared.Tolerances[index]
+	}
+	return withinExpiry(reference, candidate, slack)
 }
 
-// Combine answers a candidate command from claims of the reference's commands, one per source.
-func (r *Routes) Combine(ctx context.Context, action ActionCombine, read command.Command, claims []Claim) (resp.Value, error) {
+// Combine answers a candidate command, with the using function at callback, from claims of the reference's commands, one per source.
+func (r *Routes) Combine(ctx context.Context, callback int, read command.Command, claims []Claim) (resp.Value, error) {
 	var reply resp.Value
-	err := r.run(ctx, func(callbacks Callbacks) error {
+	err := rules.Run(ctx, r.scripts, r.handle, func(callbacks rules.Callbacks) error {
 		var combineErr error
-		reply, combineErr = callbacks.Combine(action.Replacement, read, claims)
-		return combineErr
+		reply, combineErr = callbacks.Combine(callback, commandCodec(), replyCodec(), read, scriptClaims(claims))
+		return errors.WithStack(combineErr)
 	})
-	return reply, err
+	return reply, errors.WithStack(err)
 }
 
-// Split offers the parts of a reference command's reply to the candidate's commands.
-func (r *Routes) Split(ctx context.Context, action ActionSplit, replied Replied, offer Offer) error {
-	return r.run(ctx, func(callbacks Callbacks) error {
-		return callbacks.Split(action, replied, offer)
-	})
+// Split offers the parts of a reference command's reply, with the using function at callback, to the
+// candidate's commands of each target.
+func (r *Routes) Split(ctx context.Context, callback int, targets []string, replied Replied, offer Offer) error {
+	return errors.WithStack(rules.Run(ctx, r.scripts, r.handle, func(callbacks rules.Callbacks) error {
+		return errors.WithStack(callbacks.Split(callback, commandCodec(), replyCodec(), replied.Command, replied.Reply, scriptOffers(len(targets), offer)))
+	}))
 }
 
 // Arguments are a command of a pattern with arguments after its name, which the command must match.
@@ -208,13 +148,6 @@ func Arguments(text string, arguments []string) ([][]byte, error) {
 		return nil, errors.Errorf("a %s command with these arguments does not match %q", read.name(), text)
 	}
 	return built, nil
-}
-
-// run calls function with the callbacks of a fresh evaluator.
-func (r *Routes) run(ctx context.Context, function func(callbacks Callbacks) error) error {
-	return errors.WithStack(r.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
-		return function(r.handle.Instance(evaluator))
-	}))
 }
 
 // withinExpiry reports whether two commands are equal but for expiries at most slack milliseconds apart.
