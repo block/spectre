@@ -31,18 +31,13 @@ declare module "spectre" {
   export interface EgressMySQL {
     <R extends object = Row>(statement: NoInfer<Statement<R>>): EgressMySQLRule<R>;
   }
-  /** Says what happens to the statements of one pattern, whose reply has rows R. */
-  export interface EgressMySQLRule<R extends object = Row> {
-    /** Lets reference statements here that no candidate statement claims in the match window expire unquarantined. */
-    optional(): EgressMySQLRule<R>;
-    /** Maps each side's selected statements, then applies the later rules to the result. Replies are not mapped. */
-    map(mapping: Mapping<MySQLStatement, MySQLStatement>): void;
-    /** Pairs the selected statements exactly, or by what normalise returns for each: its database, statement pattern and values. */
-    match(normalise?: (statement: MySQLStatement) => MySQLStatement): void;
-    /** Pairs the selected statements by database and pattern, then checks the paired statements by the function. */
-    compare(check: (reference: MySQLStatement, candidate: MySQLStatement) => boolean): void;
-    /** Never pairs the reference's selected statements, with or without a request ID. The candidate's are quarantined, as nothing answers them. */
-    ignore(): void;
+  /**
+   * Says what happens to the statements of one pattern, whose reply has rows R. Map changes only
+   * statements, not replies. Match pairs by a statement's database, pattern and values; compare by
+   * its database and pattern. The reference's ignored statements run unpaired, with or without a
+   * request ID, and the candidate's are quarantined, as nothing answers them.
+   */
+  export interface EgressMySQLRule<R extends object = Row> extends EgressRule<EgressMySQLRule<R>, MySQLStatement> {
     /** Answers the selected candidate statement from the reference statements that the source patterns select. */
     replaces<T extends object[] = Row[]>(...sources: NoInfer<Statements<T>>): EgressMySQLCombination<R, T>;
     /** Splits the selected reference statement's reply into replies to the candidate's statements of the target patterns. */

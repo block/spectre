@@ -57,20 +57,22 @@ declare module "spectre" {
     p95?: number;
     p99?: number;
   }
-  /** Selects metrics of both sides. Rules apply in declaration order; a series that no rule decides is matched. */
-  export interface EgressStatsDRule {
+  /**
+   * Selects metrics of both sides. Rules apply in declaration order; a series that no rule decides is
+   * matched. Match expects every statistic to be equal. Compare expects both sides to send the series,
+   * and checks the comparison's statistics, or the function of both sides' statistics, in each
+   * window. Ignore drops the series from both sides, so they are neither compared nor expected.
+   */
+  export interface EgressStatsDRule
+    extends EgressRule<
+      EgressStatsDRule,
+      Metric,
+      MappedMetric,
+      MetricIdentity,
+      MetricComparison | ((reference: MetricStatistics, candidate: MetricStatistics) => boolean)
+    > {
     /** Narrows the rule to metrics whose tag matches. */
     tag(name: string, select: TagSelect): EgressStatsDRule;
-    /** Lets the candidate leave out the selected series, which then pass without quarantine. */
-    optional(): EgressStatsDRule;
-    /** Maps each side's selected metrics, then applies the later rules to the result. Use ignore() to drop a series. */
-    map(mapping: (metric: Metric, side: Side) => MappedMetric): void;
-    /** Pairs the selected series by the metric, or by what normalise returns for it, and expects every statistic to be equal. */
-    match(normalise?: (metric: Metric) => MetricIdentity): void;
-    /** Expects both sides to send the selected series, and checks the comparison's statistics, or the function of both sides' statistics in each window. */
-    compare(check: MetricComparison | ((reference: MetricStatistics, candidate: MetricStatistics) => boolean)): void;
-    /** Drops the selected series from both sides, so they are neither compared nor expected. */
-    ignore(): void;
   }
   export interface Egress {
     /** Starts a rule for metrics named like the pattern: "*" matches within a dot-separated segment and "**" across segments. */

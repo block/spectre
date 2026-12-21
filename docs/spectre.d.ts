@@ -60,6 +60,27 @@ declare module "spectre" {
     ? (payload: C, side: Side) => C
     : (...args: [payload: R, side: "reference"] | [payload: C, side: "candidate"]) => C;
 
+  /**
+   * The actions of a protocol whose rules read payloads P. One action ends a rule. Map returns
+   * Mapped, normalise returns Identity, and compare takes Check.
+   */
+  export interface Rule<P, Mapped = P, Identity = P, Check = (reference: P, candidate: P) => boolean> {
+    /** Maps each side's selected payloads, then applies the later rules to the result. */
+    map(mapping: (payload: P, side: Side) => Mapped): void;
+    /** Pairs and compares the selected traffic by its payload, or by what normalise returns for it. */
+    match(normalise?: (payload: P) => Identity): void;
+    /** Pairs the selected traffic by the rule's selector, then checks the paired payloads by the check. */
+    compare(check: Check): void;
+    /** Never pairs or compares the selected traffic. */
+    ignore(): void;
+  }
+  /** The actions of an egress rule, which may also be optional. Self is the protocol's rule. */
+  export interface EgressRule<Self, P, Mapped = P, Identity = P, Check = (reference: P, candidate: P) => boolean>
+    extends Rule<P, Mapped, Identity, Check> {
+    /** Lets the candidate leave out the reference's selected traffic, which then expires without quarantine. */
+    optional(): Self;
+  }
+
   /** The proxied service's inbound endpoints. Each protocol adds its own members. */
   export interface Ingress {}
   /** The service's outbound calls to its dependencies. Each protocol adds its own members. */
@@ -261,18 +282,13 @@ declare module "spectre" {
   export interface EgressMySQL {
     <R extends object = Row>(statement: NoInfer<Statement<R>>): EgressMySQLRule<R>;
   }
-  /** Says what happens to the statements of one pattern, whose reply has rows R. */
-  export interface EgressMySQLRule<R extends object = Row> {
-    /** Lets reference statements here that no candidate statement claims in the match window expire unquarantined. */
-    optional(): EgressMySQLRule<R>;
-    /** Maps each side's selected statements, then applies the later rules to the result. Replies are not mapped. */
-    map(mapping: Mapping<MySQLStatement, MySQLStatement>): void;
-    /** Pairs the selected statements exactly, or by what normalise returns for each: its database, statement pattern and values. */
-    match(normalise?: (statement: MySQLStatement) => MySQLStatement): void;
-    /** Pairs the selected statements by database and pattern, then checks the paired statements by the function. */
-    compare(check: (reference: MySQLStatement, candidate: MySQLStatement) => boolean): void;
-    /** Never pairs the reference's selected statements, with or without a request ID. The candidate's are quarantined, as nothing answers them. */
-    ignore(): void;
+  /**
+   * Says what happens to the statements of one pattern, whose reply has rows R. Map changes only
+   * statements, not replies. Match pairs by a statement's database, pattern and values; compare by
+   * its database and pattern. The reference's ignored statements run unpaired, with or without a
+   * request ID, and the candidate's are quarantined, as nothing answers them.
+   */
+  export interface EgressMySQLRule<R extends object = Row> extends EgressRule<EgressMySQLRule<R>, MySQLStatement> {
     /** Answers the selected candidate statement from the reference statements that the source patterns select. */
     replaces<T extends object[] = Row[]>(...sources: NoInfer<Statements<T>>): EgressMySQLCombination<R, T>;
     /** Splits the selected reference statement's reply into replies to the candidate's statements of the target patterns. */
@@ -551,20 +567,22 @@ declare module "spectre" {
     p95?: number;
     p99?: number;
   }
-  /** Selects metrics of both sides. Rules apply in declaration order; a series that no rule decides is matched. */
-  export interface EgressStatsDRule {
+  /**
+   * Selects metrics of both sides. Rules apply in declaration order; a series that no rule decides is
+   * matched. Match expects every statistic to be equal. Compare expects both sides to send the series,
+   * and checks the comparison's statistics, or the function of both sides' statistics, in each
+   * window. Ignore drops the series from both sides, so they are neither compared nor expected.
+   */
+  export interface EgressStatsDRule
+    extends EgressRule<
+      EgressStatsDRule,
+      Metric,
+      MappedMetric,
+      MetricIdentity,
+      MetricComparison | ((reference: MetricStatistics, candidate: MetricStatistics) => boolean)
+    > {
     /** Narrows the rule to metrics whose tag matches. */
     tag(name: string, select: TagSelect): EgressStatsDRule;
-    /** Lets the candidate leave out the selected series, which then pass without quarantine. */
-    optional(): EgressStatsDRule;
-    /** Maps each side's selected metrics, then applies the later rules to the result. Use ignore() to drop a series. */
-    map(mapping: (metric: Metric, side: Side) => MappedMetric): void;
-    /** Pairs the selected series by the metric, or by what normalise returns for it, and expects every statistic to be equal. */
-    match(normalise?: (metric: Metric) => MetricIdentity): void;
-    /** Expects both sides to send the selected series, and checks the comparison's statistics, or the function of both sides' statistics in each window. */
-    compare(check: MetricComparison | ((reference: MetricStatistics, candidate: MetricStatistics) => boolean)): void;
-    /** Drops the selected series from both sides, so they are neither compared nor expected. */
-    ignore(): void;
   }
   export interface Egress {
     /** Starts a rule for metrics named like the pattern: "*" matches within a dot-separated segment and "**" across segments. */

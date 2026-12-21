@@ -1,10 +1,6 @@
 declare module "spectre" {
-  export interface EgressTestRule {
-    optional(): EgressTestRule;
-    map(mapping: (payload: unknown, side: "reference" | "candidate") => unknown): void;
-    match(normalise?: (payload: unknown) => unknown): void;
-    compare(check: ((reference: unknown, candidate: unknown) => boolean) | { slack: number }): void;
-    ignore(): void;
+  export interface EgressTestRule
+    extends EgressRule<EgressTestRule, unknown, unknown, unknown, ((reference: unknown, candidate: unknown) => boolean) | { slack: number }> {
     replaces(...sources: string[]): EgressTestCombination;
     replacedBy(...targets: string[]): EgressTestSplit;
     tagged(tag: string): EgressTestRule;
