@@ -1,6 +1,8 @@
 package rules
 
 import (
+	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -58,20 +60,37 @@ func (m ruleMethod) String() string {
 	return m.owner + "." + m.name
 }
 
+// started is how a script started a rule, such as egress.mysql("SELECT 1"), and whether it is optional.
+type started struct {
+	call     string
+	optional bool
+}
+
+// unfinished is a rule, or a replacement awaiting using, that no action has ended yet.
+type unfinished struct {
+	order int
+	call  string
+}
+
 // Builder defines the rule objects that scripts call in one runtime, and records what they declare.
 type Builder[S, T any] struct {
-	scope     *javascript.Scope
-	runtime   *sobek.Runtime
-	options   Options[S, T]
-	declared  Declared[S, T]
-	implied   []Rule[S]
-	functions *functions
-	optionals map[*sobek.Object]bool
+	scope      *javascript.Scope
+	runtime    *sobek.Runtime
+	options    Options[S, T]
+	declared   Declared[S, T]
+	implied    []Rule[S]
+	functions  *functions
+	rules      map[*sobek.Object]started
+	unfinished map[*sobek.Object]unfinished
+	objects    int
 }
 
 // NewBuilder returns a builder of a protocol's rules in a scope's runtime.
 func NewBuilder[S, T any](scope *javascript.Scope, options Options[S, T]) *Builder[S, T] {
-	return &Builder[S, T]{scope: scope, runtime: scope.Runtime(), options: options, functions: newFunctions(scope), optionals: map[*sobek.Object]bool{}}
+	return &Builder[S, T]{
+		scope: scope, runtime: scope.Runtime(), options: options, functions: newFunctions(scope),
+		rules: map[*sobek.Object]started{}, unfinished: map[*sobek.Object]unfinished{},
+	}
 }
 
 // Scope returns the scope that the builder defines its objects in.
@@ -80,9 +99,22 @@ func (b *Builder[S, T]) Scope() *javascript.Scope {
 }
 
 // Declared returns the rules that scripts declared, with the replacements' sources and targets
-// after them as match rules.
-func (b *Builder[S, T]) Declared() Declared[S, T] {
-	return Declared[S, T]{Rules: slices.Concat(b.declared.Rules, b.implied), Tolerances: slices.Clone(b.declared.Tolerances)}
+// after them as match rules. It fails if a script started a rule that no action ended.
+func (b *Builder[S, T]) Declared() (Declared[S, T], error) {
+	if len(b.unfinished) > 0 {
+		pending := slices.SortedFunc(maps.Values(b.unfinished), func(left, right unfinished) int { return left.order - right.order })
+		calls := make([]string, 0, len(pending))
+		for _, rule := range pending {
+			calls = append(calls, rule.call)
+		}
+		verb := "declares"
+		if len(calls) > 1 {
+			verb = "declare"
+		}
+		return Declared[S, T]{}, errors.Errorf("spectre.%s: %s %s nothing; end each rule with an action such as match(), and each replacement with using()",
+			b.owner(), strings.Join(calls, ", "), verb)
+	}
+	return Declared[S, T]{Rules: slices.Concat(b.declared.Rules, b.implied), Tolerances: slices.Clone(b.declared.Tolerances)}, nil
 }
 
 // Callbacks returns the rules' functions in the builder's runtime.
@@ -106,7 +138,7 @@ func (b *Builder[S, T]) Start(qualified, what string, read func(argument string)
 		if err != nil {
 			panic(b.runtime.NewTypeError("spectre.%s: %v", qualified, err))
 		}
-		return b.Rule(selector)
+		return b.Rule(selector, fmt.Sprintf("%s(%q)", qualified, call.Argument(0).String()))
 	})
 }
 
@@ -118,34 +150,49 @@ func article(noun string) string {
 	return "a " + noun
 }
 
-// Rule returns the object that declares what happens to the traffic a selector selects.
-func (b *Builder[S, T]) Rule(selector S) *sobek.Object {
-	return b.rule(selector, false)
+// Rule returns the object that declares what happens to the traffic a selector selects. Call is
+// how the script started it, which names the rule if no action ends it.
+func (b *Builder[S, T]) Rule(selector S, call string) *sobek.Object {
+	return b.rule(selector, started{call: call})
 }
 
 // Narrowed returns the rule object for selector that is optional when rule is, so a modifier that
 // narrows the selector keeps what came before it.
 func (b *Builder[S, T]) Narrowed(rule *sobek.Object, selector S) *sobek.Object {
-	return b.rule(selector, b.optionals[rule])
+	return b.continued(rule, selector, b.rules[rule])
 }
 
-func (b *Builder[S, T]) rule(selector S, optional bool) *sobek.Object {
+// continued is the rule object that a method of rule returns, which ends rule in its place.
+func (b *Builder[S, T]) continued(rule *sobek.Object, selector S, start started) *sobek.Object {
+	delete(b.unfinished, rule)
+	return b.rule(selector, start)
+}
+
+// pending records an object that a script must end with an action.
+func (b *Builder[S, T]) pending(object *sobek.Object, call string) {
+	b.objects++
+	b.unfinished[object] = unfinished{order: b.objects, call: call}
+}
+
+func (b *Builder[S, T]) rule(selector S, start started) *sobek.Object {
 	object := b.runtime.NewObject()
-	b.optionals[object] = optional
-	declare := func(action Action) sobek.Value {
-		b.declared.Rules = append(b.declared.Rules, Rule[S]{Selector: selector, Optional: optional, Action: action})
+	b.rules[object] = start
+	b.pending(object, start.call)
+	declare := declaration(func(ended *sobek.Object, action Action) sobek.Value {
+		delete(b.unfinished, ended)
+		b.declared.Rules = append(b.declared.Rules, Rule[S]{Selector: selector, Optional: start.optional, Action: action})
 		return sobek.Undefined()
-	}
+	})
 	if b.options.Optional {
 		b.Method(object, b.owner(), OptionalMethod, func(call sobek.FunctionCall) sobek.Value {
 			b.noArguments(call, b.method(OptionalMethod))
-			return b.rule(selector, true)
+			return b.continued(object, selector, started{call: start.call, optional: true})
 		})
 	}
 	b.Method(object, b.owner(), MapMethod, func(call sobek.FunctionCall) sobek.Value {
 		method := b.method(MapMethod)
 		types, rest := b.types(call, method)
-		return declare(ActionMap{Types: types, Callback: b.Function(MapFunction, b.function(rest, method))})
+		return declare(object, ActionMap{Types: types, Callback: b.Function(MapFunction, b.function(rest, method))})
 	})
 	b.Method(object, b.owner(), MatchMethod, func(call sobek.FunctionCall) sobek.Value {
 		method := b.method(MatchMethod)
@@ -154,15 +201,15 @@ func (b *Builder[S, T]) rule(selector S, optional bool) *sobek.Object {
 		if len(rest) > 0 && !sobek.IsUndefined(rest[0]) {
 			match.Normalise = Some(b.Function(NormaliseFunction, b.function(rest, method)))
 		}
-		return declare(match)
+		return declare(object, match)
 	})
 	b.Method(object, b.owner(), CompareMethod, func(call sobek.FunctionCall) sobek.Value {
 		types, rest := b.types(call, b.method(CompareMethod))
-		return declare(b.comparison(types, rest))
+		return declare(object, b.comparison(types, rest))
 	})
 	b.Method(object, b.owner(), IgnoreMethod, func(call sobek.FunctionCall) sobek.Value {
 		b.noArguments(call, b.method(IgnoreMethod))
-		return declare(ActionIgnore{})
+		return declare(object, ActionIgnore{})
 	})
 	if b.options.Replaces {
 		b.replaces(object, declare)
@@ -177,36 +224,53 @@ func (b *Builder[S, T]) rule(selector S, optional bool) *sobek.Object {
 }
 
 // replaces defines replaces, whose using method declares the rule's action.
-func (b *Builder[S, T]) replaces(object *sobek.Object, declare func(Action) sobek.Value) {
+func (b *Builder[S, T]) replaces(object *sobek.Object, declare declaration) {
 	b.Method(object, b.owner(), ReplacesMethod, func(call sobek.FunctionCall) sobek.Value {
 		method := b.method(ReplacesMethod)
 		types, rest := b.types(call, method)
 		sources := b.patterns(types, rest, method)
-		return b.using(b.options.Prefix+"Combination", func(callback int, using []schema.TypeRef) Action {
+		return b.using(object, replacement{method: ReplacesMethod, action: func(callback int, using []schema.TypeRef) Action {
 			return ActionCombine{Types: types, UsingTypes: using, Callback: callback, Sources: sources}
-		}, declare)
+		}}, declare)
 	})
 }
 
 // replacedBy defines replacedBy, whose using method declares the rule's action.
-func (b *Builder[S, T]) replacedBy(object *sobek.Object, declare func(Action) sobek.Value) {
+func (b *Builder[S, T]) replacedBy(object *sobek.Object, declare declaration) {
 	b.Method(object, b.owner(), ReplacedByMethod, func(call sobek.FunctionCall) sobek.Value {
 		method := b.method(ReplacedByMethod)
 		types, rest := b.types(call, method)
 		targets := b.patterns(types, rest, method)
-		return b.using(b.options.Prefix+"Split", func(callback int, _ []schema.TypeRef) Action {
+		return b.using(object, replacement{method: ReplacedByMethod, action: func(callback int, _ []schema.TypeRef) Action {
 			return ActionSplit{Callback: callback, Targets: targets}
-		}, declare)
+		}}, declare)
 	})
 }
 
-// using is the object whose using method declares a replacement with its function.
-func (b *Builder[S, T]) using(owner string, action func(callback int, types []schema.TypeRef) Action, declare func(Action) sobek.Value) sobek.Value {
+// declaration declares the action that ends a rule object.
+type declaration func(ended *sobek.Object, action Action) sobek.Value
+
+// replacement is a replacement that a rule's method starts, and the action that using declares
+// from its function and type names.
+type replacement struct {
+	method string
+	action func(callback int, types []schema.TypeRef) Action
+}
+
+// using is the object whose using method declares a replacement of rule. It ends rule in its
+// place, and must itself be ended by using.
+func (b *Builder[S, T]) using(rule *sobek.Object, replaced replacement, declare declaration) sobek.Value {
+	owner := b.options.Prefix + "Combination"
+	if replaced.method == ReplacedByMethod {
+		owner = b.options.Prefix + "Split"
+	}
+	delete(b.unfinished, rule)
 	object := b.runtime.NewObject()
+	b.pending(object, b.rules[rule].call+"."+replaced.method+"(...)")
 	b.Method(object, owner, UsingMethod, func(call sobek.FunctionCall) sobek.Value {
 		method := newRuleMethod(owner, UsingMethod)
 		types, rest := b.types(call, method)
-		return declare(action(b.Function(UsingFunction, b.function(rest, method)), types))
+		return declare(object, replaced.action(b.Function(UsingFunction, b.function(rest, method)), types))
 	})
 	return object
 }

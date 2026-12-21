@@ -2,6 +2,8 @@ package script
 
 import (
 	"cmp"
+	"fmt"
+	"github.com/alecthomas/errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -82,8 +84,10 @@ func (d *definition) members() javascript.Members[Declarations, Callbacks] {
 	return javascript.Members[Declarations, Callbacks]{
 		Ingress: Some(d.runtime.ToValue(d.httpRule)),
 		Egress:  Some(d.egress.Start("egress.http", "pattern", newEgressSelector)),
-		Declared: func() Declarations {
-			return Declarations{Ingress: d.ingress.Declared(), Egress: d.egress.Declared()}
+		Declared: func() (Declarations, error) {
+			ingress, ingressErr := d.ingress.Declared()
+			egress, egressErr := d.egress.Declared()
+			return Declarations{Ingress: ingress, Egress: egress}, errors.Join(ingressErr, egressErr)
 		},
 		Instance: Callbacks{Ingress: d.ingress.Callbacks(), Egress: d.egress.Callbacks()},
 	}
@@ -98,14 +102,14 @@ func (d *definition) httpRule(call sobek.FunctionCall) sobek.Value {
 	selector := IngressSelector{Status: StatusAny{}}
 	if callback, ok := sobek.AssertFunction(call.Argument(0)); ok {
 		selector.Request = RequestScript{Callback: d.ingress.Function(requestKind, callback)}
-		return d.ingress.Rule(selector)
+		return d.ingress.Rule(selector, qualified+"(function)")
 	}
 	pattern := d.scope.StringArgument(call, 0, qualified, "pattern")
 	if !hasForm(pattern, false) {
 		panic(d.runtime.NewTypeError("spectre.%s pattern %q must have the form \"[<METHOD> ]/<path>\"", qualified, pattern))
 	}
 	selector.Request = RequestPattern{Pattern: pattern}
-	return d.ingress.Rule(selector)
+	return d.ingress.Rule(selector, fmt.Sprintf("%s(%q)", qualified, pattern))
 }
 
 // narrow adds the methods that narrow an ingress rule's selector. Each returns a new

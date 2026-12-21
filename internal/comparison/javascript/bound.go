@@ -19,7 +19,7 @@ type bindingID struct{ _ byte }
 type boundMembers interface {
 	// install adds the members to the shared ingress and egress objects.
 	install(protocol model.Protocol, ingress, egress *sobek.Object) error
-	snapshot() declaredSnapshot
+	snapshot() (declaredSnapshot, error)
 }
 
 // declaredSnapshot is what one binding's scripts declared, with its type erased.
@@ -53,8 +53,12 @@ func (b bound[D, I]) install(protocol model.Protocol, ingress, egress *sobek.Obj
 	return errors.Wrap(installMember(protocol, egress, b.members.Egress), "egress")
 }
 
-func (b bound[D, I]) snapshot() declaredSnapshot {
-	return newSnapshot(b.id, b.members.Declared())
+func (b bound[D, I]) snapshot() (declaredSnapshot, error) {
+	declared, err := b.members.Declared()
+	if err != nil {
+		return nil, err
+	}
+	return newSnapshot(b.id, declared), nil
 }
 
 // installMember adds a binding's member to a shared object as the protocol's property.

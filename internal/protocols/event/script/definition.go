@@ -1,6 +1,7 @@
 package script
 
 import (
+	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
 	"github.com/grafana/sobek"
 
@@ -35,8 +36,10 @@ func define(scope *javascript.Scope) (javascript.Members[Declarations, Callbacks
 	return javascript.Members[Declarations, Callbacks]{
 		Ingress: Some(ingress.Start("ingress.event", "event type", newSelector)),
 		Egress:  Some(egress.Start("egress.event", "event type", newSelector)),
-		Declared: func() Declarations {
-			return Declarations{Ingress: ingress.Declared(), Egress: egress.Declared()}
+		Declared: func() (Declarations, error) {
+			ingressRules, ingressErr := ingress.Declared()
+			egressRules, egressErr := egress.Declared()
+			return Declarations{Ingress: ingressRules, Egress: egressRules}, errors.Join(ingressErr, egressErr)
 		},
 		Instance: Callbacks{Ingress: ingress.Callbacks(), Egress: egress.Callbacks()},
 	}, nil

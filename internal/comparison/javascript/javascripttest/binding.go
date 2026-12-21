@@ -42,7 +42,7 @@ func Binding() javascript.Binding {
 			}
 			return javascript.Members[struct{}, struct{}]{
 				Egress:   Some(runtime.ToValue(egress)),
-				Declared: func() struct{} { return struct{}{} },
+				Declared: func() (struct{}, error) { return struct{}{}, nil },
 			}, nil
 		},
 	)

@@ -61,8 +61,8 @@ declare module "spectre" {
     : (...args: [payload: R, side: "reference"] | [payload: C, side: "candidate"]) => C;
 
   /**
-   * The actions of a protocol whose rules read payloads P. One action ends a rule. Map returns
-   * Mapped, normalise returns Identity, and compare takes Check.
+   * The actions of a protocol whose rules read payloads P. Every rule must end with one action.
+   * Map returns Mapped, normalise returns Identity, and compare takes Check.
    */
   export interface Rule<P, Mapped = P, Identity = P, Check = (reference: P, candidate: P) => boolean> {
     /** Maps each side's selected payloads, then applies the later rules to the result. */

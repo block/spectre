@@ -98,8 +98,8 @@ func newKafka(protocol model.Protocol, payloads string) kafka {
 			}
 			return javascript.Members[kafkaDeclared, *kafkaInstance]{
 				Ingress: Some(runtime.ToValue(topic)),
-				Declared: func() kafkaDeclared {
-					return *declared
+				Declared: func() (kafkaDeclared, error) {
+					return *declared, nil
 				},
 				Instance: instance,
 			}, nil
@@ -256,7 +256,7 @@ func TestReEvaluationMustReproduceBindingDeclarations(t *testing.T) {
 		"unstable", "", "", nil,
 		func(*javascript.Scope) (javascript.Members[int, struct{}], error) {
 			runs++
-			return javascript.Members[int, struct{}]{Declared: func() int { return runs }}, nil
+			return javascript.Members[int, struct{}]{Declared: func() (int, error) { return runs, nil }}, nil
 		},
 	)
 	program, err := kafkaProgram(t, []javascript.Binding{binding}, ``)
@@ -318,7 +318,7 @@ func newTimed() (javascript.Binding, javascript.Handle[struct{}, *timedInstance]
 			}))
 			return javascript.Members[struct{}, *timedInstance]{
 				Ingress:  Some[sobek.Value](object),
-				Declared: func() struct{} { return struct{}{} },
+				Declared: func() (struct{}, error) { return struct{}{}, nil },
 				Instance: instance,
 			}, nil
 		},

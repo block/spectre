@@ -27,6 +27,10 @@ A rule ends with one action:
 reference's traffic: an unclaimed reference request expires, and a metric
 series the candidate never sends passes, without quarantine.
 
+A rule declares nothing until its action ends it, so scripts fail to load if
+a rule, such as `egress.mysql(pattern).optional()`, or a replacement has no
+action.
+
 Rules apply in declaration order. A `map` rule passes what it returns on to the
 later rules, and the first other rule that selects the traffic decides. Traffic
 that no rule decides behaves as `match()`.

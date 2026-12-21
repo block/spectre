@@ -79,7 +79,11 @@ func newEvaluator(
 	}
 	evaluator.registry = registry
 	registry.attach(evaluator)
-	return evaluator, registry.registrations(), nil
+	registered, err := registry.registrations()
+	if err != nil {
+		return fail(err)
+	}
+	return evaluator, registered, nil
 }
 
 // Close releases the evaluator's context watcher and stops its clock.

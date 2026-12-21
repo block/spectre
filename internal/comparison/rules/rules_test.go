@@ -3,6 +3,7 @@ package rules_test
 import (
 	_ "embed"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,11 +70,15 @@ func TestRejectsInvalidRules(t *testing.T) {
 		script string
 		err    string
 	}{
-		"MapWithoutFunction":     {script: `egress.test("a").map(1 as never);`, err: "spectre.EgressTestRule.map requires a function"},
-		"CompareWithoutFunction": {script: `egress.test("a").compare({ slack: -1 });`, err: "spectre.EgressTestRule.compare: slack must be at least 0"},
-		"IgnoreWithArguments":    {script: `(egress.test("a").ignore as (x: number) => void)(1);`, err: "spectre.EgressTestRule.ignore takes no arguments"},
-		"InvalidSource":          {script: `egress.test("a").replaces("!").using(() => null);`, err: "spectre.EgressTestRule.replaces: invalid pattern"},
-		"UsingWithoutFunction":   {script: `egress.test("a").replacedBy("b").using(1 as never);`, err: "spectre.EgressTestSplit.using requires a function"},
+		"MapWithoutFunction":      {script: `egress.test("a").map(1 as never);`, err: "spectre.EgressTestRule.map requires a function"},
+		"CompareWithoutFunction":  {script: `egress.test("a").compare({ slack: -1 });`, err: "spectre.EgressTestRule.compare: slack must be at least 0"},
+		"IgnoreWithArguments":     {script: `(egress.test("a").ignore as (x: number) => void)(1);`, err: "spectre.EgressTestRule.ignore takes no arguments"},
+		"InvalidSource":           {script: `egress.test("a").replaces("!").using(() => null);`, err: "spectre.EgressTestRule.replaces: invalid pattern"},
+		"UsingWithoutFunction":    {script: `egress.test("a").replacedBy("b").using(1 as never);`, err: "spectre.EgressTestSplit.using requires a function"},
+		"RuleWithoutAction":       {script: `egress.test("a"); egress.test("b").match();`, err: `spectre.EgressTestRule: egress.test("a") declares nothing`},
+		"OptionalWithoutAction":   {script: `egress.test("a").optional();`, err: `spectre.EgressTestRule: egress.test("a") declares nothing`},
+		"ModifierWithoutAction":   {script: `egress.test("a").tagged("x"); egress.test("b").optional();`, err: `egress.test("a"), egress.test("b") declare nothing`},
+		"ReplacementWithoutUsing": {script: `egress.test("a").replaces("b");`, err: `spectre.EgressTestRule: egress.test("a").replaces(...) declares nothing`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, _, err := load(t, test.script)
@@ -81,6 +86,19 @@ func TestRejectsInvalidRules(t *testing.T) {
 			assert.Contains(t, err.Error(), test.err)
 		})
 	}
+}
+
+func TestRuleObjectsMayBeShared(t *testing.T) {
+	_, loaded, err := load(t, `
+		const base = egress.test("a");
+		base.tagged("x").match();
+		base.optional().ignore();
+	`)
+	assert.NoError(t, err)
+	assert.Equal(t, []rules.Rule[selector]{
+		{Selector: selector{Pattern: "a", Tag: "x"}, Action: rules.ActionMatch{Types: []schema.TypeRef{}}},
+		{Selector: selector{Pattern: "a"}, Optional: true, Action: rules.ActionIgnore{}},
+	}, loaded.Rules)
 }
 
 func TestResolvesByFirstDecidingRule(t *testing.T) {
@@ -200,7 +218,8 @@ var testBinding, testHandle = javascript.NewBinding(
 			}),
 		})
 		test := scope.Runtime().ToValue(func(call sobek.FunctionCall) sobek.Value {
-			return builder.Rule(selector{Pattern: scope.StringArgument(call, 0, "egress.test", "pattern")})
+			pattern := scope.StringArgument(call, 0, "egress.test", "pattern")
+			return builder.Rule(selector{Pattern: pattern}, fmt.Sprintf("egress.test(%q)", pattern))
 		})
 		return javascript.Members[rules.Declared[selector, int], rules.Callbacks]{
 			Egress:   Some(test),

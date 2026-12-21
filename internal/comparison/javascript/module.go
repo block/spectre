@@ -330,7 +330,7 @@ func (r *callbackRegistry) message(typeName schema.TypeRef) (sobek.Callable, boo
 	return r.messages[typeName].callback.Get()
 }
 
-func (r *callbackRegistry) registrations() registrations {
+func (r *callbackRegistry) registrations() (registrations, error) {
 	fields := make([]FieldTarget, 0, len(r.fields))
 	for target := range r.fields {
 		fields = append(fields, target)
@@ -348,9 +348,13 @@ func (r *callbackRegistry) registrations() registrations {
 	}
 	declared := make([]declaredSnapshot, 0, len(r.members))
 	for _, member := range r.members {
-		declared = append(declared, member.snapshot())
+		snapshot, err := member.snapshot()
+		if err != nil {
+			return registrations{}, err
+		}
+		declared = append(declared, snapshot)
 	}
-	return registrations{fields: fields, messages: messages, declared: declared}
+	return registrations{fields: fields, messages: messages, declared: declared}, nil
 }
 
 // loadSpectreModule requires synchronous evaluation so registration is complete at return.

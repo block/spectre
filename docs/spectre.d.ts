@@ -61,8 +61,8 @@ declare module "spectre" {
     : (...args: [payload: R, side: "reference"] | [payload: C, side: "candidate"]) => C;
 
   /**
-   * The actions of a protocol whose rules read payloads P. One action ends a rule. Map returns
-   * Mapped, normalise returns Identity, and compare takes Check.
+   * The actions of a protocol whose rules read payloads P. Every rule must end with one action.
+   * Map returns Mapped, normalise returns Identity, and compare takes Check.
    */
   export interface Rule<P, Mapped = P, Identity = P, Check = (reference: P, candidate: P) => boolean> {
     /** Maps each side's selected payloads, then applies the later rules to the result. */
@@ -596,8 +596,8 @@ declare module "spectre" {
   /**
    * Says how the runs of a job that the reference handles reach the candidate, and how their
    * results compare. Rules apply in declaration order, and the first that selects a run's results
-   * and is not a map decides. Only types with a rule are shadowed. A rule declares nothing until an
-   * action ends it, and the first rule of a type to name pairs or payload decides them.
+   * and is not a map decides. Only types with a rule are shadowed. Every rule must end with an action,
+   * and the first rule of a type to name pairs or payload decides them.
    */
   export interface IngressEventRule {
     /** Sends the candidate runs as its event type, instead of the reference's own type. */
