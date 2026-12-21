@@ -523,18 +523,20 @@ declare module "spectre" {
     /** How many milliseconds the candidate's expiry may differ from the reference's. */
     expireMs: number;
   }
-  /** Selects the service's Redis commands by pattern. Rules apply in declaration order, and the first that selects a command decides. */
-  export interface EgressRedisRule {
-    /** Lets reference commands here that no candidate command claims in the match window expire unquarantined. */
-    optional(): EgressRedisRule;
-    /** Reports the selected commands under the rule's pattern, and pairs them by their payload, or by what normalise returns for it. */
-    match(normalise?: (command: RedisCommand) => RedisCommand): void;
-    /** Maps each side's selected commands, then applies the later rules to the result. Replies are not mapped. */
-    map(mapping: Mapping<RedisCommand, RedisCommand>): void;
-    /** Pairs the selected commands by name and first key, then checks the rest by the comparison, or by the function. */
-    compare(comparison: RedisComparison | ((reference: RedisCommand, candidate: RedisCommand) => boolean)): void;
-    /** Never pairs the reference's selected commands. The candidate's are quarantined, as nothing answers them. */
-    ignore(): void;
+  /**
+   * Selects the service's Redis commands by pattern. Rules apply in declaration order, and the first
+   * that selects a command decides. Map changes only commands, not replies. Match reports commands
+   * under the rule's pattern. Compare pairs by name and first key, then checks the rest. The
+   * candidate's ignored commands are quarantined, as nothing answers them.
+   */
+  export interface EgressRedisRule
+    extends EgressRule<
+      EgressRedisRule,
+      RedisCommand,
+      RedisCommand,
+      RedisCommand,
+      RedisComparison | ((reference: RedisCommand, candidate: RedisCommand) => boolean)
+    > {
     /** Answers the selected candidate commands from the reference's commands that the source patterns select. */
     replaces(...sources: string[]): EgressRedisCombination;
     /** Splits the reply of the selected reference commands into replies to the candidate's commands that the target patterns select. */
