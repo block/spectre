@@ -620,14 +620,22 @@ func (d *Decoder) pairMatch(callbacks rules.Callbacks, rule script.EgressRule, a
 	if err != nil {
 		return Pairing{}, err
 	}
-	paired := payload
-	if normalise, normalises := action.Normalise.Get(); normalises {
-		paired, err = callbacks.Normalise(normalise, d.requestCodec(action.Types[0]), payload)
-		if err != nil {
-			return Pairing{}, errors.Wrapf(err, "normalise request with %s", rule.Selector)
-		}
+	paired, err := d.normalise(callbacks, rule.Selector, action, payload)
+	if err != nil {
+		return Pairing{}, err
 	}
 	return Pairing{Route: model.Route(rule.Selector.Pattern), Payload: payload, Paired: paired, Optional: rule.Optional}, nil
+}
+
+// normalise is what a match rule's normalise function makes of a request, which is the request
+// itself when the rule has none.
+func (d *Decoder) normalise(callbacks rules.Callbacks, selector script.EgressSelector, action rules.ActionMatch, payload schema.Value) (schema.Value, error) {
+	normalise, normalises := action.Normalise.Get()
+	if !normalises {
+		return payload, nil
+	}
+	paired, err := callbacks.Normalise(normalise, d.requestCodec(action.Types[0]), payload)
+	return paired, errors.Wrapf(err, "normalise request with %s", selector)
 }
 
 // pairCompare says how a request pairs by a compare rule, which pairs every request with its checked reference.
@@ -639,35 +647,14 @@ func (d *Decoder) pairCompare(rule script.EgressRule, action rules.ActionCompare
 	return Pairing{Route: model.Route(rule.Selector.Pattern), Payload: payload, Paired: schema.NewNull(), Compare: Some(action), Optional: rule.Optional}, nil
 }
 
-// ReplyCodec reads the responses that a replacement's functions give or take as the type named by a script.
-func (d *Decoder) ReplyCodec(name schema.TypeRef) rules.Codec[schema.Value] {
-	return rules.Codec[schema.Value]{
-		Value: func(scope *javascript.Scope, reply schema.Value) (sobek.Value, error) {
-			return scope.Value(reply)
-		},
-		Read: func(scope *javascript.Scope, value sobek.Value) (schema.Value, error) {
-			read, err := scope.Read(value)
-			if err != nil {
-				return nil, errors.WithStack(err)
-			}
-			return d.ReplyAs(name, read)
-		},
-	}
-}
-
-// ReplyAs checks a value against the response type named by a script. Text responses are strings.
-func (d *Decoder) ReplyAs(name schema.TypeRef, value schema.Value) (schema.Value, error) {
+// replyAs checks a value against the response type named by a script. Text responses are strings.
+func (d *Decoder) replyAs(name schema.TypeRef, value schema.Value) (schema.Value, error) {
 	declared, err := d.bodyType(name)
 	if err != nil {
 		return nil, err
 	}
 	checked, err := schema.As(declared, value)
 	return checked, errors.Wrapf(err, "response is not a %s", name)
-}
-
-// RequestCodec reads the requests that a replacement's functions build as the type named by a script.
-func (d *Decoder) RequestCodec(name schema.TypeRef) rules.Codec[schema.Value] {
-	return d.requestCodec(name)
 }
 
 // SourceReply is the type that replacements read the reference's responses to requests matching
@@ -724,47 +711,10 @@ func (d *Decoder) Combine(ctx context.Context, action rules.ActionCombine, paylo
 			})
 		}
 		var err error
-		combined, err = callbacks.Combine(action.Callback, d.requestCodec(action.UsingTypes[0]), d.ReplyCodec(action.UsingTypes[1]), payload, claims)
+		combined, err = callbacks.Combine(action.Callback, d.requestCodec(action.UsingTypes[0]), d.replyCodec(action.UsingTypes[1]), payload, claims)
 		return errors.WithStack(err)
 	})
 	return combined, errors.WithStack(err)
-}
-
-// Split returns the replies that a replacement's using function offers for the reference's request
-// payload and the response it decoded as replied.
-func (d *Decoder) Split(ctx context.Context, action rules.ActionSplit, payload, replied schema.Value) ([]Offered, error) {
-	var offered []Offered
-	err := d.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
-		callbacks := d.handle.Instance(evaluator).Egress
-		offers := make([]rules.Offer, 0, len(action.Targets))
-		for _, target := range action.Targets {
-			offers = append(offers, func(scope *javascript.Scope, arguments []sobek.Value) error {
-				if len(arguments) != 2 {
-					return errors.Errorf("an offer to %s takes a request and its reply", target)
-				}
-				built, err := scope.Read(arguments[0])
-				if err != nil {
-					return errors.WithStack(err)
-				}
-				pairing, err := d.Pair(callbacks, target, built)
-				if err != nil {
-					return err
-				}
-				read, err := scope.Read(arguments[1])
-				if err != nil {
-					return errors.WithStack(err)
-				}
-				reply, err := d.ReplyAs(action.Types[1], read)
-				if err != nil {
-					return err
-				}
-				offered = append(offered, Offered{Pairing: pairing, Reply: reply})
-				return nil
-			})
-		}
-		return errors.WithStack(callbacks.Split(action.Callback, d.requestCodec(action.UsingTypes[0]), d.ReplyCodec(action.UsingTypes[1]), payload, replied, offers))
-	})
-	return offered, errors.WithStack(err)
 }
 
 // Requests plans the dependency requests to a method, host and escaped path.
@@ -777,8 +727,13 @@ func (d *Decoder) Requests(method, host, path string) RequestPlan {
 	return newRequestPlan(d, selected, err == nil, None[string]())
 }
 
-// runEgress runs fn with the egress rules' functions in a fresh evaluator.
-func (d *Decoder) runEgress(ctx context.Context, fn func(callbacks rules.Callbacks) error) error {
+// runEgress runs fn with the egress rules' functions in a fresh evaluator, unless scripted is false
+// and no function can be called.
+func (d *Decoder) runEgress(ctx context.Context, scripted bool, fn func(callbacks rules.Callbacks) error) error {
+	if !scripted {
+		var none rules.Callbacks
+		return fn(none)
+	}
 	return errors.WithStack(d.scripts.Evaluate(ctx, func(evaluator *javascript.Evaluator) error {
 		return fn(d.handle.Instance(evaluator).Egress)
 	}))
@@ -786,18 +741,12 @@ func (d *Decoder) runEgress(ctx context.Context, fn func(callbacks rules.Callbac
 
 // requestCodec reads payloads that functions return as the request type named by a script.
 func (d *Decoder) requestCodec(name schema.TypeRef) rules.Codec[schema.Value] {
-	return rules.Codec[schema.Value]{
-		Value: func(scope *javascript.Scope, payload schema.Value) (sobek.Value, error) {
-			return scope.Value(payload)
-		},
-		Read: func(scope *javascript.Scope, value sobek.Value) (schema.Value, error) {
-			read, err := scope.Read(value)
-			if err != nil {
-				return nil, errors.WithStack(err)
-			}
-			return d.requestAs(name, read)
-		},
-	}
+	return rules.CheckedCodec(rules.Unchecked, func(payload schema.Value) (schema.Value, error) { return d.requestAs(name, payload) })
+}
+
+// replyCodec reads payloads that functions return as the response type named by a script.
+func (d *Decoder) replyCodec(name schema.TypeRef) rules.Codec[schema.Value] {
+	return rules.CheckedCodec(rules.Unchecked, func(payload schema.Value) (schema.Value, error) { return d.replyAs(name, payload) })
 }
 
 // requestAs checks a value against the request type named by a script.

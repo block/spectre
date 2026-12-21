@@ -102,11 +102,10 @@ At egress, the RequestID is the one the service carried from its ingress request
 
 ### Replacing endpoints
 
-A script can declare that a candidate's requests to one egress endpoint replace the reference's requests to others, the sources: `egress.http(pattern).replaces<S, U>(...sources).using<T, R>(combine)`. The engine has no notion of replacements, and does not read endpoint declarations. The protocol server does this work through claims and offers, and the engine only sees ordinary requests.
+A script can declare that a candidate's requests to one egress endpoint replace the reference's requests to others, the sources: `egress.http(pattern).replaces<S, U>(...sources).using<T, R>(combine)`. The engine has no notion of replacements, and does not read endpoint declarations. The protocol server does this work through claims, and the engine only sees ordinary requests.
 
 - A claim is a candidate request to a source. The server asks the engine for the reference request it pairs with, as for any candidate request, and decodes the response it replays as `U`. A claimed reference answers nothing else.
 - `combine` builds the answer from the candidate's request and its claims. The server encodes it as a successful response in the request's wire format.
-- `replacedBy<S, U>(...targets).using<T, R>(split)` is the opposite. The server forwards the reference's request unpaired, and offers each reply that `split` builds to the engine as a reference request to a target. The engine hands the offer to the candidate request that pairs with it.
 - No reference to a source within the window quarantines as unmatched. A failed or undecodable source response, a throwing function, or a result that is not its type quarantines as unable.
 
 ### Pairing windows

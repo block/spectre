@@ -5,7 +5,6 @@ import (
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
-	"github.com/grafana/sobek"
 
 	"github.com/block/spectre/internal/comparison"
 	"github.com/block/spectre/internal/comparison/javascript"
@@ -67,22 +66,10 @@ func (m *mapper) typedAs(types []schema.TypeRef, value schema.Value) (schema.Val
 
 // codec checks the values that functions take as the type read, and what they return as write.
 func (m *mapper) codec(read, write schema.TypeRef) rules.Codec[schema.Value] {
-	return rules.Codec[schema.Value]{
-		Value: func(scope *javascript.Scope, payload schema.Value) (sobek.Value, error) {
-			checked, err := m.typed(payload, read)
-			if err != nil {
-				return nil, err
-			}
-			return errors.WithStack2(scope.Value(checked))
-		},
-		Read: func(scope *javascript.Scope, value sobek.Value) (schema.Value, error) {
-			result, err := scope.Read(value)
-			if err != nil {
-				return nil, errors.WithStack(err)
-			}
-			return m.typed(result, write)
-		},
-	}
+	return rules.CheckedCodec(
+		func(payload schema.Value) (schema.Value, error) { return m.typed(payload, read) },
+		func(payload schema.Value) (schema.Value, error) { return m.typed(payload, write) },
+	)
 }
 
 // resolve applies the map rules that select a payload from side, and finds the rule that decides.

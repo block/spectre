@@ -72,8 +72,6 @@ declare module "spectre" {
     ignore(): void;
     /** Answers the candidate's selected requests from the reference's requests to the sources, whose rules are declared with match<S>() and whose responses decode as U. */
     replaces<S, U>(...sources: string[]): EgressHTTPCombination<S, U>;
-    /** Splits the reference's response to the selected requests into answers to the candidate's requests to the targets. */
-    replacedBy<S, U>(...targets: string[]): EgressHTTPSplit<S, U>;
   }
 
   /** Answers requests decoded as T with an R built from claims of the sources' reference responses. */
@@ -82,17 +80,6 @@ declare module "spectre" {
     using<T, R extends object>(combine: (request: EgressRequest<T>, claims: ((source: EgressRequest<S>) => ResponseBody<U>)[]) => R): void;
   }
 
-  /** Splits the reference's request decoded as T and its response decoded as R into answers to the targets. */
-  export interface EgressHTTPSplit<S, U> {
-    /** Each offer takes a target request and the response to give the candidate's equivalent one. */
-    using<T, R>(
-      split: (
-        request: EgressRequest<T>,
-        response: ResponseBody<R>,
-        offers: ((target: EgressRequest<S>, reply: ResponseBody<U>) => void)[],
-      ) => void,
-    ): void;
-  }
   export interface Egress {
     /** Starts a rule for requests to a dependency matching "<METHOD> <host>/<path>". */
     http(pattern: string): EgressHTTPRule;

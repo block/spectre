@@ -223,14 +223,10 @@ func (e *Egress) serveReference(writer nethttp.ResponseWriter, request *nethttp.
 		}
 		return paired, err
 	}
-	resolve := func(ctx context.Context) error {
-		_, err := payload(ctx)
-		return err
-	}
-	decode, replaced := e.referenceDecoder(plan.Rule(), sent, requestID, route, resolve)
+	decode := e.referenceDecoder(plan.Rule(), sent)
 	// Requests that the candidate never sends are forwarded unpaired.
 	pairedID := requestID
-	if ignored || replaced {
+	if ignored {
 		pairedID = None[engine.RequestID]()
 	}
 	decision, err := e.referencePoint.process(processing(ctx, plan.Optional()), pairedID, route, None[string](), payload)
@@ -314,93 +310,15 @@ func (e *Egress) pairReference(ctx context.Context, reference referenceRequest) 
 	return paired, nil
 }
 
-// referenceDecoder keeps the reference request on its recording, and hashes the responses that decode as
-// Bytes. A request that a replacement splits is split once recorded, and then replaced is true.
-func (e *Egress) referenceDecoder(rule Option[script.EgressRule], sent *origin, requestID Option[engine.RequestID], route model.Route,
-	resolve func(ctx context.Context) error,
-) (decode responseDecoder, replaced bool) {
-	decode = noDecode().withOrigin(sent)
-	deciding, decided := rule.Get()
-	if !decided {
-		return decode, false
+// referenceDecoder keeps the reference request on its recording, and hashes the responses that decode as Bytes.
+func (e *Egress) referenceDecoder(rule Option[script.EgressRule], sent *origin) responseDecoder {
+	decode := noDecode().withOrigin(sent)
+	if deciding, decided := rule.Get(); decided {
+		if name, claimed := e.decoder.SourceReply(deciding.Selector.Pattern).Get(); claimed {
+			decode = decode.withDigests(name == javascript.BytesTypeName)
+		}
 	}
-	if name, claimed := e.decoder.SourceReply(deciding.Selector.Pattern).Get(); claimed {
-		decode = decode.withDigests(name == javascript.BytesTypeName)
-	}
-	split, splits := deciding.Action.(rules.ActionSplit)
-	if !splits {
-		return decode, false
-	}
-	decode = decode.withDigests(split.UsingTypes[1] == javascript.BytesTypeName)
-	if id, mirrored := requestID.Get(); mirrored {
-		decode = decode.afterRecording(func(ctx context.Context, recorded *recording) {
-			e.split(ctx, splitRequest{id: id, route: route, resolve: resolve}, split, recorded)
-		})
-	}
-	return decode, true
-}
-
-// splitRequest is a reference request that a replacement splits, with what resolves it.
-type splitRequest struct {
-	id      engine.RequestID
-	route   model.Route
-	resolve func(ctx context.Context) error
-}
-
-// split offers the replies that a replacement builds from a recorded reference response, in place of the
-// reference's own request. A response that cannot be read offers nothing, so claims of it find no reference.
-func (e *Egress) split(ctx context.Context, request splitRequest, action rules.ActionSplit, recorded *recording) {
-	log := logger.FromContext(ctx)
-	route := request.route
-	sent, _ := recorded.request().Get()
-	// The engine never identifies a request that is split, so the request is resolved here.
-	if err := request.resolve(ctx); err != nil {
-		e.unable(ctx, route, errors.Wrap(err, "decode the request to split"))
-		return
-	}
-	payload, err := sent.referencePayload(ctx)
-	if err != nil {
-		e.unable(ctx, route, errors.Wrap(err, "decode the request to split"))
-		return
-	}
-	response, hold, err := recorded.response(ctx, e.maxBodyBytes, e.memory)
-	if err != nil {
-		e.unable(ctx, route, errors.Wrap(err, "read the response to split"))
-		return
-	}
-	defer hold.Release()
-	content := sent.sourceResponse(e.decoder, action.UsingTypes[1], response)
-	replied, ok := content.Message.Get()
-	if !ok {
-		log.DebugContext(ctx, "Reference response is not split", "route", route, "failure", content.Failure)
-		return
-	}
-	offered, err := e.decoder.Split(ctx, action, payload, replied)
-	if err != nil {
-		e.unable(ctx, route, errors.Wrap(err, "split the response"))
-		return
-	}
-	for _, offer := range offered {
-		e.offer(ctx, request.id, offer)
-	}
-}
-
-// offer hands the engine a reply for the candidate's request to a replacement's target.
-func (e *Egress) offer(ctx context.Context, requestID engine.RequestID, offered message.Offered) {
-	pairing := offered.Pairing
-	decision, err := e.referencePoint.process(processing(ctx, pairing.Optional), Some(requestID), pairing.Route, None[string](),
-		func(context.Context) (schema.Value, error) { return pairing.Paired, nil })
-	forward, ok := decision.(engine.DecisionForward)
-	if err != nil || !ok {
-		logger.FromContext(ctx).ErrorContext(ctx, "Offered reply was not recorded", "route", pairing.Route, "error", err)
-		return
-	}
-	e.referencePoint.accept(ctx, forward.Exchange, engine.Response{
-		Raw: newOfferedReply(pairing.Payload, offered.Reply),
-		Decode: func(context.Context) engine.Content {
-			return engine.Content{Failure: Some(errors.New("offered replies are not compared"))}
-		},
-	})
+	return decode
 }
 
 // diverged quarantines the candidate for a request that a compare rule's check rejects. The difference
@@ -484,13 +402,10 @@ func (e *Egress) serveCandidate(writer nethttp.ResponseWriter, request *nethttp.
 		case rules.ActionIgnore:
 			e.refuse(ctx, writer, route, "candidate sent a request whose rule ignores the reference's")
 			return
-		case rules.ActionSplit:
-			e.refuse(ctx, writer, route, "candidate sent a request whose rule splits the reference's into other requests")
-			return
 		case rules.ActionCombine:
 			e.combine(ctx, writer, candidate, action)
 			return
-		case rules.ActionMap, rules.ActionMatch, rules.ActionCompare:
+		case rules.ActionMap, rules.ActionMatch, rules.ActionCompare, rules.ActionSplit:
 		}
 	}
 	e.claim(ctx, writer, candidate)
@@ -575,10 +490,6 @@ func (e *Egress) claim(ctx context.Context, writer nethttp.ResponseWriter, candi
 			nethttp.Error(writer, "candidate request differs from the reference's", nethttp.StatusBadGateway)
 			return
 		}
-		if offered, isOffered := decision.Raw.(*offeredReply); isOffered {
-			e.answer(writer, request, route, offered.answer())
-			return
-		}
 		e.candidatePoint.respond(writer, request, decision, None[*httputil.ReverseProxy](), noDecode())
 	case engine.DecisionForward:
 		logger.FromContext(ctx).ErrorContext(ctx, "Forward decision reached a candidate request")
@@ -610,7 +521,7 @@ func (e *Egress) accepts(ctx context.Context, route model.Route, candidate messa
 
 // compare runs a compare rule's check on the candidate's request and the claimed reference's.
 func (e *Egress) compare(ctx context.Context, action rules.ActionCompare, candidate message.ResolvedRequest, claimed engine.Raw) (bool, error) {
-	reference, ok := claimed.(referenceRaw)
+	reference, ok := claimed.(*recording)
 	if !ok {
 		return false, errors.Errorf("engine matched %T for a candidate request", claimed)
 	}
@@ -681,7 +592,7 @@ func (e *Egress) checkClaimed(ctx context.Context, claimed engine.Raw, pairing m
 	if !compares {
 		return nil
 	}
-	reference, referenced := claimed.(referenceRaw)
+	reference, referenced := claimed.(*recording)
 	if !referenced {
 		return errors.Errorf("engine matched %T for a claim of %s", claimed, source)
 	}
@@ -702,25 +613,23 @@ func (e *Egress) checkClaimed(ctx context.Context, claimed engine.Raw, pairing m
 
 // claimedReply decodes the claimed reference's response to a replacement's source as reply.
 func (e *Egress) claimedReply(ctx context.Context, claimed engine.Raw, source string, reply schema.TypeRef) (schema.Value, error) {
-	switch raw := claimed.(type) {
-	case *offeredReply:
-		return raw.answer(), nil
-	case *recording:
-		sent, _ := raw.request().Get()
-		response, hold, err := raw.response(ctx, e.maxBodyBytes, e.memory)
-		if err != nil {
-			return nil, errors.Wrapf(err, "read the reference response to %s", source)
-		}
-		defer hold.Release()
-		content := sent.sourceResponse(e.decoder, reply, response)
-		decoded, decodable := content.Message.Get()
-		if !decodable {
-			failure, _ := content.Failure.Get()
-			return nil, errors.Wrapf(failure, "decode the reference response to %s", source)
-		}
-		return decoded, nil
+	raw, ok := claimed.(*recording)
+	if !ok {
+		return nil, errors.Errorf("engine matched %T for a claim of %s", claimed, source)
 	}
-	return nil, errors.Errorf("engine matched %T for a claim of %s", claimed, source)
+	sent, _ := raw.request().Get()
+	response, hold, err := raw.response(ctx, e.maxBodyBytes, e.memory)
+	if err != nil {
+		return nil, errors.Wrapf(err, "read the reference response to %s", source)
+	}
+	defer hold.Release()
+	content := sent.sourceResponse(e.decoder, reply, response)
+	decoded, decodable := content.Message.Get()
+	if !decodable {
+		failure, _ := content.Failure.Get()
+		return nil, errors.Wrapf(failure, "decode the reference response to %s", source)
+	}
+	return decoded, nil
 }
 
 // answer writes a replacement response. One that cannot be encoded quarantines the

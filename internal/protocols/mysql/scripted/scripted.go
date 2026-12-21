@@ -214,15 +214,8 @@ func (n *Normaliser) resolve(ctx context.Context, side model.Side, database stri
 	selects := func(selector Selector, payload normaliser.Statement) bool {
 		return selector.Selects(payload.Query.Digest())
 	}
-	if !n.scripted {
-		unmapped := func(rules.ActionMap, model.Side, normaliser.Statement) (normaliser.Statement, error) {
-			return normaliser.Statement{}, errors.New("no map rule is declared")
-		}
-		resolved, err := rules.Resolver[Selector, normaliser.Statement]{Selects: selects, Mapping: unmapped}.Resolve(n.rules, side, statement)
-		return newResolution(resolved), errors.WithStack(err)
-	}
 	var result resolution
-	err := rules.Run(ctx, n.scripts, n.handle, func(callbacks rules.Callbacks) error {
+	err := n.run(ctx, func(callbacks rules.Callbacks) error {
 		mapping := func(action rules.ActionMap, side model.Side, payload normaliser.Statement) (normaliser.Statement, error) {
 			mapped, err := callbacks.Map(action.Callback, statementCodec(n.parser, payload), side, payload)
 			if err != nil {
@@ -250,6 +243,15 @@ func (n *Normaliser) resolve(ctx context.Context, side model.Side, database stri
 		return nil
 	})
 	return result, errors.WithStack(err)
+}
+
+// run calls fn with the rules' functions in a fresh evaluator, which it skips when no rule calls one.
+func (n *Normaliser) run(ctx context.Context, fn func(callbacks rules.Callbacks) error) error {
+	if !n.scripted {
+		var none rules.Callbacks
+		return fn(none)
+	}
+	return errors.WithStack(rules.Run(ctx, n.scripts, n.handle, fn))
 }
 
 // check fails with a DivergentError unless a compare rule's function accepts the candidate's statement as the reference's.

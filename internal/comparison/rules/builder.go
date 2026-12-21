@@ -2,6 +2,7 @@ package rules
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
@@ -29,8 +30,10 @@ type Options[S, T any] struct {
 	Prefix string
 	// Optional offers optional(), which egress rules have.
 	Optional bool
-	// Replacements offers replaces and replacedBy, which read their patterns with Selector.
-	Replacements bool
+	// Replaces offers replaces, which reads its source patterns with Selector.
+	Replaces bool
+	// ReplacedBy offers replacedBy, which reads its target patterns with Selector.
+	ReplacedBy bool
 	// Selector reads a replacement's source or target pattern, as the rule's own selector.
 	Selector func(pattern string) (S, error)
 	// Tolerance reads compare's argument when it is not a function. Without it, compare takes only a function.
@@ -92,6 +95,29 @@ func (b *Builder[S, T]) Function(kind Kind, function sobek.Callable) (index int)
 	return b.functions.add(kind, function)
 }
 
+// Start returns the script function that starts a rule from its one string argument, such as
+// egress.mysql(pattern). The argument is named by what, and read as a selector with read.
+func (b *Builder[S, T]) Start(qualified, what string, read func(argument string) (S, error)) sobek.Value {
+	return b.runtime.ToValue(func(call sobek.FunctionCall) sobek.Value {
+		if len(call.Arguments) != 1 {
+			panic(b.runtime.NewTypeError("spectre.%s requires %s", qualified, article(what)))
+		}
+		selector, err := read(b.scope.StringArgument(call, 0, qualified, what))
+		if err != nil {
+			panic(b.runtime.NewTypeError("spectre.%s: %v", qualified, err))
+		}
+		return b.Rule(selector)
+	})
+}
+
+// article is the noun phrase for a noun, with a or an before it.
+func article(noun string) string {
+	if strings.ContainsRune("aeiou", rune(noun[0])) {
+		return "an " + noun
+	}
+	return "a " + noun
+}
+
 // Rule returns the object that declares what happens to the traffic a selector selects.
 func (b *Builder[S, T]) Rule(selector S) *sobek.Object {
 	return b.rule(selector, false)
@@ -138,8 +164,11 @@ func (b *Builder[S, T]) rule(selector S, optional bool) *sobek.Object {
 		b.noArguments(call, b.method(IgnoreMethod))
 		return declare(ActionIgnore{})
 	})
-	if b.options.Replacements {
-		b.replacements(object, declare)
+	if b.options.Replaces {
+		b.replaces(object, declare)
+	}
+	if b.options.ReplacedBy {
+		b.replacedBy(object, declare)
 	}
 	if modifiers, ok := b.options.Modifiers.Get(); ok {
 		modifiers(b, object, selector)
@@ -147,8 +176,8 @@ func (b *Builder[S, T]) rule(selector S, optional bool) *sobek.Object {
 	return object
 }
 
-// replacements defines replaces and replacedBy, whose using methods declare the rule's action.
-func (b *Builder[S, T]) replacements(object *sobek.Object, declare func(Action) sobek.Value) {
+// replaces defines replaces, whose using method declares the rule's action.
+func (b *Builder[S, T]) replaces(object *sobek.Object, declare func(Action) sobek.Value) {
 	b.Method(object, b.owner(), ReplacesMethod, func(call sobek.FunctionCall) sobek.Value {
 		method := b.method(ReplacesMethod)
 		types, rest := b.types(call, method)
@@ -157,12 +186,16 @@ func (b *Builder[S, T]) replacements(object *sobek.Object, declare func(Action) 
 			return ActionCombine{Types: types, UsingTypes: using, Callback: callback, Sources: sources}
 		}, declare)
 	})
+}
+
+// replacedBy defines replacedBy, whose using method declares the rule's action.
+func (b *Builder[S, T]) replacedBy(object *sobek.Object, declare func(Action) sobek.Value) {
 	b.Method(object, b.owner(), ReplacedByMethod, func(call sobek.FunctionCall) sobek.Value {
 		method := b.method(ReplacedByMethod)
 		types, rest := b.types(call, method)
 		targets := b.patterns(types, rest, method)
-		return b.using(b.options.Prefix+"Split", func(callback int, using []schema.TypeRef) Action {
-			return ActionSplit{Types: types, UsingTypes: using, Callback: callback, Targets: targets}
+		return b.using(b.options.Prefix+"Split", func(callback int, _ []schema.TypeRef) Action {
+			return ActionSplit{Callback: callback, Targets: targets}
 		}, declare)
 	})
 }

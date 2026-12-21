@@ -424,7 +424,6 @@ The actions are:
 | `compare<T>(check)` | Pairs calls by the rule's pattern alone, then quarantines the candidate as `divergent` unless `check(reference, candidate)` returns true. |
 | `ignore()` | Forwards the reference's calls without pairing them. A candidate call that the rule selects quarantines the candidate as `unmatched`. |
 | `replaces<S, U>(...sources).using<T, R>(combine)` | Answers the candidate's calls from the reference's calls to the sources. |
-| `replacedBy<S, U>(...targets).using<T, R>(split)` | Turns the reference's call and response into answers for the candidate's calls to the targets. |
 
 ```ts
 import { egress } from "spectre";
@@ -514,25 +513,6 @@ egress
 
 The answer is bare protobuf or HTTP JSON in the request's format. Replace only
 read-only endpoints, because the candidate's call is never sent.
-
-`replacedBy` is the opposite: the reference made one call, and the candidate
-makes several. `using` takes a function that gets the reference's request,
-decoded as `T`, its response, decoded as `R`, and one offer for each target. An
-offer takes the request that the candidate makes to the target, and the response
-to give it. The reference's own call is forwarded without pairing, so a candidate
-call to the same endpoint quarantines the candidate as `unmatched`. A reference
-response that is not a success offers nothing.
-
-```ts
-egress
-  .http("POST users.example/users.UserService/ListUsers")
-  .replacedBy<GetUserRequest, GetUserResponse>("POST users.example/users.UserService/GetUser")
-  .using<ListUsersRequest, ListUsersResponse>((request, response, offers) => {
-    for (const user of response.users) {
-      offers[0]({ id: user.id }, { user });
-    }
-  });
-```
 
 ### MySQL
 
@@ -1127,12 +1107,14 @@ The actions apply to a trigger's payload on egress, and to a run's result on
 ingress. Only types with an ingress rule are shadowed, and a rule needs an
 action to declare anything.
 
-| Action | Meaning |
-| --- | --- |
-| `.map<R, C>(mapping)` | Maps each side's payload, checked as `R` for the reference and as `C` for the candidate, to a `C`. The later rules apply to the result. |
-| `.match<T>(normalise?)` | Pairs and compares by the payload as `T`, or by what `normalise` returns for it. |
-| `.compare<T>(check)` | Pairs triggers by their type alone, or compares a run's results, then `check(reference, candidate)` says whether the candidate's payload is acceptable. A `false` quarantines the candidate as `divergent`. |
-| `.ignore()` | Never pairs the reference's triggers, and quarantines a candidate trigger of the type as `unmatched`. For a run, its results are not compared. |
+`.map<R, C>(mapping)` maps each side's payload, checked as `R` for the
+reference and as `C` for the candidate, to a `C`, and the later rules apply to
+the result. `.match<T>(normalise?)` pairs and compares by the payload as `T`, or
+by what `normalise` returns for it. `.compare<T>(check)` pairs triggers by their
+type alone, or compares a run's results, and a `check(reference, candidate)` that
+returns `false` quarantines the candidate as `divergent`. `.ignore()` never
+pairs the reference's triggers and quarantines a candidate trigger of the type as
+`unmatched`; a run's results are not compared.
 
 Traffic that no rule decides behaves as `match()` on JSON of any shape, so a
 run is delivered unchanged and its results compare unchanged.
@@ -1291,9 +1273,6 @@ whether that fails. `lower: 1`, or a slack of at least the reference's value,
 lets the candidate leave it out, and a slack of at least the candidate's value
 lets it send a series the reference does not. Without such a check, and always
 for gauges, a series that one side leaves out of a window fails.
-
-A compare function receives the statistics of one window, including `total`
-and `count`, which a comparison checks on running totals.
 
 A series that fails in `--statsd-failing-windows` (3) of its windows in a row
 quarantines the candidate. A window in which it matches ends the run, and a

@@ -33,8 +33,8 @@ func define(scope *javascript.Scope) (javascript.Members[Declarations, Callbacks
 	ingress := rules.NewBuilder(scope, d.options(ingressPrefix, false, true))
 	egress := rules.NewBuilder(scope, d.options(egressPrefix, true, false))
 	return javascript.Members[Declarations, Callbacks]{
-		Ingress: Some(d.start(ingress, "ingress.event")),
-		Egress:  Some(d.start(egress, "egress.event")),
+		Ingress: Some(ingress.Start("ingress.event", "event type", newSelector)),
+		Egress:  Some(egress.Start("egress.event", "event type", newSelector)),
 		Declared: func() Declarations {
 			return Declarations{Ingress: ingress.Declared(), Egress: egress.Declared()}
 		},
@@ -75,14 +75,4 @@ func (d definition) translation(rule *builder, call sobek.FunctionCall, qualifie
 		To:       d.scope.TypeNameArgument(call, 1, qualified, "To type name"),
 		Callback: rule.Function(TranslateFunction, function),
 	}
-}
-
-// start is ingress.event or egress.event, which starts a rule for a reference event type.
-func (d definition) start(rule *builder, qualified string) sobek.Value {
-	return d.runtime.ToValue(func(call sobek.FunctionCall) sobek.Value {
-		if len(call.Arguments) != 1 {
-			panic(d.runtime.NewTypeError("spectre.%s requires an event type", qualified))
-		}
-		return rule.Rule(Selector{Type: d.scope.StringArgument(call, 0, qualified, "event type")})
-	})
 }

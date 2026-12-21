@@ -47,9 +47,7 @@ func New() (javascript.Binding, Handle) {
 			"EgressHTTPRule." + rules.MatchMethod:        javascript.TypeArgumentsRequest,
 			"EgressHTTPRule." + rules.CompareMethod:      javascript.TypeArgumentsRequest,
 			"EgressHTTPRule." + rules.ReplacesMethod:     javascript.TypeArgumentsEveryRequest,
-			"EgressHTTPRule." + rules.ReplacedByMethod:   javascript.TypeArgumentsEveryRequest,
 			"EgressHTTPCombination." + rules.UsingMethod: javascript.TypeArgumentsEveryRequest,
-			"EgressHTTPSplit." + rules.UsingMethod:       javascript.TypeArgumentsEveryRequest,
 		},
 		define,
 	)

@@ -250,7 +250,6 @@ func TestRejectsUnidentifiableRequests(t *testing.T) {
 	}
 }
 
-// Request failures become quarantine reasons, which leave the mirror.
 func TestUnruledRequestsPairAsBytes(t *testing.T) {
 	decoder := newDecoder(t, weatherScripts)
 	for name, request := range map[string]message.Request{
@@ -269,6 +268,7 @@ func TestUnruledRequestsPairAsBytes(t *testing.T) {
 	}
 }
 
+// Request failures become quarantine reasons, which leave the mirror.
 func TestRequestFailuresOmitValues(t *testing.T) {
 	decoder := newDecoder(t, weatherScripts)
 	for name, test := range map[string]struct {

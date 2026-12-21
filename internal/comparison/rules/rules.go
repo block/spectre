@@ -72,12 +72,10 @@ type ActionCombine struct {
 }
 
 // ActionSplit splits the reference's reply into replies to the candidate's traffic of Targets, which
-// the using function at Callback offers. Types and UsingTypes are the type names of replacedBy and using.
+// the using function at Callback offers.
 type ActionSplit struct {
-	Types      []schema.TypeRef
-	UsingTypes []schema.TypeRef
-	Callback   int
-	Targets    []string
+	Callback int
+	Targets  []string
 }
 
 func (ActionMap) action()     {}

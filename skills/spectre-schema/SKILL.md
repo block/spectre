@@ -38,8 +38,7 @@ Keep it out of `spectre/schema/`, which cannot redeclare the module.
   read from another, declare that the call replaces the reference's with
   `egress.http(pattern).replaces<SourceRequest, SourceResponse>(source).using<Request, Response>((request, claims) => response)`.
   Each claim takes a source request, waits for the reference's equivalent call,
-  and returns its response. `replacedBy(...targets).using((request, response, offers) => {})`
-  splits one reference call into answers for several candidate calls.
+  and returns its response.
 - When the candidate may legitimately skip a call the reference makes, such as
   one whose data it already has, mark the endpoint
   `egress.http(pattern).optional().match<Request>()`. A reference call no

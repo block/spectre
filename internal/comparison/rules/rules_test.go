@@ -175,9 +175,10 @@ var testBinding, testHandle = javascript.NewBinding(
 	map[string]javascript.TypeArguments{},
 	func(scope *javascript.Scope) (javascript.Members[rules.Declared[selector, int], rules.Callbacks], error) {
 		builder := rules.NewBuilder(scope, rules.Options[selector, int]{
-			Prefix:       "EgressTest",
-			Optional:     true,
-			Replacements: true,
+			Prefix:     "EgressTest",
+			Optional:   true,
+			Replaces:   true,
+			ReplacedBy: true,
 			Selector: func(pattern string) (selector, error) {
 				if strings.Contains(pattern, "!") {
 					return selector{}, errors.Errorf("invalid pattern %q", pattern)

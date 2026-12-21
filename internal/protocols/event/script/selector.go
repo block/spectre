@@ -13,3 +13,7 @@ type Selector struct {
 	// Translate says what the candidate receives of a run, when payload names a function.
 	Translate Option[Translation]
 }
+
+func newSelector(eventType string) (Selector, error) {
+	return Selector{Type: eventType}, nil
+}

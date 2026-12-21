@@ -13,9 +13,6 @@ const replacementScript = `
 	spectre.egress.http("POST users.example/v1/user").replaces<v1.User, v1.Response>("POST users.example/v1/users", "POST users.example/v1/more").using<v1.User, v1.Response>(
 		(request, claims) => ({ value: request.name, values: [claims[0](request).values[0], claims[1](request).values[0]] }),
 	);
-	spectre.egress.http("POST users.example/v1/list").replacedBy<v1.User, v1.Response>("POST users.example/v1/users").using<v1.Response, v1.Response>(
-		(request, response, offers) => offers[0]({ name: response.value }, response),
-	);
 `
 
 func TestDeclaresReplacements(t *testing.T) {
@@ -28,13 +25,8 @@ func TestDeclaresReplacements(t *testing.T) {
 			Types: []schema.TypeRef{"test.v1.User", "test.v1.Response"}, UsingTypes: []schema.TypeRef{"test.v1.User", "test.v1.Response"},
 			Sources: []string{"POST users.example/v1/users", "POST users.example/v1/more"},
 		}},
-		{`http("POST users.example/v1/list")`, false, rules.ActionSplit{
-			Types: []schema.TypeRef{"test.v1.User", "test.v1.Response"}, UsingTypes: []schema.TypeRef{"test.v1.Response", "test.v1.Response"},
-			Callback: 1, Targets: []string{"POST users.example/v1/users"},
-		}},
 		{`http("POST users.example/v1/users")`, false, matches},
 		{`http("POST users.example/v1/more")`, false, matches},
-		{`http("POST users.example/v1/users")`, false, matches},
 	}, declaredEgress(program, handle))
 }
 
@@ -66,6 +58,11 @@ func TestRejectsInvalidReplacements(t *testing.T) {
 		"ReplacesArguments": {
 			body:    `egress.http("POST users.example/v1/user").replaces("test.v1.User", "test.v1.Response");`,
 			message: "spectre.EgressHTTPRule.replaces",
+		},
+		"ReplacedByNotOffered": {
+			body:    rule + `.replacedBy<v1.User, v1.Response>("POST users.example/v1/users");`,
+			typed:   true,
+			message: "Property 'replacedBy' does not exist",
 		},
 		"UsingNotFunction": {
 			body:    `egress.http("POST users.example/v1/user").replaces("test.v1.User", "test.v1.Response", "POST users.example/v1/users").using("test.v1.User", "test.v1.Response", 1);`,

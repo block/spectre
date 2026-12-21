@@ -31,11 +31,37 @@ type Codec[P any] struct {
 	Read  func(scope *javascript.Scope, value sobek.Value) (P, error)
 }
 
+// Check reads a payload as the type a rule declares, or fails.
+type Check func(payload schema.Value) (schema.Value, error)
+
+// Unchecked accepts any payload.
+func Unchecked(payload schema.Value) (schema.Value, error) {
+	return payload, nil
+}
+
 // SchemaCodec converts payloads held as schema values, which scripts return as JSON.
 func SchemaCodec() Codec[schema.Value] {
+	return CheckedCodec(Unchecked, Unchecked)
+}
+
+// CheckedCodec converts payloads held as schema values like SchemaCodec, and checks the ones that
+// functions take with take, and the ones they return with give.
+func CheckedCodec(take, give Check) Codec[schema.Value] {
 	return Codec[schema.Value]{
-		Value: func(scope *javascript.Scope, payload schema.Value) (sobek.Value, error) { return scope.Value(payload) },
-		Read:  func(scope *javascript.Scope, value sobek.Value) (schema.Value, error) { return scope.Read(value) },
+		Value: func(scope *javascript.Scope, payload schema.Value) (sobek.Value, error) {
+			checked, err := take(payload)
+			if err != nil {
+				return nil, err
+			}
+			return errors.WithStack2(scope.Value(checked))
+		},
+		Read: func(scope *javascript.Scope, value sobek.Value) (schema.Value, error) {
+			read, err := scope.Read(value)
+			if err != nil {
+				return nil, errors.WithStack(err)
+			}
+			return give(read)
+		},
 	}
 }
 

@@ -30,8 +30,6 @@ type responseDecoder struct {
 	hashes bool
 	// origin is the reference request that responses answer, which recordings keep.
 	origin Option[*origin]
-	// recorded runs once a response is recorded, before it is reported, while the recording is still held.
-	recorded Option[func(ctx context.Context, recorded *recording)]
 }
 
 func newResponseDecoder(content decodeFunc, hashes bool) responseDecoder {
@@ -57,22 +55,9 @@ func (d responseDecoder) withDigests(hashes bool) responseDecoder {
 	return d
 }
 
-// afterRecording runs observe on each response that is recorded without failing.
-func (d responseDecoder) afterRecording(observe func(ctx context.Context, recorded *recording)) responseDecoder {
-	d.recorded = Some(observe)
-	return d
-}
-
 // attach keeps the reference request on a recording that the decoder decodes.
 func (d responseDecoder) attach(recorded *recording) {
 	recorded.answers(d.origin)
-}
-
-// observe runs the observer of a recorded response, if the decoder has one and the response did not fail.
-func (d responseDecoder) observe(ctx context.Context, recorded *recording) {
-	if observe, observing := d.recorded.Get(); observing && recorded.failure() == nil {
-		observe(ctx, recorded)
-	}
 }
 
 func (d responseDecoder) decode(ctx context.Context, recorded *recording) engine.Content {
@@ -114,11 +99,6 @@ func (p *point) process(ctx context.Context, requestID Option[engine.RequestID],
 	ignored Option[string], request func(ctx context.Context) (schema.Value, error),
 ) (engine.Decision, error) {
 	return errors.WithStack2(p.acceptor.ProcessRequest(ctx, requestID, route, ignored, request))
-}
-
-// accept reports a response that the server built itself for an exchange it forwarded.
-func (p *point) accept(ctx context.Context, exchange engine.Exchange, response engine.Response) {
-	p.acceptor.ProcessResponse(ctx, exchange, response)
 }
 
 // respond carries out the engine's decision. A forwarded response is recorded and
@@ -170,7 +150,6 @@ func (p *point) forward(writer nethttp.ResponseWriter, request *nethttp.Request,
 	// The transport may never run, so the handler guarantees the recording completes.
 	recorded.finish(nil, errors.New("request ended without a response"))
 	reported = true
-	decode.observe(ctx, recorded)
 	return p.report(ctx, exchange, recorded, decode)
 }
 

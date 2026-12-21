@@ -35,7 +35,6 @@ declare module "test" {
 				egress.http("GET example/root").compare<Root>((reference, candidate) => reference.count === candidate.count);
 				egress.http("GET example/root").ignore();
 				egress.http("GET example/other").replaces<Root, Root>("GET example/root").using<Root, Root>((request, claims) => claims[0](request));
-				egress.http("GET example/other").replacedBy<Root, Root>("GET example/root").using<Root, Root>((request, response, offers) => offers[0](request, response));
 			`,
 			valid: true,
 		},

@@ -54,39 +54,6 @@ func TestAnswersReplacingRequestFromSourceReference(t *testing.T) {
 	assert.Equal(t, http.StatusBadGateway, source.Status)
 }
 
-func TestAnswersTargetRequestFromSplitReference(t *testing.T) {
-	upstream := newUpstream(t, func(writer http.ResponseWriter, _ *http.Request) {
-		body, err := proto.Marshal(&samplepb.ListUsersResponse{
-			Users:      []*samplepb.User{{Id: "ada", Name: "Ada"}, {Id: "bob", Name: "Bob"}},
-			TotalCount: 2,
-		})
-		assert.NoError(t, err)
-		writer.Header().Set("Content-Type", "application/x-protobuf")
-		_, _ = writer.Write(body)
-	})
-	harness := newUsersHarness(t, upstream, `
-spectre.egress.http("POST `+usersHost+listUsers+`")
-  .replacedBy<GetUserRequest, GetUserResponse>("POST `+usersHost+getUser+`")
-  .using<ListUsersRequest, ListUsersResponse>((request, response, offers) => {
-    for (const user of response.users) {
-      offers[0]({ id: user.id }, { user });
-    }
-  });
-`)
-	harness.Start(t)
-
-	reference := sendProto(t, harness.Reference.Addr().String(), listUsers, &samplepb.ListUsersRequest{})
-	candidate := sendProto(t, harness.Candidate.Addr().String(), getUser, &samplepb.GetUserRequest{Id: "bob"})
-
-	assert.Equal(t, http.StatusOK, reference.Status)
-	assert.Equal(t, http.StatusOK, candidate.Status)
-	answer := &samplepb.GetUserResponse{}
-	assert.NoError(t, proto.Unmarshal([]byte(candidate.Body), answer))
-	assert.Equal(t, "Bob", answer.GetUser().GetName())
-	// The list request itself is never paired, so a candidate that sends it is refused.
-	assert.Equal(t, http.StatusBadGateway, sendProto(t, harness.Candidate.Addr().String(), listUsers, &samplepb.ListUsersRequest{}).Status)
-}
-
 func TestChecksClaimedSourceWithCompareRule(t *testing.T) {
 	upstream := newUpstream(t, func(writer http.ResponseWriter, _ *http.Request) {
 		body, err := proto.Marshal(&samplepb.ListUsersResponse{Users: []*samplepb.User{{Id: "bob", Name: "Bob"}}, TotalCount: 1})

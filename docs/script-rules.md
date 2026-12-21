@@ -21,7 +21,7 @@ A rule ends with one action:
 | `compare(check)` | Pairs by the selector alone, then checks the paired payloads with a function, or with a protocol's tolerance. A failed check is a difference. |
 | `ignore()` | Never pairs or compares the traffic. |
 | `replaces(...sources).using(combine)` | Answers the candidate's traffic from the reference's traffic of the sources, which it claims. |
-| `replacedBy(...targets).using(split)` | Splits the reference's reply into replies to the candidate's traffic of the targets, which it offers. |
+| `replacedBy(...targets).using(split)` | Splits the reference's reply into replies to the candidate's traffic of the targets, which it offers. MySQL and Redis only. |
 
 `optional()` comes before the action. It lets the candidate leave out the
 reference's traffic: an unclaimed reference request expires, and a metric
@@ -61,7 +61,7 @@ as `divergent`.
 ## Replacements
 
 `replaces` and `replacedBy` hand a script function claims or offers, one per
-source or target pattern:
+source or target pattern. HTTP egress has `replaces` only:
 
 - A claim takes what identifies a reference request of its source, waits for
   it, and returns its reply. A claimed reply answers nothing else.
@@ -75,7 +75,7 @@ otherwise.
 
 | | Selector | Payload | `compare` checks | Replacements |
 |---|---|---|---|---|
-| HTTP egress | `METHOD host/path` | the request, decoded as `T` | function | claims and offers of requests and responses |
+| HTTP egress | `METHOD host/path` | the request, decoded as `T` | function | claims of requests and responses |
 | HTTP ingress | `[METHOD ]/path` | `{ status, body }` | function | – |
 | MySQL | one statement, with `?` | `{ database, statement, values }` | function | claims and offers of rows |
 | Redis | `COMMAND [key]` | the command | function, or `{ expireMs }` | claims and offers of replies |

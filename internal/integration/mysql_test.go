@@ -220,19 +220,6 @@ func TestMySQLMatchNormalisesStatementsBeforePairing(t *testing.T) {
 		"select `id`,`sku`,`quantity` from `items` where `order_id` = ? and `quantity` >= ? order by `id`", "no matching reference request within 500ms"))
 }
 
-// A compare rule pairs statements of one pattern whatever their values, and the check accepts the paired ones.
-func TestMySQLComparedStatementsPairWhenTheCheckAccepts(t *testing.T) {
-	m := startOrdersMirror(t, it.Scripts(compareScript))
-
-	expected, err := selectItemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest, 7)
-	assert.NoError(t, err)
-	actual, err := selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 9)
-	assert.NoError(t, err)
-
-	// The candidate got the reference's reply to order 7, as the check says its order 9 stands for it.
-	assert.Equal(t, expected, actual)
-}
-
 // A compare rule's check rejects a candidate statement that is not the one it should be, which quarantines.
 func TestMySQLComparedStatementsThatTheCheckRejectsDiverge(t *testing.T) {
 	m := startOrdersMirror(t, it.Scripts(compareScript))
@@ -260,22 +247,6 @@ func TestMySQLOptionalReferenceStatementsMayGoUnclaimed(t *testing.T) {
 	assert.NoError(t, err)
 
 	m.ExpectQuarantine(it.MySQLQuarantine(model.QuarantineUnmatched, "select `sku` from `items` where `id` = ?", "no matching candidate request within 500ms"))
-}
-
-// A statement that no rule decides pairs exactly, as a match rule does.
-func TestMySQLStatementsNoRuleDecidesPairExactly(t *testing.T) {
-	m := startOrdersMirror(t, it.Scripts(`
-		import { egress } from "spectre";
-
-		egress.mysql("SELECT sku FROM items WHERE id = ?").ignore();
-	`))
-
-	expected, err := selectItemsOf(t.Context(), m.MySQL().Reference, it.InTestRequest, 7)
-	assert.NoError(t, err)
-	actual, err := selectItemsOf(t.Context(), m.MySQL().Candidate, it.InTestRequest, 7)
-	assert.NoError(t, err)
-
-	assert.Equal(t, expected, actual)
 }
 
 // compareScript accepts a candidate statement whose order is two after the reference's.

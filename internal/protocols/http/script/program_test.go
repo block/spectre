@@ -207,7 +207,7 @@ func TestRejectsInvalidEndpointDeclarations(t *testing.T) {
 		"OptionalWithArgs": {body: `egress.http("GET weather.example/v1/forecast").optional(true);`, message: "spectre.EgressHTTPRule.optional takes no arguments"},
 		"EgressWithoutHost": {
 			body:    `spectre.egress.http("GET /v1/forecast").match<v1.Response>();`,
-			message: `spectre.egress.http pattern "GET /v1/forecast" must have the form "<METHOD> <host>/<path>"`,
+			message: `spectre.egress.http: pattern "GET /v1/forecast" must have the form "<METHOD> <host>/<path>"`,
 		},
 		"EgressWithoutMethod": {
 			body:    `spectre.egress.http("weather.example/v1/forecast").match<v1.Response>();`,

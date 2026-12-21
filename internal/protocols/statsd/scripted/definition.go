@@ -23,23 +23,15 @@ const (
 
 // define defines egress.statsd, whose rules are the shared rules with a tag modifier.
 func define(scope *javascript.Scope) (javascript.Members[Declared, rules.Callbacks], error) {
-	runtime := scope.Runtime()
 	builder := rules.NewBuilder(scope, rules.Options[Selector, Comparison]{
 		Prefix:    prefix,
 		Optional:  true,
 		Tolerance: Some(readComparison),
 		Modifiers: Some(tagModifier),
 	})
-	statsd := runtime.ToValue(func(call sobek.FunctionCall) sobek.Value {
-		const qualified = "egress.statsd"
-		if len(call.Arguments) != 1 {
-			panic(runtime.NewTypeError("spectre.%s requires a pattern", qualified))
-		}
-		pattern := scope.StringArgument(call, 0, qualified, "pattern")
-		if _, err := PatternExpression(pattern); err != nil {
-			panic(runtime.NewTypeError("spectre.%s: %v", qualified, err))
-		}
-		return builder.Rule(Selector{Pattern: pattern})
+	statsd := builder.Start("egress.statsd", "pattern", func(pattern string) (Selector, error) {
+		_, err := PatternExpression(pattern)
+		return Selector{Pattern: pattern}, err
 	})
 	return javascript.Members[Declared, rules.Callbacks]{
 		Egress:   Some(statsd),

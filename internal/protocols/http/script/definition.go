@@ -35,7 +35,6 @@ const (
 	ingressOwner = "IngressHTTPRule"
 	egressOwner  = "EgressHTTPRule"
 	combineOwner = "EgressHTTPCombination"
-	splitOwner   = "EgressHTTPSplit"
 )
 
 // definition defines the HTTP binding's members in one runtime.
@@ -62,18 +61,16 @@ func newDefinition(scope *javascript.Scope) *definition {
 		Modifiers: Some(d.narrow),
 	})
 	d.egress = rules.NewBuilder(scope, rules.Options[EgressSelector, struct{}]{
-		Prefix:       "EgressHTTP",
-		Optional:     true,
-		Replacements: true,
-		Selector:     newEgressSelector,
+		Prefix:   "EgressHTTP",
+		Optional: true,
+		Replaces: true,
+		Selector: newEgressSelector,
 		Types: map[string]int{
-			egressOwner + "." + rules.MapMethod:        2,
-			egressOwner + "." + rules.MatchMethod:      1,
-			egressOwner + "." + rules.CompareMethod:    1,
-			egressOwner + "." + rules.ReplacesMethod:   2,
-			egressOwner + "." + rules.ReplacedByMethod: 2,
-			combineOwner + "." + rules.UsingMethod:     2,
-			splitOwner + "." + rules.UsingMethod:       2,
+			egressOwner + "." + rules.MapMethod:      2,
+			egressOwner + "." + rules.MatchMethod:    1,
+			egressOwner + "." + rules.CompareMethod:  1,
+			egressOwner + "." + rules.ReplacesMethod: 2,
+			combineOwner + "." + rules.UsingMethod:   2,
 		},
 		Modifiers: Some(d.checkEgressTypes),
 	})
@@ -84,26 +81,12 @@ func newDefinition(scope *javascript.Scope) *definition {
 func (d *definition) members() javascript.Members[Declarations, Callbacks] {
 	return javascript.Members[Declarations, Callbacks]{
 		Ingress: Some(d.runtime.ToValue(d.httpRule)),
-		Egress:  Some(d.runtime.ToValue(d.egressRule)),
+		Egress:  Some(d.egress.Start("egress.http", "pattern", newEgressSelector)),
 		Declared: func() Declarations {
 			return Declarations{Ingress: d.ingress.Declared(), Egress: d.egress.Declared()}
 		},
 		Instance: Callbacks{Ingress: d.ingress.Callbacks(), Egress: d.egress.Callbacks()},
 	}
-}
-
-// egressRule starts an egress rule from a dependency's request pattern.
-func (d *definition) egressRule(call sobek.FunctionCall) sobek.Value {
-	const qualified = "egress.http"
-	if len(call.Arguments) != 1 {
-		panic(d.runtime.NewTypeError("spectre.%s requires a pattern", qualified))
-	}
-	pattern := d.scope.StringArgument(call, 0, qualified, "pattern")
-	selector, err := newEgressSelector(pattern)
-	if err != nil {
-		panic(d.runtime.NewTypeError("spectre.%s %v", qualified, err))
-	}
-	return d.egress.Rule(selector)
 }
 
 // httpRule starts an ingress rule from a pattern or a request function.
@@ -147,28 +130,26 @@ func (d *definition) checkIngressTypes(builder *rules.Builder[IngressSelector, s
 }
 
 // checkEgressTypes makes an egress rule's methods reject type names that are not in the schema,
-// and does the same for the using methods of its replacements.
+// and does the same for the using method of its replaces.
 func (d *definition) checkEgressTypes(builder *rules.Builder[EgressSelector, struct{}], object *sobek.Object, _ EgressSelector) {
 	for method, count := range map[string]int{rules.MapMethod: 2, rules.MatchMethod: 1, rules.CompareMethod: 1} {
 		checkTypeNames(d, builder, object, typeCheck{owner: egressOwner, method: method, count: count, requests: true})
 	}
-	for method, owner := range map[string]string{rules.ReplacesMethod: combineOwner, rules.ReplacedByMethod: splitOwner} {
-		replacement, ok := sobek.AssertFunction(object.Get(method))
-		if !ok {
-			continue
-		}
-		builder.Method(object, egressOwner, method, func(call sobek.FunctionCall) sobek.Value {
-			d.checkNames(call, typeCheck{owner: egressOwner, method: method, count: 2, requests: true})
-			result, err := replacement(call.This, call.Arguments...)
-			if err != nil {
-				panic(err)
-			}
-			if using, isObject := result.(*sobek.Object); isObject {
-				checkTypeNames(d, builder, using, typeCheck{owner: owner, method: rules.UsingMethod, count: 2, requests: true})
-			}
-			return result
-		})
+	replaces, ok := sobek.AssertFunction(object.Get(rules.ReplacesMethod))
+	if !ok {
+		return
 	}
+	builder.Method(object, egressOwner, rules.ReplacesMethod, func(call sobek.FunctionCall) sobek.Value {
+		d.checkNames(call, typeCheck{owner: egressOwner, method: rules.ReplacesMethod, count: 2, requests: true})
+		result, err := replaces(call.This, call.Arguments...)
+		if err != nil {
+			panic(err)
+		}
+		if using, isObject := result.(*sobek.Object); isObject {
+			checkTypeNames(d, builder, using, typeCheck{owner: combineOwner, method: rules.UsingMethod, count: 2, requests: true})
+		}
+		return result
+	})
 }
 
 // typeCheck is a method whose first count arguments, which compile inserts, name types. Requests
