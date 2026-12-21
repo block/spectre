@@ -61,38 +61,45 @@ func New(scripts *comparison.Scripts, handle script.Handle, set *descriptorpb.Fi
 func (d *Decoder) checkBindings(egress []script.EgressRule) error {
 	mapped := false
 	for _, rule := range egress {
-		var names []schema.TypeRef
-		switch action := rule.Action.(type) {
-		case rules.ActionMap:
-			names = action.Types
-			mapped = true
-		case rules.ActionMatch:
-			names = action.Types[:min(1, len(action.Types))]
-		case rules.ActionCompare:
-			names = action.Types[:min(1, len(action.Types))]
-		case rules.ActionCombine:
-			names = action.UsingTypes[:min(1, len(action.UsingTypes))]
-		case rules.ActionSplit:
-			names = action.UsingTypes[:min(1, len(action.UsingTypes))]
-		case rules.ActionIgnore:
-		}
-		if _, maps := rule.Action.(rules.ActionMap); !maps && mapped {
+		_, maps := rule.Action.(rules.ActionMap)
+		if mapped && !maps {
 			continue
 		}
-		for _, name := range names {
-			if exactRequest(requestTypeName(name)) {
-				continue // Wildcards only select these requests, and bind nothing.
-			}
-			root, err := d.schema.Type(name)
-			if err != nil {
-				return errors.Wrapf(err, "resolve %s", rule.Selector)
-			}
-			for _, wildcard := range route.Wildcards(rule.Selector.Pattern) {
-				if _, err := resolveBinding(root, wildcard, false); err != nil {
-					return errors.Wrapf(err, "bind %s wildcard %q", rule.Selector, wildcard)
-				}
+		mapped = mapped || maps
+		for _, name := range decodedTypes(rule.Action) {
+			if err := d.checkBinding(rule, name); err != nil {
+				return err
 			}
 		}
+	}
+	return nil
+}
+
+// checkBinding checks that every wildcard of a rule's pattern binds a field of the type name.
+func (d *Decoder) checkBinding(rule script.EgressRule, name schema.TypeRef) error {
+	if exactRequest(requestTypeName(name)) {
+		return nil // Wildcards only select these requests, and bind nothing.
+	}
+	root, err := d.schema.Type(name)
+	if err != nil {
+		return errors.Wrapf(err, "resolve %s", rule.Selector)
+	}
+	for _, wildcard := range route.Wildcards(rule.Selector.Pattern) {
+		if _, err := resolveBinding(root, wildcard, false); err != nil {
+			return errors.Wrapf(err, "bind %s wildcard %q", rule.Selector, wildcard)
+		}
+	}
+	return nil
+}
+
+// decodedTypes are the types that a rule decodes requests as: both of a map rule's, and otherwise the one
+// that a request is first decoded as.
+func decodedTypes(action rules.Action) []schema.TypeRef {
+	if action, maps := action.(rules.ActionMap); maps {
+		return action.Types
+	}
+	if name, decodes := requestTypeOf(action, model.Reference).Get(); decodes {
+		return []schema.TypeRef{name}
 	}
 	return nil
 }
@@ -335,19 +342,17 @@ func (d *Decoder) applyRules(callbacks rules.Callbacks, selected script.Selected
 			return script.Payload{}, errors.WithStack(err)
 		}
 	}
-	if match, ok := selected.Action().(rules.ActionMatch); ok {
-		if index, normalises := match.Normalise.Get(); normalises {
-			declared, err := d.bodyType(match.Types[0])
-			if err != nil {
-				return script.Payload{}, err
-			}
-			payload, err = callbacks.Normalise(index, script.PayloadCodec(declared), payload)
-			if err != nil {
-				return script.Payload{}, errors.WithStack(err)
-			}
-		}
+	match, ok := selected.Action().(rules.ActionMatch)
+	index, normalises := match.Normalise.Get()
+	if !ok || !normalises {
+		return payload, nil
 	}
-	return payload, nil
+	declared, err := d.bodyType(match.Types[0])
+	if err != nil {
+		return script.Payload{}, err
+	}
+	payload, err = callbacks.Normalise(index, script.PayloadCodec(declared), payload)
+	return payload, errors.WithStack(err)
 }
 
 // comparer checks the responses a compare rule pairs with the rule's function.
@@ -599,29 +604,39 @@ func (d *Decoder) Pair(callbacks rules.Callbacks, pattern string, request schema
 		case rules.ActionIgnore:
 			return Pairing{}, errors.Errorf("%s ignores its requests, so they cannot be paired", rule.Selector)
 		case rules.ActionMatch:
-			payload, err := d.requestAs(action.Types[0], request)
-			if err != nil {
-				return Pairing{}, err
-			}
-			paired := payload
-			if normalise, normalises := action.Normalise.Get(); normalises {
-				paired, err = callbacks.Normalise(normalise, d.requestCodec(action.Types[0]), payload)
-				if err != nil {
-					return Pairing{}, errors.Wrapf(err, "normalise request with %s", rule.Selector)
-				}
-			}
-			return Pairing{Route: model.Route(pattern), Payload: payload, Paired: paired, Optional: rule.Optional}, nil
+			return d.pairMatch(callbacks, rule, action, request)
 		case rules.ActionCompare:
-			payload, err := d.requestAs(action.Types[0], request)
-			if err != nil {
-				return Pairing{}, err
-			}
-			return Pairing{Route: model.Route(pattern), Payload: payload, Paired: schema.NewNull(), Compare: Some(action), Optional: rule.Optional}, nil
+			return d.pairCompare(rule, action, request)
 		case rules.ActionCombine, rules.ActionSplit:
 			return Pairing{}, errors.Errorf("%s is itself replaced, so it cannot be a source or a target", rule.Selector)
 		}
 	}
 	return Pairing{}, errors.Errorf("no rule declares %s", script.EgressSelector{Pattern: pattern})
+}
+
+// pairMatch says how a request pairs by a match rule, which pairs by the payload its normalise function makes.
+func (d *Decoder) pairMatch(callbacks rules.Callbacks, rule script.EgressRule, action rules.ActionMatch, request schema.Value) (Pairing, error) {
+	payload, err := d.requestAs(action.Types[0], request)
+	if err != nil {
+		return Pairing{}, err
+	}
+	paired := payload
+	if normalise, normalises := action.Normalise.Get(); normalises {
+		paired, err = callbacks.Normalise(normalise, d.requestCodec(action.Types[0]), payload)
+		if err != nil {
+			return Pairing{}, errors.Wrapf(err, "normalise request with %s", rule.Selector)
+		}
+	}
+	return Pairing{Route: model.Route(rule.Selector.Pattern), Payload: payload, Paired: paired, Optional: rule.Optional}, nil
+}
+
+// pairCompare says how a request pairs by a compare rule, which pairs every request with its checked reference.
+func (d *Decoder) pairCompare(rule script.EgressRule, action rules.ActionCompare, request schema.Value) (Pairing, error) {
+	payload, err := d.requestAs(action.Types[0], request)
+	if err != nil {
+		return Pairing{}, err
+	}
+	return Pairing{Route: model.Route(rule.Selector.Pattern), Payload: payload, Paired: schema.NewNull(), Compare: Some(action), Optional: rule.Optional}, nil
 }
 
 // ReplyCodec reads the responses that a replacement's functions give or take as the type named by a script.

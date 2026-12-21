@@ -50,13 +50,22 @@ func readStatement(parser *normaliser.Parser, original normaliser.Statement, val
 	}
 	query := original.Query
 	if text != query.SQL {
-		commands := parser.Parse(text)
-		var isQuery bool
-		if query, isQuery = commands[0].(normaliser.Query); !isQuery || len(commands) != 1 {
-			return normaliser.Statement{}, errors.New("statement is not one statement that parses")
+		query, err = parseQuery(parser, text)
+		if err != nil {
+			return normaliser.Statement{}, err
 		}
 	}
 	return normaliser.Statement{Database: database, Query: query, Values: values}, nil
+}
+
+// parseQuery parses text as one statement.
+func parseQuery(parser *normaliser.Parser, text string) (normaliser.Query, error) {
+	commands := parser.Parse(text)
+	query, isQuery := commands[0].(normaliser.Query)
+	if !isQuery || len(commands) != 1 {
+		return normaliser.Query{}, errors.New("statement is not one statement that parses")
+	}
+	return query, nil
 }
 
 // textProperty is the text of an object's property, if it has one.

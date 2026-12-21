@@ -97,7 +97,7 @@ func (c Callbacks) Map[P any](index int, codec Codec[P], side model.Side, payloa
 		var none P
 		return none, err
 	}
-	return invoke(scope, function, codec, "map function", []P{payload}, scope.Runtime().ToValue(string(side)))
+	return newInvocation(scope, function, codec, "map function").call(payload, scope.Runtime().ToValue(string(side)))
 }
 
 // Normalise returns what a match rule's normalise function makes of a payload.
@@ -107,7 +107,7 @@ func (c Callbacks) Normalise[P any](index int, codec Codec[P], payload P) (P, er
 		var none P
 		return none, err
 	}
-	return invoke(scope, function, codec, "normalise function", []P{payload})
+	return newInvocation(scope, function, codec, "normalise function").call(payload)
 }
 
 // Compare reports whether a compare rule's function accepts the candidate's payload as the reference's.
@@ -199,18 +199,30 @@ func Run[D any](ctx context.Context, scripts *comparison.Scripts, handle javascr
 	}))
 }
 
-// invoke calls a function with payloads and more arguments, and reads the payload it returns.
-func invoke[P any](scope *javascript.Scope, function sobek.Callable, codec Codec[P], name string, payloads []P, more ...sobek.Value) (P, error) {
-	arguments, err := values(scope, codec, payloads...)
+// invocation is a call of a function that takes a payload and returns one.
+type invocation[P any] struct {
+	scope    *javascript.Scope
+	function sobek.Callable
+	codec    Codec[P]
+	name     string
+}
+
+func newInvocation[P any](scope *javascript.Scope, function sobek.Callable, codec Codec[P], name string) invocation[P] {
+	return invocation[P]{scope: scope, function: function, codec: codec, name: name}
+}
+
+// call calls the function with the payload and more arguments, and reads the payload it returns.
+func (i invocation[P]) call(payload P, more ...sobek.Value) (P, error) {
+	argument, err := i.codec.Value(i.scope, payload)
 	if err != nil {
 		var none P
 		return none, err
 	}
 	read := func(result sobek.Value) (P, error) {
-		payload, err := codec.Read(scope, result)
-		return payload, errors.Wrap(err, name)
+		read, err := i.codec.Read(i.scope, result)
+		return read, errors.Wrap(err, i.name)
 	}
-	return errors.WithStack2(scope.Invoke(function, name+" threw an exception", read, append(arguments, more...)...))
+	return errors.WithStack2(i.scope.Invoke(i.function, i.name+" threw an exception", read, append([]sobek.Value{argument}, more...)...))
 }
 
 func values[P any](scope *javascript.Scope, codec Codec[P], payloads ...P) ([]sobek.Value, error) {

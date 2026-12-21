@@ -182,13 +182,12 @@ func (e *Egress) markReady(context.Context) {
 // serveReference forwards immediately. The engine identifies a copy of the
 // request in parallel, so a failure to identify it never affects the reference.
 func (e *Egress) serveReference(writer nethttp.ResponseWriter, request *nethttp.Request) {
-	select {
-	case e.requests <- struct{}{}:
-		defer func() { <-e.requests }()
-	default:
+	release, admitted := e.admit().Get()
+	if !admitted {
 		nethttp.Error(writer, "egress request capacity exceeded", nethttp.StatusServiceUnavailable)
 		return
 	}
+	defer release()
 	ctx := request.Context()
 	// Taking the ID before the request is copied keeps it out of hashing.
 	requestID, err := baggage.TakeRequestID(request.Header)
@@ -200,10 +199,7 @@ func (e *Egress) serveReference(writer nethttp.ResponseWriter, request *nethttp.
 	snapshot := newMessageRequest(request)
 	plan := e.decoder.Requests(snapshot.Method, snapshot.Host, snapshot.Path)
 	route := e.route(plan.Route(), request)
-	ignored := false
-	if rule, decided := plan.Rule().Get(); decided {
-		_, ignored = rule.Action.(rules.ActionIgnore)
-	}
+	ignored := ignores(plan.Rule())
 	var captured requestSink = newRequestCapture(e.maxBodyBytes)
 	if plan.Digests(model.Reference) {
 		captured = newRequestDigest(request.Header)
@@ -212,15 +208,16 @@ func (e *Egress) serveReference(writer nethttp.ResponseWriter, request *nethttp.
 	switch {
 	case !upstream.Ok():
 		captured.closeWriter(errors.New("request has no usable destination"))
-	case request.Body == nil || request.Body == nethttp.NoBody || request.ContentLength == 0 || ignored:
+	case isEmpty(request) || ignored:
 		// The reverse proxy drops empty bodies without closing them.
 		captured.closeWriter(io.EOF)
 	default:
 		outbound.Body = newTeeBody(request.Body, captured)
 	}
 	sent := newOrigin(snapshot.Method, snapshot.Header)
+	reference := referenceRequest{plan: plan, sent: sent, captured: captured, snapshot: snapshot}
 	payload := func(ctx context.Context) (schema.Value, error) {
-		paired, err := e.pairReference(ctx, plan, sent, captured, snapshot)
+		paired, err := e.pairReference(ctx, reference)
 		if err != nil {
 			sent.resolve(message.ResolvedRequest{}, err)
 		}
@@ -236,32 +233,76 @@ func (e *Egress) serveReference(writer nethttp.ResponseWriter, request *nethttp.
 	if ignored || replaced {
 		pairedID = None[engine.RequestID]()
 	}
-	processing := ctx
-	if plan.Optional() {
-		processing = engine.WithOptionalRequest(ctx)
-	}
-	decision, err := e.referencePoint.process(processing, pairedID, route, None[string](), payload)
+	decision, err := e.referencePoint.process(processing(ctx, plan.Optional()), pairedID, route, None[string](), payload)
 	if err != nil {
 		logger.FromContext(ctx).ErrorContext(ctx, "Reference request was not recorded", "error", err)
-		if destination, ok := upstream.Get(); ok {
-			destination.ServeHTTP(writer, outbound)
-			return
-		}
-		writer.WriteHeader(nethttp.StatusBadGateway)
+		forwardUnrecorded(writer, outbound, upstream)
 		return
 	}
 	e.referencePoint.respond(writer, outbound, decision, upstream, decode)
 }
 
+// admit takes a slot of the egress's request capacity, and returns the function that gives it back.
+func (e *Egress) admit() Option[func()] {
+	select {
+	case e.requests <- struct{}{}:
+		return Some(func() { <-e.requests })
+	default:
+		return None[func()]()
+	}
+}
+
+// ignores reports whether the rule that decides a request ignores it.
+func ignores(rule Option[script.EgressRule]) bool {
+	deciding, decided := rule.Get()
+	if !decided {
+		return false
+	}
+	_, ignored := deciding.Action.(rules.ActionIgnore)
+	return ignored
+}
+
+func isEmpty(request *nethttp.Request) bool {
+	return request.Body == nil || request.Body == nethttp.NoBody || request.ContentLength == 0
+}
+
+// processing is the context that the engine processes a request in, which tells it whether the
+// request is optional.
+func processing(ctx context.Context, optional bool) context.Context {
+	if optional {
+		return engine.WithOptionalRequest(ctx)
+	}
+	return ctx
+}
+
+// forwardUnrecorded sends a request on that the engine could not record, or fails it when it has no destination.
+func forwardUnrecorded(writer nethttp.ResponseWriter, outbound *nethttp.Request, upstream Option[*httputil.ReverseProxy]) {
+	if destination, ok := upstream.Get(); ok {
+		destination.ServeHTTP(writer, outbound)
+		return
+	}
+	writer.WriteHeader(nethttp.StatusBadGateway)
+}
+
+// referenceRequest is a reference request as the engine pairs it: its plan, what it was sent as, and
+// the body being captured.
+type referenceRequest struct {
+	plan     message.RequestPlan
+	sent     *origin
+	captured requestSink
+	snapshot message.Request
+}
+
 // pairReference resolves a captured reference request, and returns what pairs it.
-func (e *Egress) pairReference(ctx context.Context, plan message.RequestPlan, sent *origin, captured requestSink, snapshot message.Request) (schema.Value, error) {
+func (e *Egress) pairReference(ctx context.Context, reference referenceRequest) (schema.Value, error) {
+	snapshot, sent := reference.snapshot, reference.sent
 	if _, configured := e.destination(snapshot.Host); !configured {
 		return nil, errors.Errorf("reference request to unconfigured host %q", snapshot.Host)
 	}
-	if err := captured.fill(ctx, &snapshot); err != nil {
+	if err := reference.captured.fill(ctx, &snapshot); err != nil {
 		return nil, err
 	}
-	resolved, err := plan.Resolve(ctx, model.Reference, snapshot)
+	resolved, err := reference.plan.Resolve(ctx, model.Reference, snapshot)
 	sent.resolve(resolved, err)
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -293,21 +334,27 @@ func (e *Egress) referenceDecoder(rule Option[script.EgressRule], sent *origin, 
 	decode = decode.withDigests(split.UsingTypes[1] == javascript.BytesTypeName)
 	if id, mirrored := requestID.Get(); mirrored {
 		decode = decode.afterRecording(func(ctx context.Context, recorded *recording) {
-			e.split(ctx, id, route, split, recorded, resolve)
+			e.split(ctx, splitRequest{id: id, route: route, resolve: resolve}, split, recorded)
 		})
 	}
 	return decode, true
 }
 
+// splitRequest is a reference request that a replacement splits, with what resolves it.
+type splitRequest struct {
+	id      engine.RequestID
+	route   model.Route
+	resolve func(ctx context.Context) error
+}
+
 // split offers the replies that a replacement builds from a recorded reference response, in place of the
 // reference's own request. A response that cannot be read offers nothing, so claims of it find no reference.
-func (e *Egress) split(ctx context.Context, requestID engine.RequestID, route model.Route, action rules.ActionSplit,
-	recorded *recording, resolve func(ctx context.Context) error,
-) {
+func (e *Egress) split(ctx context.Context, request splitRequest, action rules.ActionSplit, recorded *recording) {
 	log := logger.FromContext(ctx)
+	route := request.route
 	sent, _ := recorded.request().Get()
 	// The engine never identifies a request that is split, so the request is resolved here.
-	if err := resolve(ctx); err != nil {
+	if err := request.resolve(ctx); err != nil {
 		e.unable(ctx, route, errors.Wrap(err, "decode the request to split"))
 		return
 	}
@@ -334,18 +381,14 @@ func (e *Egress) split(ctx context.Context, requestID engine.RequestID, route mo
 		return
 	}
 	for _, offer := range offered {
-		e.offer(ctx, requestID, offer)
+		e.offer(ctx, request.id, offer)
 	}
 }
 
 // offer hands the engine a reply for the candidate's request to a replacement's target.
 func (e *Egress) offer(ctx context.Context, requestID engine.RequestID, offered message.Offered) {
 	pairing := offered.Pairing
-	processing := ctx
-	if pairing.Optional {
-		processing = engine.WithOptionalRequest(ctx)
-	}
-	decision, err := e.referencePoint.process(processing, Some(requestID), pairing.Route, None[string](),
+	decision, err := e.referencePoint.process(processing(ctx, pairing.Optional), Some(requestID), pairing.Route, None[string](),
 		func(context.Context) (schema.Value, error) { return pairing.Paired, nil })
 	forward, ok := decision.(engine.DecisionForward)
 	if err != nil || !ok {
@@ -435,6 +478,7 @@ func (e *Egress) serveCandidate(writer nethttp.ResponseWriter, request *nethttp.
 		nethttp.Error(writer, "request ID is invalid", nethttp.StatusBadGateway)
 		return
 	}
+	candidate := candidateRequest{request: request, plan: plan, id: requestID, route: route}
 	if rule, decided := plan.Rule().Get(); decided {
 		switch action := rule.Action.(type) {
 		case rules.ActionIgnore:
@@ -444,12 +488,12 @@ func (e *Egress) serveCandidate(writer nethttp.ResponseWriter, request *nethttp.
 			e.refuse(ctx, writer, route, "candidate sent a request whose rule splits the reference's into other requests")
 			return
 		case rules.ActionCombine:
-			e.combine(ctx, writer, request, plan, requestID, route, action)
+			e.combine(ctx, writer, candidate, action)
 			return
 		case rules.ActionMap, rules.ActionMatch, rules.ActionCompare:
 		}
 	}
-	e.claim(ctx, writer, request, plan, requestID, route)
+	e.claim(ctx, writer, candidate)
 }
 
 // refuse quarantines the candidate for a request that no reference request can pair with.
@@ -462,42 +506,54 @@ func (e *Egress) refuse(ctx context.Context, writer nethttp.ResponseWriter, rout
 	nethttp.Error(writer, "no reference request can answer the request", nethttp.StatusBadGateway)
 }
 
+// candidateRequest is a candidate request with the plan that its rules give it, and the ID and route
+// it pairs by.
+type candidateRequest struct {
+	request *nethttp.Request
+	plan    message.RequestPlan
+	id      Option[engine.RequestID]
+	route   model.Route
+}
+
 // resolveCandidate captures a candidate request and applies the rules to it.
-func (e *Egress) resolveCandidate(ctx context.Context, request *nethttp.Request, plan message.RequestPlan) (message.ResolvedRequest, error) {
+func (e *Egress) resolveCandidate(ctx context.Context, candidate candidateRequest) (message.ResolvedRequest, error) {
+	request := candidate.request
 	if _, configured := e.destination(request.Host); !configured {
 		return message.ResolvedRequest{}, errors.Errorf("candidate request to unconfigured host %q", request.Host)
 	}
+	captured, err := e.captureCandidate(ctx, request, candidate.plan.Digests(model.Candidate))
+	if err != nil {
+		return message.ResolvedRequest{}, err
+	}
+	resolved, err := candidate.plan.Resolve(ctx, model.Candidate, captured)
+	return resolved, errors.WithStack(err)
+}
+
+// captureCandidate describes a candidate request with its body, or only its digest when digests is true.
+func (e *Egress) captureCandidate(ctx context.Context, request *nethttp.Request, digests bool) (message.Request, error) {
 	captured := newMessageRequest(request)
-	if plan.Digests(model.Candidate) {
+	if digests {
 		// The body is never forwarded, so only its digest is kept.
 		digester := message.NewDigester(request.Header)
 		_, err := io.Copy(digester, request.Body)
 		digester.Close(err)
 		digest, err := digester.Wait(ctx)
-		if err != nil {
-			return message.ResolvedRequest{}, errors.Wrap(err, "digest candidate request body")
-		}
 		captured.Digest = Some(digest)
-	} else {
-		limit := e.maxBodyBytes
-		body, err := io.ReadAll(io.LimitReader(request.Body, int64(limit)+1))
-		if err != nil {
-			return message.ResolvedRequest{}, errors.Wrap(err, "read candidate request body")
-		}
-		captured.Body, captured.Overflow = body[:min(len(body), limit)], len(body) > limit
+		return captured, errors.Wrap(err, "digest candidate request body")
 	}
-	resolved, err := plan.Resolve(ctx, model.Candidate, captured)
-	return resolved, errors.WithStack(err)
+	limit := e.maxBodyBytes
+	body, err := io.ReadAll(io.LimitReader(request.Body, int64(limit)+1))
+	captured.Body, captured.Overflow = body[:min(len(body), limit)], len(body) > limit
+	return captured, errors.Wrap(err, "read candidate request body")
 }
 
 // claim answers a candidate request with the reference's response to the equivalent request.
-func (e *Egress) claim(ctx context.Context, writer nethttp.ResponseWriter, request *nethttp.Request, plan message.RequestPlan,
-	requestID Option[engine.RequestID], route model.Route,
-) {
+func (e *Egress) claim(ctx context.Context, writer nethttp.ResponseWriter, candidate candidateRequest) {
+	request, route := candidate.request, candidate.route
 	var resolved message.ResolvedRequest
 	payload := func(ctx context.Context) (schema.Value, error) {
 		var err error
-		resolved, err = e.resolveCandidate(ctx, request, plan)
+		resolved, err = e.resolveCandidate(ctx, candidate)
 		if err != nil {
 			return nil, err
 		}
@@ -507,7 +563,7 @@ func (e *Egress) claim(ctx context.Context, writer nethttp.ResponseWriter, reque
 		}
 		return paired, nil
 	}
-	decision, err := e.candidatePoint.process(ctx, requestID, route, None[string](), payload)
+	decision, err := e.candidatePoint.process(ctx, candidate.id, route, None[string](), payload)
 	if err != nil {
 		nethttp.Error(writer, "no matching reference response", nethttp.StatusBadGateway)
 		return
@@ -571,10 +627,9 @@ func (e *Egress) compare(ctx context.Context, action rules.ActionCompare, candid
 
 // combine answers a candidate request with the response that a replacement builds from the
 // reference's responses to its sources.
-func (e *Egress) combine(ctx context.Context, writer nethttp.ResponseWriter, request *nethttp.Request, plan message.RequestPlan,
-	requestID Option[engine.RequestID], route model.Route, action rules.ActionCombine,
-) {
-	resolved, err := e.resolveCandidate(ctx, request, plan)
+func (e *Egress) combine(ctx context.Context, writer nethttp.ResponseWriter, candidate candidateRequest, action rules.ActionCombine) {
+	request, route := candidate.request, candidate.route
+	resolved, err := e.resolveCandidate(ctx, candidate)
 	payload, ok := resolved.Payload.Get()
 	if err != nil || !ok {
 		e.unable(ctx, route, errors.Wrap(err, "decode candidate request"))
@@ -582,7 +637,7 @@ func (e *Egress) combine(ctx context.Context, writer nethttp.ResponseWriter, req
 		return
 	}
 	claim := func(ctx context.Context, source string, pairing message.Pairing, reply schema.TypeRef) (schema.Value, error) {
-		return e.claimSource(ctx, requestID, source, pairing, reply)
+		return e.claimSource(ctx, candidate.id, source, pairing, reply)
 	}
 	answer, err := e.decoder.Combine(ctx, action, payload, claim)
 	if failed, claimFailed := errors.AsType[claimError](err); claimFailed {
@@ -613,25 +668,41 @@ func (e *Egress) claimSource(ctx context.Context, requestID Option[engine.Reques
 		return nil, errors.Errorf("engine decided %T for a claim of %s", decision, source)
 	}
 	defer intercept.Raw.Release()
-	if action, compares := pairing.Compare.Get(); compares {
-		reference, referenced := intercept.Raw.(referenceRaw)
-		if !referenced {
-			return nil, errors.Errorf("engine matched %T for a claim of %s", intercept.Raw, source)
-		}
-		referencePayload, err := reference.referencePayload(ctx)
-		if err != nil {
-			return nil, err
-		}
-		equivalent, err := e.decoder.Accepts(ctx, action, referencePayload, pairing.Payload)
-		if err != nil {
-			return nil, errors.Wrapf(err, "compare claim of %s", source)
-		}
-		if !equivalent {
-			e.diverged(ctx, pairing.Route)
-			return nil, newClaimError(errors.New("candidate request differs from the reference request"))
-		}
+	if err := e.checkClaimed(ctx, intercept.Raw, pairing, source); err != nil {
+		return nil, err
 	}
-	switch raw := intercept.Raw.(type) {
+	return e.claimedReply(ctx, intercept.Raw, source, reply)
+}
+
+// checkClaimed fails unless a compare rule's check accepts the candidate's request as the claimed
+// reference's. A request it rejects quarantines the candidate.
+func (e *Egress) checkClaimed(ctx context.Context, claimed engine.Raw, pairing message.Pairing, source string) error {
+	action, compares := pairing.Compare.Get()
+	if !compares {
+		return nil
+	}
+	reference, referenced := claimed.(referenceRaw)
+	if !referenced {
+		return errors.Errorf("engine matched %T for a claim of %s", claimed, source)
+	}
+	referencePayload, err := reference.referencePayload(ctx)
+	if err != nil {
+		return err
+	}
+	equivalent, err := e.decoder.Accepts(ctx, action, referencePayload, pairing.Payload)
+	if err != nil {
+		return errors.Wrapf(err, "compare claim of %s", source)
+	}
+	if !equivalent {
+		e.diverged(ctx, pairing.Route)
+		return newClaimError(errors.New("candidate request differs from the reference request"))
+	}
+	return nil
+}
+
+// claimedReply decodes the claimed reference's response to a replacement's source as reply.
+func (e *Egress) claimedReply(ctx context.Context, claimed engine.Raw, source string, reply schema.TypeRef) (schema.Value, error) {
+	switch raw := claimed.(type) {
 	case *offeredReply:
 		return raw.answer(), nil
 	case *recording:
@@ -649,7 +720,7 @@ func (e *Egress) claimSource(ctx context.Context, requestID Option[engine.Reques
 		}
 		return decoded, nil
 	}
-	return nil, errors.Errorf("engine matched %T for a claim of %s", intercept.Raw, source)
+	return nil, errors.Errorf("engine matched %T for a claim of %s", claimed, source)
 }
 
 // answer writes a replacement response. One that cannot be encoded quarantines the

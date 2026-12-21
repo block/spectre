@@ -107,7 +107,7 @@ func TestResolvesByFirstDecidingRule(t *testing.T) {
 					return callbacks.Map(action.Callback, rules.SchemaCodec(), side, payload)
 				}
 				var err error
-				resolved, err = rules.Resolve(declared.Rules, model.Candidate, decode(t, `{"value":1}`), selects, mapping)
+				resolved, err = rules.Resolver[selector, schema.Value]{Selects: selects, Mapping: mapping}.Resolve(declared.Rules, model.Candidate, decode(t, `{"value":1}`))
 				return err
 			})
 			assert.NoError(t, err)

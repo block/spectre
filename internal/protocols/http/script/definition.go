@@ -142,7 +142,7 @@ func (d *definition) narrow(builder *rules.Builder[IngressSelector, struct{}], o
 // checkIngressTypes makes an ingress rule's methods reject type names that are not in the schema.
 func (d *definition) checkIngressTypes(builder *rules.Builder[IngressSelector, struct{}], object *sobek.Object) {
 	for method, count := range map[string]int{rules.MapMethod: 2, rules.MatchMethod: 1, rules.CompareMethod: 1} {
-		checkTypeNames(d, builder, object, ingressOwner, method, count, false)
+		checkTypeNames(d, builder, object, typeCheck{owner: ingressOwner, method: method, count: count})
 	}
 }
 
@@ -150,7 +150,7 @@ func (d *definition) checkIngressTypes(builder *rules.Builder[IngressSelector, s
 // and does the same for the using methods of its replacements.
 func (d *definition) checkEgressTypes(builder *rules.Builder[EgressSelector, struct{}], object *sobek.Object, _ EgressSelector) {
 	for method, count := range map[string]int{rules.MapMethod: 2, rules.MatchMethod: 1, rules.CompareMethod: 1} {
-		checkTypeNames(d, builder, object, egressOwner, method, count, true)
+		checkTypeNames(d, builder, object, typeCheck{owner: egressOwner, method: method, count: count, requests: true})
 	}
 	for method, owner := range map[string]string{rules.ReplacesMethod: combineOwner, rules.ReplacedByMethod: splitOwner} {
 		replacement, ok := sobek.AssertFunction(object.Get(method))
@@ -158,28 +158,37 @@ func (d *definition) checkEgressTypes(builder *rules.Builder[EgressSelector, str
 			continue
 		}
 		builder.Method(object, egressOwner, method, func(call sobek.FunctionCall) sobek.Value {
-			d.checkNames(call, egressOwner, method, 2, true)
+			d.checkNames(call, typeCheck{owner: egressOwner, method: method, count: 2, requests: true})
 			result, err := replacement(call.This, call.Arguments...)
 			if err != nil {
 				panic(err)
 			}
 			if using, isObject := result.(*sobek.Object); isObject {
-				checkTypeNames(d, builder, using, owner, rules.UsingMethod, 2, true)
+				checkTypeNames(d, builder, using, typeCheck{owner: owner, method: rules.UsingMethod, count: 2, requests: true})
 			}
 			return result
 		})
 	}
 }
 
+// typeCheck is a method whose first count arguments, which compile inserts, name types. Requests
+// says whether it names the types of requests, which may be unknown.
+type typeCheck struct {
+	owner    string
+	method   string
+	count    int
+	requests bool
+}
+
 // checkTypeNames wraps an object's method to reject type names that are not in the schema, before it
-// declares anything. The first count arguments are the names compile inserts.
-func checkTypeNames[S, T any](d *definition, builder *rules.Builder[S, T], object *sobek.Object, owner, method string, count int, requests bool) {
-	declare, ok := sobek.AssertFunction(object.Get(method))
+// declares anything.
+func checkTypeNames[S, T any](d *definition, builder *rules.Builder[S, T], object *sobek.Object, check typeCheck) {
+	declare, ok := sobek.AssertFunction(object.Get(check.method))
 	if !ok {
 		return
 	}
-	builder.Method(object, owner, method, func(call sobek.FunctionCall) sobek.Value {
-		d.checkNames(call, owner, method, count, requests)
+	builder.Method(object, check.owner, check.method, func(call sobek.FunctionCall) sobek.Value {
+		d.checkNames(call, check)
 		result, err := declare(call.This, call.Arguments...)
 		if err != nil {
 			panic(err)
@@ -188,21 +197,21 @@ func checkTypeNames[S, T any](d *definition, builder *rules.Builder[S, T], objec
 	})
 }
 
-// checkNames panics unless the first count arguments of call name types in the schema. Text and
+// checkNames panics unless the first arguments of call name types in the schema. Text and
 // Bytes name request types of requests, and any type of bodies; unknown names bodies only.
-func (d *definition) checkNames(call sobek.FunctionCall, owner, method string, count int, requests bool) {
-	for index := range min(count, len(call.Arguments)) {
-		name := d.scope.TypeNameArgument(call, index, owner+"."+method, "type")
+func (d *definition) checkNames(call sobek.FunctionCall, check typeCheck) {
+	for index := range min(check.count, len(call.Arguments)) {
+		name := d.scope.TypeNameArgument(call, index, check.owner+"."+check.method, "type")
 		switch name {
 		case javascript.TextTypeName, javascript.BytesTypeName:
 			continue
 		case javascript.UnknownTypeName:
-			if !requests {
+			if !check.requests {
 				continue
 			}
 		}
 		if _, err := d.scope.Schema().Named(name); err != nil {
-			panic(d.runtime.NewTypeError("spectre.%s.%s: %v", owner, method, err))
+			panic(d.runtime.NewTypeError("spectre.%s.%s: %v", check.owner, check.method, err))
 		}
 	}
 }

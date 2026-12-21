@@ -131,6 +131,11 @@ func (s *session) Reference(ctx context.Context, command normaliser.Command, rep
 	if split, splits := resolved.Action().(rules.ActionSplit); splits {
 		return s.normaliser.split(ctx, resolved, split.Callback, reply)
 	}
+	return s.offerPaired(ctx, resolved, reply)
+}
+
+// offerPaired offers the reply of a statement that no rule ignores or splits, keyed by the rule's pairing or exactly.
+func (s *session) offerPaired(ctx context.Context, resolved resolution, reply normaliser.Reply) (normaliser.Offer, error) {
 	route, key, exact := resolved.pairing()
 	if exact {
 		offer, err := s.fallback.Reference(ctx, resolved.Payload.Query, reply)
@@ -182,6 +187,13 @@ func (s *session) Candidate(ctx context.Context, command normaliser.Command, cla
 	if combine, combines := resolved.Action().(rules.ActionCombine); combines {
 		return s.normaliser.combine(ctx, statement, combine.Callback, claim)
 	}
+	return s.claimPaired(ctx, resolved, claim)
+}
+
+// claimPaired answers a statement that no rule ignores or combines with the reference's reply to the statement it
+// pairs with, which a compare rule checks.
+func (s *session) claimPaired(ctx context.Context, resolved resolution, claim normaliser.Claim) (normaliser.Reply, error) { //nolint:ireturn // Replies are the contract's sum type.
+	statement := resolved.Payload
 	route, key, exact := resolved.pairing()
 	if exact {
 		return errors.WithStack2(s.fallback.Candidate(ctx, statement.Query, inDatabase(claim, statement.Database)))
@@ -190,10 +202,8 @@ func (s *session) Candidate(ctx context.Context, command normaliser.Command, cla
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	if compare, compares := resolved.Action().(rules.ActionCompare); compares {
-		if err := s.normaliser.check(ctx, compare, route, claimed, statement); err != nil {
-			return nil, err
-		}
+	if err := s.normaliser.check(ctx, resolved, route, claimed); err != nil {
+		return nil, err
 	}
 	return claimed.Reply, nil
 }
@@ -208,7 +218,7 @@ func (n *Normaliser) resolve(ctx context.Context, side model.Side, database stri
 		unmapped := func(rules.ActionMap, model.Side, normaliser.Statement) (normaliser.Statement, error) {
 			return normaliser.Statement{}, errors.New("no map rule is declared")
 		}
-		resolved, err := rules.Resolve(n.rules, side, statement, selects, unmapped)
+		resolved, err := rules.Resolver[Selector, normaliser.Statement]{Selects: selects, Mapping: unmapped}.Resolve(n.rules, side, statement)
 		return newResolution(resolved), errors.WithStack(err)
 	}
 	var result resolution
@@ -225,7 +235,7 @@ func (n *Normaliser) resolve(ctx context.Context, side model.Side, database stri
 			}
 			return mapped, nil
 		}
-		resolved, err := rules.Resolve(n.rules, side, statement, selects, mapping)
+		resolved, err := rules.Resolver[Selector, normaliser.Statement]{Selects: selects, Mapping: mapping}.Resolve(n.rules, side, statement)
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -243,7 +253,13 @@ func (n *Normaliser) resolve(ctx context.Context, side model.Side, database stri
 }
 
 // check fails with a DivergentError unless a compare rule's function accepts the candidate's statement as the reference's.
-func (n *Normaliser) check(ctx context.Context, action rules.ActionCompare, route model.Route, claimed normaliser.Claimed, candidate normaliser.Statement) error {
+// A statement that no compare rule decides always passes.
+func (n *Normaliser) check(ctx context.Context, resolved resolution, route model.Route, claimed normaliser.Claimed) error {
+	action, compares := resolved.Action().(rules.ActionCompare)
+	if !compares {
+		return nil
+	}
+	candidate := resolved.Payload
 	reference, ok := claimed.Statement.Get()
 	index, scripted := action.Callback.Get()
 	if !ok || !scripted {
@@ -284,20 +300,14 @@ func (n *Normaliser) split(ctx context.Context, resolved resolution, callback in
 	units := []normaliser.Unit{}
 	offers := make([]rules.Offer, 0, len(replaced.others()))
 	for index, target := range replaced.others() {
+		optional := resolved.Optional() || replaced.optionalAt(index)
 		offers = append(offers, func(_ *javascript.Scope, arguments []sobek.Value) error {
-			values, offered, err := readOffer(arguments)
-			if err != nil {
-				return err
+			unit, err := offeredUnit(target, arguments, columns, statement.Database)
+			unit.Optional = optional
+			if err == nil {
+				units = append(units, unit)
 			}
-			split, err := target.reply(offered, columns)
-			if err != nil {
-				return err
-			}
-			units = append(units, normaliser.Unit{
-				Route: target.route(), Key: target.key(statement.Database, values), Reply: split,
-				Optional: resolved.Optional() || replaced.optionalAt(index),
-			})
-			return nil
+			return err
 		})
 	}
 	err = rules.Run(ctx, n.scripts, n.handle, func(callbacks rules.Callbacks) error {
@@ -307,6 +317,19 @@ func (n *Normaliser) split(ctx context.Context, resolved resolution, callback in
 		return normaliser.Offer{}, failed(statement.Query, err)
 	}
 	return normaliser.Offer{Units: units}, nil
+}
+
+// offeredUnit is the unit that a script's offer of a reply to a target statement makes.
+func offeredUnit(target pattern, arguments []sobek.Value, columns []normaliser.Column, database string) (normaliser.Unit, error) {
+	values, offered, err := readOffer(arguments)
+	if err != nil {
+		return normaliser.Unit{}, err
+	}
+	split, err := target.reply(offered, columns)
+	if err != nil {
+		return normaliser.Unit{}, err
+	}
+	return normaliser.Unit{Route: target.route(), Key: target.key(database, values), Reply: split}, nil
 }
 
 // readOffer reads the values, then the rows, that a script offers a reply with.
@@ -336,16 +359,12 @@ func (n *Normaliser) combine(ctx context.Context, statement normaliser.Statement
 			if err != nil {
 				return nil, err
 			}
-			claimed, err := claim(ctx, source.route(), source.key(statement.Database, values))
+			claimed, err := claimRows(ctx, claim, source.route(), source.key(statement.Database, values))
 			if err != nil {
-				return nil, newClaimError(err)
+				return nil, err
 			}
-			rows, ok := claimed.Reply.(normaliser.Rows)
-			if !ok {
-				return nil, newRowlessError(claimed.Reply)
-			}
-			columns = append(columns, rows.Columns...)
-			labelled, err := source.rows(rows)
+			columns = append(columns, claimed.Columns...)
+			labelled, err := source.rows(claimed)
 			return rowsValue(scope.Runtime(), labelled), err
 		})
 	}
@@ -361,14 +380,28 @@ func (n *Normaliser) combine(ctx context.Context, statement normaliser.Statement
 	if failed, ok := errors.AsType[claimError](err); ok {
 		return nil, failed
 	}
+	var built normaliser.Rows
 	if err == nil {
-		var built normaliser.Rows
-		if built, err = replaced.own().reply(rows, columns); err == nil {
-			return built, nil
-		}
+		built, err = replaced.own().reply(rows, columns)
 	}
-	// The script failed, so the candidate statement cannot be answered.
-	return nil, normaliser.UnsupportedError{Route: replaced.own().route(), Reason: err.Error()}
+	if err != nil {
+		// The script failed, so the candidate statement cannot be answered.
+		return nil, normaliser.UnsupportedError{Route: replaced.own().route(), Reason: err.Error()}
+	}
+	return built, nil
+}
+
+// claimRows claims the rows of the reference's reply to the statement that key names.
+func claimRows(ctx context.Context, claim normaliser.Claim, route model.Route, key normaliser.Key) (normaliser.Rows, error) {
+	claimed, err := claim(ctx, route, key)
+	if err != nil {
+		return normaliser.Rows{}, newClaimError(err)
+	}
+	rows, ok := claimed.Reply.(normaliser.Rows)
+	if !ok {
+		return normaliser.Rows{}, newRowlessError(claimed.Reply)
+	}
+	return rows, nil
 }
 
 // resolution is how rules resolve one statement.

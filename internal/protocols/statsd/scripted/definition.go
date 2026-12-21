@@ -70,37 +70,59 @@ func tagModifier(builder *rules.Builder[Selector, Comparison], object *sobek.Obj
 
 // readComparison reads a MetricComparison object.
 func readComparison(value sobek.Value) (Comparison, error) {
-	if sobek.IsUndefined(value) || sobek.IsNull(value) {
-		return Comparison{}, errors.New("requires a function or a comparison")
-	}
 	object, isObject := value.(*sobek.Object)
 	if !isObject {
 		return Comparison{}, errors.New("requires a function or a comparison")
 	}
-	statistics := metric.Statistics()
-	names := make([]string, 0, len(statistics))
-	for _, statistic := range statistics {
-		names = append(names, string(statistic))
-	}
-	for _, key := range object.Keys() {
-		if !slices.Contains(names, key) {
-			return Comparison{}, errors.Errorf("does not compare %q; it compares %s", key, strings.Join(names, ", "))
-		}
+	names := statisticNames()
+	if key, unknown := unknownKey(object, names); unknown {
+		return Comparison{}, errors.Errorf("does not compare %q; it compares %s", key, strings.Join(names, ", "))
 	}
 	comparison := Comparison{}
-	for _, statistic := range statistics {
-		if property := object.Get(string(statistic)); property != nil && !sobek.IsUndefined(property) {
-			tolerance, err := readTolerance(string(statistic), property)
-			if err != nil {
-				return Comparison{}, err
-			}
-			comparison.Checks = append(comparison.Checks, Check{Statistic: statistic, Tolerance: tolerance})
+	for _, statistic := range metric.Statistics() {
+		property, defined := definedProperty(object, string(statistic)).Get()
+		if !defined {
+			continue
 		}
+		tolerance, err := readTolerance(string(statistic), property)
+		if err != nil {
+			return Comparison{}, err
+		}
+		comparison.Checks = append(comparison.Checks, Check{Statistic: statistic, Tolerance: tolerance})
 	}
 	if len(comparison.Checks) == 0 {
 		return Comparison{}, errors.Errorf("requires at least one of %s", strings.Join(names, ", "))
 	}
 	return comparison, nil
+}
+
+// statisticNames are the names of the statistics that a comparison may name.
+func statisticNames() []string {
+	statistics := metric.Statistics()
+	names := make([]string, 0, len(statistics))
+	for _, statistic := range statistics {
+		names = append(names, string(statistic))
+	}
+	return names
+}
+
+// unknownKey is the first of an object's keys that is not one of allowed.
+func unknownKey(object *sobek.Object, allowed []string) (key string, unknown bool) {
+	for _, key := range object.Keys() {
+		if !slices.Contains(allowed, key) {
+			return key, true
+		}
+	}
+	return "", false
+}
+
+// definedProperty is an object's property, if it has one that is not undefined.
+func definedProperty(object *sobek.Object, name string) Option[sobek.Value] {
+	property := object.Get(name)
+	if property != nil && !sobek.IsUndefined(property) {
+		return Some(property)
+	}
+	return None[sobek.Value]()
 }
 
 // readTolerance reads a statistic's Tolerance object, whose absent properties are 0.
@@ -110,20 +132,20 @@ func readTolerance(statistic string, value sobek.Value) (Tolerance, error) {
 		return Tolerance{}, errors.Errorf("%s requires a tolerance", statistic)
 	}
 	properties := []string{"upper", "lower", "slack"}
-	for _, key := range object.Keys() {
-		if !slices.Contains(properties, key) {
-			return Tolerance{}, errors.Errorf("%s does not take %q; it takes upper, lower and slack", statistic, key)
-		}
+	if key, unknown := unknownKey(object, properties); unknown {
+		return Tolerance{}, errors.Errorf("%s does not take %q; it takes upper, lower and slack", statistic, key)
 	}
 	read := make(map[string]float64, len(properties))
 	for _, property := range properties {
-		if bound := object.Get(property); bound != nil && !sobek.IsUndefined(bound) {
-			number, err := readBound(statistic, property, bound)
-			if err != nil {
-				return Tolerance{}, err
-			}
-			read[property] = number
+		bound, defined := definedProperty(object, property).Get()
+		if !defined {
+			continue
 		}
+		number, err := readBound(statistic, property, bound)
+		if err != nil {
+			return Tolerance{}, err
+		}
+		read[property] = number
 	}
 	return Tolerance{Upper: read["upper"], Lower: read["lower"], Slack: read["slack"]}, nil
 }

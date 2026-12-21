@@ -111,12 +111,20 @@ func (s *windowSeries) add(side model.Side, sample metric.Sample, scale float64)
 // accumulate adds each side's total or count to the running totals, if the rule compares it.
 func (s *windowSeries) accumulate(key string, totals *runningTotals) {
 	measure := s.resolution.series.Type.Class().Measure()
-	if s.resolution.outcome != compared || s.resolution.function.Ok() || !measure.Accumulates() || s.leftOut() {
+	if !s.accumulates(measure) {
 		return
 	}
 	for side, values := range s.sides {
 		totals.add(key, side, values.statistic(measure))
 	}
+}
+
+// accumulates reports whether the rule compares the series' measure by its running totals.
+func (s *windowSeries) accumulates(measure metric.Statistic) bool {
+	if s.resolution.outcome != compared || s.resolution.function.Ok() {
+		return false
+	}
+	return measure.Accumulates() && !s.leftOut()
 }
 
 // comparesByFunction reports whether judging the series runs a compare function, which needs both sides.

@@ -220,22 +220,25 @@ func (d ResponseDecoding) ReadsBody() bool {
 // Decode returns the response's comparable content.
 func (d ResponseDecoding) Decode(response Response) engine.Content {
 	content := d.decoding.decode(response)
-	if len(d.selected.Maps) == 0 && !d.selected.Deciding.Ok() {
-		return content
-	}
+	maps := len(d.selected.Maps) > 0
 	switch action := d.selected.Action().(type) {
 	case rules.ActionMatch:
-		if len(d.selected.Maps) > 0 || action.Normalise.Ok() {
-			content.Normalise = Some(d.decoder.normaliser(d.selected, d.side, content.Status, content.Message))
+		if maps || action.Normalise.Ok() {
+			content.Normalise = Some(d.normaliser(content.Status, content.Message))
 		}
 	case rules.ActionCompare:
-		if len(d.selected.Maps) > 0 {
-			content.Normalise = Some(d.decoder.normaliser(d.selected, d.side, content.Status, content.Message))
+		if maps {
+			content.Normalise = Some(d.normaliser(content.Status, content.Message))
 		}
 		content.Compare = Some(d.decoder.comparer(action, d.selected))
 	case rules.ActionIgnore, rules.ActionMap, rules.ActionCombine, rules.ActionSplit:
 	}
 	return content
+}
+
+// normaliser applies the rules to the decoded content.
+func (d ResponseDecoding) normaliser(status Option[string], message Option[schema.Value]) engine.Normaliser {
+	return d.decoder.normaliser(d.selected, d.side, status, message)
 }
 
 // decoding decodes responses one way. One that failed to resolve reports the

@@ -62,23 +62,43 @@ func readPayload(body schema.Type, result schema.Value) (Payload, error) {
 	payload := Payload{Status: None[int](), Body: None[schema.Value]()}
 	for _, key := range response.Keys() {
 		member, _ := response.Member(key)
-		switch key {
-		case "status":
-			number, isNumber := member.(schema.NumberValue)
-			code := number.Float()
-			if !isNumber || code != math.Trunc(code) || code < 100 || code > 599 {
-				return Payload{}, errors.New("status must be an integer from 100 to 599")
-			}
-			payload.Status = Some(int(code))
-		case "body":
-			checked, err := schema.As(body, member)
-			if err != nil {
-				return Payload{}, errors.Wrap(err, "validate body")
-			}
-			payload.Body = Some(checked)
-		default:
-			return Payload{}, errors.Errorf("response has an unknown member %q", key)
+		var err error
+		if payload, err = readMember(payload, body, key, member); err != nil {
+			return Payload{}, err
 		}
 	}
 	return payload, nil
+}
+
+// readMember adds a member of a function's result to payload, checking it.
+func readMember(payload Payload, body schema.Type, key string, member schema.Value) (Payload, error) {
+	switch key {
+	case "status":
+		code, ok := readStatus(member)
+		if !ok {
+			return Payload{}, errors.New("status must be an integer from 100 to 599")
+		}
+		payload.Status = Some(code)
+	case "body":
+		checked, err := schema.As(body, member)
+		if err != nil {
+			return Payload{}, errors.Wrap(err, "validate body")
+		}
+		payload.Body = Some(checked)
+	default:
+		return Payload{}, errors.Errorf("response has an unknown member %q", key)
+	}
+	return payload, nil
+}
+
+// readStatus reads an integer from 100 to 599.
+func readStatus(member schema.Value) (code int, ok bool) {
+	number, isNumber := member.(schema.NumberValue)
+	if !isNumber {
+		return 0, false
+	}
+	value := number.Float()
+	integral := value == math.Trunc(value)
+	inRange := value >= 100 && value <= 599
+	return int(value), integral && inRange
 }

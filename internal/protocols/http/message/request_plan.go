@@ -134,66 +134,95 @@ func (p RequestPlan) Resolve(ctx context.Context, side model.Side, request Reque
 }
 
 func (p RequestPlan) resolve(callbacks rules.Callbacks, side model.Side, request Request) (ResolvedRequest, error) {
-	d := p.decoder
-	payload := None[schema.Value]()
-	// decode decodes the request as name, if no map rule has produced a payload yet.
-	decode := func(selection route.Selected, name Option[schema.TypeRef]) (schema.Value, error) {
-		if decoded, ok := payload.Get(); ok {
-			return decoded, nil
-		}
-		decoded, err := d.decodeRequestAs(request, requestName(name), selection.Wildcards)
-		payload = Some(decoded)
-		return decoded, err
-	}
+	resolution := newRequestResolution(p.decoder, p.unruled(), callbacks, side, request)
 	for _, selection := range p.selected {
-		rule := selection.Rule
-		name := requestTypeOf(rule.Action, side)
-		switch action := rule.Action.(type) {
-		case rules.ActionMap:
-			current, err := decode(selection, name)
-			if err != nil {
-				return ResolvedRequest{}, err
-			}
-			mapped, err := callbacks.Map(action.Callback, d.requestCodec(action.Types[1]), side, current)
-			if err != nil {
-				return ResolvedRequest{}, errors.Wrapf(err, "map request with %s", rule.Selector)
-			}
-			payload = Some(mapped)
-		case rules.ActionIgnore:
-			return ResolvedRequest{Rule: Some(rule)}, nil
-		case rules.ActionMatch:
-			current, err := decode(selection, name)
-			if err != nil {
-				return ResolvedRequest{}, err
-			}
-			paired := current
-			if normalise, normalises := action.Normalise.Get(); normalises {
-				paired, err = callbacks.Normalise(normalise, d.requestCodec(action.Types[0]), current)
-				if err != nil {
-					return ResolvedRequest{}, errors.Wrapf(err, "normalise request with %s", rule.Selector)
-				}
-			}
-			return ResolvedRequest{Rule: Some(rule), Payload: Some(current), Paired: Some(paired)}, nil
-		case rules.ActionCompare:
-			current, err := decode(selection, name)
-			if err != nil {
-				return ResolvedRequest{}, err
-			}
-			return ResolvedRequest{Rule: Some(rule), Payload: Some(current), Paired: Some(schema.NewNull())}, nil
-		case rules.ActionCombine, rules.ActionSplit:
-			current, err := decode(selection, name)
-			if err != nil {
-				return ResolvedRequest{}, err
-			}
-			return ResolvedRequest{Rule: Some(rule), Payload: Some(current), Paired: Some(current)}, nil
+		decided, err := resolution.apply(selection)
+		if err != nil {
+			return ResolvedRequest{}, err
+		}
+		if resolved, ok := decided.Get(); ok {
+			return resolved, nil
 		}
 	}
-	if current, mapped := payload.Get(); mapped {
-		return ResolvedRequest{Payload: Some(current), Paired: Some(current)}, nil
+	return resolution.unruled()
+}
+
+// requestResolution is a request being resolved by the rules that select it, in order.
+type requestResolution struct {
+	decoder *Decoder
+	// unruledAs is the type that the request decodes as when every selected rule leaves it undecided.
+	unruledAs Option[schema.TypeRef]
+	callbacks rules.Callbacks
+	side      model.Side
+	request   Request
+	// payload is the request once decoded or mapped, and is absent until a rule needs it.
+	payload Option[schema.Value]
+}
+
+func newRequestResolution(decoder *Decoder, unruledAs Option[schema.TypeRef], callbacks rules.Callbacks, side model.Side, request Request) *requestResolution {
+	return &requestResolution{decoder: decoder, unruledAs: unruledAs, callbacks: callbacks, side: side, request: request}
+}
+
+// apply applies one selected rule. A map rule leaves the request undecided, for the rules after it.
+func (r *requestResolution) apply(selection route.Selected) (Option[ResolvedRequest], error) {
+	rule := selection.Rule
+	if _, ignored := rule.Action.(rules.ActionIgnore); ignored {
+		return Some(ResolvedRequest{Rule: Some(rule)}), nil
 	}
-	current, err := d.decodeRequestAs(request, p.unruled(), nil)
+	current, err := r.decode(selection)
 	if err != nil {
-		return ResolvedRequest{}, err
+		return None[ResolvedRequest](), err
+	}
+	decoder := r.decoder
+	switch action := rule.Action.(type) {
+	case rules.ActionMap:
+		mapped, err := r.callbacks.Map(action.Callback, decoder.requestCodec(action.Types[1]), r.side, current)
+		r.payload = Some(mapped)
+		return None[ResolvedRequest](), errors.Wrapf(err, "map request with %s", rule.Selector)
+	case rules.ActionMatch:
+		paired, err := r.normalise(rule, action, current)
+		return Some(ResolvedRequest{Rule: Some(rule), Payload: Some(current), Paired: Some(paired)}), err
+	case rules.ActionCompare:
+		return Some(ResolvedRequest{Rule: Some(rule), Payload: Some(current), Paired: Some(schema.NewNull())}), nil
+	case rules.ActionCombine, rules.ActionSplit:
+		return Some(ResolvedRequest{Rule: Some(rule), Payload: Some(current), Paired: Some(current)}), nil
+	case rules.ActionIgnore:
+	}
+	return None[ResolvedRequest](), nil
+}
+
+// decode decodes the request as the type that a selected rule reads it as, unless a map rule has
+// produced a payload already.
+func (r *requestResolution) decode(selection route.Selected) (schema.Value, error) {
+	if decoded, ok := r.payload.Get(); ok {
+		return decoded, nil
+	}
+	name := requestName(requestTypeOf(selection.Rule.Action, r.side))
+	decoded, err := r.decoder.decodeRequestAs(r.request, name, selection.Wildcards)
+	r.payload = Some(decoded)
+	return decoded, err
+}
+
+// normalise is what a match rule's normalise function makes of the request, which is the request
+// itself when the rule has none.
+func (r *requestResolution) normalise(rule script.EgressRule, action rules.ActionMatch, current schema.Value) (schema.Value, error) {
+	normalise, normalises := action.Normalise.Get()
+	if !normalises {
+		return current, nil
+	}
+	paired, err := r.callbacks.Normalise(normalise, r.decoder.requestCodec(action.Types[0]), current)
+	return paired, errors.Wrapf(err, "normalise request with %s", rule.Selector)
+}
+
+// unruled is what the rules make of a request after every selected rule left it undecided: its mapped
+// payload, or else the request decoded as the type that requests no rule selects have.
+func (r *requestResolution) unruled() (ResolvedRequest, error) {
+	current, mapped := r.payload.Get()
+	if !mapped {
+		var err error
+		if current, err = r.decoder.decodeRequestAs(r.request, r.unruledAs, nil); err != nil {
+			return ResolvedRequest{}, err
+		}
 	}
 	return ResolvedRequest{Payload: Some(current), Paired: Some(current)}, nil
 }

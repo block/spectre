@@ -29,18 +29,24 @@ func (r Resolved[S, P]) Optional() bool {
 	return ok && rule.Optional
 }
 
+// Resolver decides which rules select a payload, and maps it when a map rule does.
+type Resolver[S, P any] struct {
+	Selects func(selector S, payload P) bool
+	Mapping func(action ActionMap, side model.Side, payload P) (P, error)
+}
+
 // Resolve applies the map rules that select a payload from side, then returns the first other rule
 // that selects the result.
-func Resolve[S, P any](rules []Rule[S], side model.Side, payload P, selects func(selector S, payload P) bool, mapping func(action ActionMap, side model.Side, payload P) (P, error)) (Resolved[S, P], error) {
+func (r Resolver[S, P]) Resolve(rules []Rule[S], side model.Side, payload P) (Resolved[S, P], error) {
 	for _, rule := range rules {
-		if !selects(rule.Selector, payload) {
+		if !r.Selects(rule.Selector, payload) {
 			continue
 		}
 		action, maps := rule.Action.(ActionMap)
 		if !maps {
 			return Resolved[S, P]{Rule: Some(rule), Payload: payload}, nil
 		}
-		mapped, err := mapping(action, side, payload)
+		mapped, err := r.Mapping(action, side, payload)
 		if err != nil {
 			return Resolved[S, P]{}, err
 		}

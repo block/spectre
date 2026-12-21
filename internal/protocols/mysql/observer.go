@@ -246,24 +246,11 @@ func (o *observer) offered(command normaliser.Command, statement session.Stateme
 ) ([]scopedUnit, model.Route) {
 	route, pairs := normaliser.CommandRoute(command), false
 	requestID, units, conflict := o.transactions.scope(statement.Span, named, func(requestID Option[engine.RequestID]) []normaliser.Unit {
-		offer, err := o.session.Reference(o.ctx, command, reply)
-		pairs = statement.Paired(requestID) && !offer.Ignored
-		if unsupported, ok := errors.AsType[normaliser.UnsupportedError](err); ok && statement.Paired(requestID) {
-			o.server.unable(o.ctx, unsupported.Route, unsupported.Reason)
-		}
-		if err != nil {
-			logger.FromContext(o.ctx).WarnContext(o.ctx, "Reference command is not offered", "event", logger.EventCorrelation, "reason", err)
-			// use still gets no units, so the reply's hold on the budget is returned.
-			return nil
-		}
-		if len(offer.Units) > 0 {
-			route = offer.Units[0].Route
-		}
-		if !pairs {
-			// The session follows it, but it offers nothing, so it cannot open a transaction's pairing.
-			return nil
-		}
-		return offer.Units
+		var units []normaliser.Unit
+		var offeredRoute Option[model.Route]
+		units, offeredRoute, pairs = o.referenceUnits(command, statement, reply, requestID)
+		route = offeredRoute.Default(route)
+		return units
 	})
 	route = routeOf(statement.Ends, route)
 	unknown, isUnknown := statement.Unknown.Get()
@@ -285,6 +272,31 @@ func (o *observer) offered(command normaliser.Command, statement session.Stateme
 		units[index].Route, units[index].pairing = routeOf(statement.Ends, units[index].Route), pairedBy(statement, units[index].pairing)
 	}
 	return units, route
+}
+
+// referenceUnits are the units that the session offers a reference statement, if requestID pairs it, with
+// the route of the first and whether the statement pairs.
+func (o *observer) referenceUnits(command normaliser.Command, statement session.Statement, reply normaliser.Reply, requestID Option[engine.RequestID],
+) (units []normaliser.Unit, route Option[model.Route], pairs bool) {
+	offer, err := o.session.Reference(o.ctx, command, reply)
+	paired := statement.Paired(requestID)
+	pairs = paired && !offer.Ignored
+	if unsupported, ok := errors.AsType[normaliser.UnsupportedError](err); ok && paired {
+		o.server.unable(o.ctx, unsupported.Route, unsupported.Reason)
+	}
+	if err != nil {
+		logger.FromContext(o.ctx).WarnContext(o.ctx, "Reference command is not offered", "event", logger.EventCorrelation, "reason", err)
+		// use still gets no units, so the reply's hold on the budget is returned.
+		return nil, None[model.Route](), pairs
+	}
+	if len(offer.Units) > 0 {
+		route = Some(offer.Units[0].Route)
+	}
+	if !pairs {
+		// The session follows it, but it offers nothing, so it cannot open a transaction's pairing.
+		return nil, route, pairs
+	}
+	return offer.Units, route, pairs
 }
 
 // follow returns what follows a command whose reply is not offered through the connection's transactions.

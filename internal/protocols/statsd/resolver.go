@@ -120,23 +120,27 @@ func (r *resolver) selects(callbacks rules.Callbacks, failure *error) func(selec
 			return false
 		}
 		for _, tag := range selector.Tags {
-			switch tag := tag.(type) {
-			case scripted.TagValue:
-				if !tag.Selects(tagValue(payload.Series, tag.Name)) {
-					return false
-				}
-			case scripted.TagScript:
-				selected, err := scripted.Selects(callbacks, tag.Callback, tagValue(payload.Series, tag.Name))
-				if err != nil {
-					*failure = err
-				}
-				if err != nil || !selected {
-					return false
-				}
+			selected, err := selectsTag(callbacks, tag, payload.Series)
+			if err != nil {
+				*failure = err
+			}
+			if err != nil || !selected {
+				return false
 			}
 		}
 		return true
 	}
+}
+
+// selectsTag reports whether a series' tag satisfies a tag selector, running its function if it has one.
+func selectsTag(callbacks rules.Callbacks, tag scripted.TagSelector, series metric.Series) (bool, error) {
+	switch tag := tag.(type) {
+	case scripted.TagValue:
+		return tag.Selects(tagValue(series, tag.Name)), nil
+	case scripted.TagScript:
+		return errors.WithStack2(scripted.Selects(callbacks, tag.Callback, tagValue(series, tag.Name)))
+	}
+	return true, nil
 }
 
 // apply resolves a series by the rules in order: a map rule passes its series on, and the first
@@ -148,7 +152,7 @@ func (r *resolver) apply(callbacks rules.Callbacks, side model.Side, raw metric.
 		mapped.Scale *= payload.Scale
 		return mapped, errors.WithStack(err)
 	}
-	resolved, err := rules.Resolve(r.declared.Rules, side, scripted.Mapped{Series: raw, Scale: 1}, r.selects(callbacks, &failure), mapping)
+	resolved, err := rules.Resolver[scripted.Selector, scripted.Mapped]{Selects: r.selects(callbacks, &failure), Mapping: mapping}.Resolve(r.declared.Rules, side, scripted.Mapped{Series: raw, Scale: 1})
 	if err != nil || failure != nil {
 		return resolution{}, errors.WithStack(errors.Join(err, failure))
 	}

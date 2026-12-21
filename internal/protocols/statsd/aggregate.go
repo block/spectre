@@ -70,11 +70,20 @@ func (a *aggregate) overflowed() bool {
 func (a *aggregate) statistics() scripted.Statistics {
 	statistics := scripted.Statistics{}
 	for _, statistic := range metric.Statistics() {
-		if _, percentile := statistic.Rank(); statistic.Fits(a.class) && !(percentile && a.untracked) {
+		if a.reports(statistic) {
 			statistics[statistic] = a.statistic(statistic)
 		}
 	}
 	return statistics
+}
+
+// reports whether the values have a statistic, which percentiles of values too large for the sketch do not.
+func (a *aggregate) reports(statistic metric.Statistic) bool {
+	if !statistic.Fits(a.class) {
+		return false
+	}
+	_, percentile := statistic.Rank()
+	return !percentile || !a.untracked
 }
 
 // statistic is one of the window's statistics of the values.

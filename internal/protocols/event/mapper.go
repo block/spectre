@@ -88,15 +88,17 @@ func (m *mapper) codec(read, write schema.TypeRef) rules.Codec[schema.Value] {
 // resolve applies the map rules that select a payload from side, and finds the rule that decides.
 func (m *mapper) resolve(callbacks rules.Callbacks, chosen selection, payload schema.Value) (rules.Resolved[script.Selector, schema.Value], error) {
 	selects := m.rules.selects(chosen)
-	resolved, err := rules.Resolve(m.rules.of(chosen.Direction), chosen.Side, payload,
-		func(selector script.Selector, _ schema.Value) bool { return selects(selector) },
-		func(action rules.ActionMap, side model.Side, payload schema.Value) (schema.Value, error) {
+	resolver := rules.Resolver[script.Selector, schema.Value]{
+		Selects: func(selector script.Selector, _ schema.Value) bool { return selects(selector) },
+		Mapping: func(action rules.ActionMap, side model.Side, payload schema.Value) (schema.Value, error) {
 			read, write := action.Types[0], action.Types[1]
 			if side == model.Candidate {
 				read = write
 			}
 			return callbacks.Map(action.Callback, m.codec(read, write), side, payload)
-		})
+		},
+	}
+	resolved, err := resolver.Resolve(m.rules.of(chosen.Direction), chosen.Side, payload)
 	return resolved, errors.WithStack(err)
 }
 

@@ -98,7 +98,8 @@ func selectsStatus(selector IngressSelector, status int, script func() (rules.Ca
 		if err != nil {
 			return false, err
 		}
-		return selectsByFunction(callbacks, selector, statusKind, selected.Callback, func(runtime *sobek.Runtime) (sobek.Value, error) {
+		function := newSelectorFunction(selector, statusKind, selected.Callback)
+		return function.selects(callbacks, func(runtime *sobek.Runtime) (sobek.Value, error) {
 			return runtime.ToValue(status), nil
 		})
 	}
@@ -121,17 +122,8 @@ func selectsHeaders(
 				return false, nil
 			}
 		case HeaderScript:
-			callbacks, err := script()
-			if err != nil {
-				return false, err
-			}
-			chosen, err := selectsByFunction(callbacks, selector, kind, each.Callback, func(runtime *sobek.Runtime) (sobek.Value, error) {
-				if present, found := lookup(each.Name).Get(); found {
-					return runtime.ToValue(present), nil
-				}
-				return sobek.Undefined(), nil
-			})
-			if err != nil || !chosen {
+			function := newSelectorFunction(selector, kind, each.Callback)
+			if chosen, err := selectsHeaderScript(function, each.Name, lookup, script); err != nil || !chosen {
 				return false, err
 			}
 		default:
@@ -141,9 +133,24 @@ func selectsHeaders(
 	return true, nil
 }
 
+// selectsHeaderScript reports whether a header selector's function accepts the header's value.
+func selectsHeaderScript(function selectorFunction, name string, lookup func(name string) Option[string], script func() (rules.Callbacks, error)) (bool, error) {
+	callbacks, err := script()
+	if err != nil {
+		return false, err
+	}
+	return function.selects(callbacks, func(runtime *sobek.Runtime) (sobek.Value, error) {
+		if present, found := lookup(name).Get(); found {
+			return runtime.ToValue(present), nil
+		}
+		return sobek.Undefined(), nil
+	})
+}
+
 // selectsRequest reports whether a rule's request function accepts a request.
 func selectsRequest(callbacks rules.Callbacks, selector IngressSelector, scripted RequestScript, request Request) (bool, error) {
-	return selectsByFunction(callbacks, selector, requestKind, scripted.Callback, func(runtime *sobek.Runtime) (sobek.Value, error) {
+	function := newSelectorFunction(selector, requestKind, scripted.Callback)
+	return function.selects(callbacks, func(runtime *sobek.Runtime) (sobek.Value, error) {
 		headers := runtime.NewObject()
 		for name := range request.Header {
 			value, _ := request.HeaderValue(name).Get()
@@ -161,15 +168,21 @@ func selectsRequest(callbacks rules.Callbacks, selector IngressSelector, scripte
 	})
 }
 
-// selectsByFunction calls the selector function of a kind at index with the argument that build makes.
-func selectsByFunction(
-	callbacks rules.Callbacks,
-	selector IngressSelector,
-	kind rules.Kind,
-	index int,
-	build func(runtime *sobek.Runtime) (sobek.Value, error),
-) (bool, error) {
-	callback, scope, err := callbacks.Function(kind, index)
+// selectorFunction is a function of a kind that a rule's selector declares.
+type selectorFunction struct {
+	selector IngressSelector
+	kind     rules.Kind
+	index    int
+}
+
+func newSelectorFunction(selector IngressSelector, kind rules.Kind, index int) selectorFunction {
+	return selectorFunction{selector: selector, kind: kind, index: index}
+}
+
+// selects calls the function with the argument that build makes.
+func (f selectorFunction) selects(callbacks rules.Callbacks, build func(runtime *sobek.Runtime) (sobek.Value, error)) (bool, error) {
+	selector := f.selector
+	callback, scope, err := callbacks.Function(f.kind, f.index)
 	if err != nil {
 		return false, errors.Wrapf(err, "rule %s", selector)
 	}
