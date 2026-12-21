@@ -32,13 +32,16 @@ later rules, and the first other rule that selects the traffic decides. Traffic
 that no rule decides behaves as `match()`.
 
 `map` receives the payload and its side, so one function can map either side.
-Its type is a tuple union, so TypeScript narrows the payload by the side:
+When the reference's type `R` differs from the candidate's `C`, its parameters
+are a tuple union, so TypeScript narrows the payload by the side:
 
 ```ts
-type Mapping<R, C> = (...args: [payload: R, side: "reference"] | [payload: C, side: "candidate"]) => C;
+type Mapping<R, C> = [R, C] extends [C, R]
+  ? (payload: C, side: Side) => C
+  : (...args: [payload: R, side: "reference"] | [payload: C, side: "candidate"]) => C;
 ```
 
-Untyped protocols use `Mapping<P, P>` for their payload `P`.
+Protocols whose payloads have one type use `Mapping<P, P>`.
 
 ## Ignoring
 
