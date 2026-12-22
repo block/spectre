@@ -230,7 +230,7 @@ type unit struct {
 	pairing   command.Pairing
 	reply     resp.Value
 	// protocol is the RESP version the reply was read in.
-	protocol int
+	protocol resp.Version
 	// shapes are the reply shapes of each command's spelling.
 	shapes []command.Reply
 	// commands are the reference's commands, once mapped, which compare rules check the candidate's against.
@@ -364,7 +364,7 @@ func (s *Server) compare(ctx context.Context, references []command.Command, cand
 
 // split offers the parts that a replacement splits a reference command's reply into, in its stead.
 func (s *Server) split(ctx context.Context, callback int, targets []string, whole unit) {
-	reply, err := command.ProtocolReply(whole.reply, whole.shapes[0], whole.protocol, 2)
+	reply, err := command.ProtocolReply(whole.reply, whole.shapes[0], whole.protocol, resp.Version2)
 	if err != nil {
 		s.unable(ctx, whole.route, err.Error())
 		return
@@ -377,7 +377,7 @@ func (s *Server) split(ctx context.Context, callback int, targets []string, whol
 			return errors.WithStack(err)
 		}
 		target, shape := command.Read(built)
-		offered = append(offered, unit{requestID: whole.requestID, reply: part, protocol: 2, shapes: []command.Reply{shape}, commands: []command.Command{target}})
+		offered = append(offered, unit{requestID: whole.requestID, reply: part, protocol: resp.Version2, shapes: []command.Reply{shape}, commands: []command.Command{target}})
 		return nil
 	})
 	if err != nil {
@@ -436,7 +436,7 @@ func undecoded(context.Context) engine.Content {
 // savedReply is a reference unit's reply, kept for a candidate claim within the saved replies budget.
 type savedReply struct {
 	reply       resp.Value
-	protocol    int
+	protocol    resp.Version
 	shapes      []command.Reply
 	commands    []command.Command
 	transaction bool
@@ -477,7 +477,7 @@ func (s *savedReply) ranCommands(count int) bool {
 }
 
 // answer is the reply as a candidate command of the given shapes reads it, in the candidate's protocol.
-func (s *savedReply) answer(shapes []command.Reply, protocol int) (resp.Value, error) {
+func (s *savedReply) answer(shapes []command.Reply, protocol resp.Version) (resp.Value, error) {
 	if len(shapes) != len(s.shapes) {
 		return resp.Value{}, errors.New("the candidate's commands do not match the reference's")
 	}
@@ -525,7 +525,7 @@ func (s *Server) claimSource(ctx context.Context, requestID Option[engine.Reques
 		return resp.Value{}, newClaimError(err)
 	}
 	defer saved.Release()
-	return saved.answer([]command.Reply{shape}, 2)
+	return saved.answer([]command.Reply{shape}, resp.Version2)
 }
 
 // claimError is a claim's failure, which the engine has already reported.

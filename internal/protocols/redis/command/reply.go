@@ -59,7 +59,7 @@ func Translate(reply resp.Value, from, to Reply) (resp.Value, error) {
 // ReplyFormat describes a command's spelling and the RESP version that encodes its reply.
 type ReplyFormat struct {
 	Shape    Reply
-	Protocol int
+	Protocol resp.Version
 }
 
 // Replay adapts a reply from this format to the candidate's.

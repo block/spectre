@@ -30,10 +30,10 @@ func TestCommandRepliesKeepTheirStructureAcrossProtocols(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, shape := command.Read(arguments(test.arguments...))
-			resp2, err := command.ProtocolReply(test.resp3, shape, 3, 2)
+			resp2, err := command.ProtocolReply(test.resp3, shape, resp.Version3, resp.Version2)
 			assert.NoError(t, err)
 			assert.Equal(t, test.resp2, resp2)
-			resp3, err := command.ProtocolReply(test.resp2, shape, 2, 3)
+			resp3, err := command.ProtocolReply(test.resp2, shape, resp.Version2, resp.Version3)
 			assert.NoError(t, err)
 			assert.Equal(t, test.resp3, resp3)
 		})
@@ -42,7 +42,7 @@ func TestCommandRepliesKeepTheirStructureAcrossProtocols(t *testing.T) {
 
 func TestOpaqueRepliesRefuseToChangeProtocol(t *testing.T) {
 	_, shape := command.Read(arguments("EVAL", "return redis.call('GET', KEYS[1])", "1", "key"))
-	_, err := command.ProtocolReply(resp.List(resp.Int(1)), shape, 3, 2)
+	_, err := command.ProtocolReply(resp.List(resp.Int(1)), shape, resp.Version3, resp.Version2)
 	assert.EqualError(t, err, "the command's reply cannot safely change RESP protocol")
 }
 

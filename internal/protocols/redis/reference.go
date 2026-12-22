@@ -28,13 +28,13 @@ type referenceConn struct {
 	pending chan pending
 	// Only the observation worker reads or changes the session below.
 	scope    command.Scope
-	protocol int
+	protocol resp.Version
 	multi    Option[*block]
 }
 
 // newReferenceConn follows a reference connection of server that starts in RESP2.
 func newReferenceConn(ctx context.Context, server *Server, socket string) *referenceConn {
-	return &referenceConn{ctx: ctx, server: server, pending: make(chan pending, pendingCommands), scope: command.Scope{Socket: socket}, protocol: 2}
+	return &referenceConn{ctx: ctx, server: server, pending: make(chan pending, pendingCommands), scope: command.Scope{Socket: socket}, protocol: resp.Version2}
 }
 
 // serve relays the connection to the socket's Redis server, and offers the reply of each paired
@@ -199,11 +199,11 @@ func (r *referenceConn) followConnection(arguments [][]byte, accepted bool) {
 			r.scope.DB = db
 		}
 	case helloCommand:
-		if protocol, ok := integerArgument(arguments); ok {
+		if protocol, ok := helloProtocol(arguments); ok {
 			r.protocol = protocol
 		}
 	case "RESET":
-		r.scope.DB, r.protocol, r.multi = 0, 2, None[*block]()
+		r.scope.DB, r.protocol, r.multi = 0, resp.Version2, None[*block]()
 	}
 }
 

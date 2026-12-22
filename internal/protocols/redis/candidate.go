@@ -25,7 +25,7 @@ const helloCommand = "HELLO"
 
 // newCandidateConn starts the session of candidate connection id of server, in RESP2.
 func newCandidateConn(ctx context.Context, server *Server, socket string, id int64) *candidateConn {
-	return &candidateConn{ctx: ctx, server: server, scope: command.Scope{Socket: socket}, protocol: 2, id: id}
+	return &candidateConn{ctx: ctx, server: server, scope: command.Scope{Socket: socket}, protocol: resp.Version2, id: id}
 }
 
 // serve answers the connection without Redis, in order, until it closes.
@@ -56,7 +56,7 @@ type candidateConn struct {
 	server   *Server
 	id       int64
 	scope    command.Scope
-	protocol int
+	protocol resp.Version
 	name     Option[string]
 	multi    Option[*block]
 }
@@ -160,7 +160,7 @@ func (c *candidateConn) combine(sent command.Sent, action rules.ActionCombine, r
 		c.server.unable(ctx, route, "Redis replacement failed: "+err.Error())
 		return refusal("the replacement failed")
 	}
-	adapted, err := command.ProtocolReply(reply, shape, 2, c.protocol)
+	adapted, err := command.ProtocolReply(reply, shape, resp.Version2, c.protocol)
 	if err != nil {
 		c.server.unable(ctx, route, err.Error())
 		return refusal(err.Error())
@@ -255,7 +255,7 @@ func (c *candidateConn) connection(arguments [][]byte) (reply resp.Value, quit b
 	case "QUIT":
 		return resp.OK(), true
 	case "RESET":
-		c.scope.DB, c.protocol, c.name, c.multi = 0, 2, None[string](), None[*block]()
+		c.scope.DB, c.protocol, c.name, c.multi = 0, resp.Version2, None[string](), None[*block]()
 		return resp.SimpleText("RESET"), false
 	}
 	// AUTH, READONLY and READWRITE succeed, as no Redis server is reached.
@@ -292,13 +292,13 @@ func (c *candidateConn) description() resp.Value {
 	fields := resp.Value{Kind: resp.Map, Elements: []resp.Value{
 		resp.Bulk([]byte("server")), resp.Bulk([]byte("redis")),
 		resp.Bulk([]byte("version")), resp.Bulk([]byte(serverVersion)),
-		resp.Bulk([]byte("proto")), resp.Int(int64(c.protocol)),
+		resp.Bulk([]byte("proto")), c.protocol.Value(),
 		resp.Bulk([]byte("id")), resp.Int(c.id),
 		resp.Bulk([]byte("mode")), resp.Bulk([]byte("standalone")),
 		resp.Bulk([]byte("role")), resp.Bulk([]byte("master")),
 		resp.Bulk([]byte("modules")), resp.List(),
 	}}
-	if c.protocol < 3 {
+	if c.protocol == resp.Version2 {
 		return fields.RESP2()
 	}
 	return fields
@@ -316,7 +316,7 @@ func (c *candidateConn) client(arguments [][]byte) resp.Value {
 		if name, ok := c.name.Get(); ok {
 			return resp.Bulk([]byte(name))
 		}
-		if c.protocol < 3 {
+		if c.protocol == resp.Version2 {
 			return resp.NilBulk()
 		}
 		return resp.Value{Kind: resp.Null}
@@ -338,12 +338,11 @@ func echo(arguments [][]byte) resp.Value {
 }
 
 // helloProtocol is the protocol version HELLO asks for, if the proxy speaks it.
-func helloProtocol(arguments [][]byte) (protocol int, ok bool) {
-	protocol, ok = integerArgument(arguments)
-	if !ok {
+func helloProtocol(arguments [][]byte) (protocol resp.Version, ok bool) {
+	if len(arguments) < 2 {
 		return 0, false
 	}
-	return protocol, protocol == 2 || protocol == 3
+	return resp.ParseVersion(string(arguments[1]))
 }
 
 // helloName is the connection name HELLO sets with SETNAME, if it sets one.

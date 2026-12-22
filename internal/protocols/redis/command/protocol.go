@@ -3,77 +3,14 @@ package command
 import (
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/alecthomas/errors"
 
 	"github.com/block/spectre/internal/protocols/redis/resp"
 )
 
-// nativeReply describes command-specific structures that RESP's value kinds alone cannot translate.
-func nativeReply(arguments [][]byte) Reply {
-	name := Name(arguments)
-	switch name {
-	case "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE", "ZREVRANGEBYSCORE":
-		return optionReply(arguments, 4, "WITHSCORES", ScoredPairs)
-	case "ZRANDMEMBER":
-		return optionReply(arguments, 3, "WITHSCORES", ScoredPairs)
-	case "ZUNION", "ZINTER", "ZDIFF":
-		return setOperationReply(arguments)
-	case "ZPOPMIN", "ZPOPMAX":
-		if len(arguments) == 2 {
-			return FlatScores
-		}
-		return ScoredPairs
-	case "ZRANK", "ZREVRANK":
-		return optionReply(arguments, 3, "WITHSCORE", FlatScores)
-	case "HRANDFIELD":
-		return optionReply(arguments, 3, "WITHVALUES", FieldPairs)
-	case "HGETALL":
-		return HashReply
-	case "SMEMBERS", "SINTER", "SUNION", "SDIFF":
-		return MembersReply
-	case readStreamCommand, readStreamGroupCommand:
-		return StreamReply
-	case "ZSCORE", "ZINCRBY":
-		return ScoreReply
-	case "ZMSCORE":
-		return ScoresReply
-	case "EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO", "FUNCTION", "XINFO", "ZMPOP":
-		return OpaqueReply
-	}
-	if strings.Contains(name, ".") {
-		return OpaqueReply
-	}
-	return Native
-}
-
-func optionReply(arguments [][]byte, start int, option string, shape Reply) Reply {
-	if start >= len(arguments) {
-		return Native
-	}
-	if slices.ContainsFunc(arguments[start:], func(argument []byte) bool { return strings.EqualFold(string(argument), option) }) {
-		return shape
-	}
-	return Native
-}
-
-func setOperationReply(arguments [][]byte) Reply {
-	if len(arguments) < 2 {
-		return Native
-	}
-	keys, err := strconv.Atoi(string(arguments[1]))
-	if err != nil {
-		return Native
-	}
-	if keys < 1 || keys > len(arguments)-2 {
-		return Native
-	}
-	return optionReply(arguments, keys+2, "WITHSCORES", ScoredPairs)
-}
-
 // ProtocolReply adapts the result's command-specific structure before encoding it in the client's protocol.
-func ProtocolReply(reply resp.Value, shape Reply, from, to int) (resp.Value, error) {
+func ProtocolReply(reply resp.Value, shape Reply, from, to resp.Version) (resp.Value, error) {
 	if from == to {
 		return reply, nil
 	}
@@ -90,16 +27,14 @@ func ProtocolReply(reply resp.Value, shape Reply, from, to int) (resp.Value, err
 	return protocolValue(adapted, to), err
 }
 
-func protocolStructure(reply resp.Value, shape Reply, protocol int) (resp.Value, error) {
+func protocolStructure(reply resp.Value, shape Reply, protocol resp.Version) (resp.Value, error) {
 	switch shape {
 	case ScoredPairs, FieldPairs:
 		return protocolPairs(reply.Elements, shape == ScoredPairs, protocol)
 	case StreamReply:
 		return protocolStreams(reply.Kind, reply.Elements, protocol)
-	case HashReply:
-		return protocolAggregate(reply, resp.Map, protocol)
-	case MembersReply:
-		return protocolAggregate(reply, resp.Set, protocol)
+	case HashReply, MembersReply:
+		return protocolAggregate(reply, aggregateKind(shape), protocol)
 	case ScoreReply:
 		return protocolScore(reply, protocol)
 	case ScoresReply:
@@ -111,8 +46,16 @@ func protocolStructure(reply resp.Value, shape Reply, protocol int) (resp.Value,
 	return reply, nil
 }
 
-func protocolAggregate(reply resp.Value, kind resp.Kind, protocol int) (resp.Value, error) {
-	if protocol == 2 {
+// aggregateKind is the RESP3 collection kind represented by a hash or set reply.
+func aggregateKind(shape Reply) resp.Kind {
+	if shape == HashReply {
+		return resp.Map
+	}
+	return resp.Set
+}
+
+func protocolAggregate(reply resp.Value, kind resp.Kind, protocol resp.Version) (resp.Value, error) {
+	if protocol == resp.Version2 {
 		return reply, nil
 	}
 	if reply.Kind != resp.Array {
@@ -125,8 +68,8 @@ func protocolAggregate(reply resp.Value, kind resp.Kind, protocol int) (resp.Val
 	return reply, nil
 }
 
-func protocolScore(reply resp.Value, protocol int) (resp.Value, error) {
-	if protocol == 2 {
+func protocolScore(reply resp.Value, protocol resp.Version) (resp.Value, error) {
+	if protocol == resp.Version2 {
 		return reply, nil
 	}
 	if reply.IsNull() {
@@ -141,7 +84,7 @@ func protocolScore(reply resp.Value, protocol int) (resp.Value, error) {
 	return resp.Value{Kind: resp.Double, Text: reply.Text}, nil
 }
 
-func protocolScores(reply resp.Value, protocol int) (resp.Value, error) {
+func protocolScores(reply resp.Value, protocol resp.Version) (resp.Value, error) {
 	elements := make([]resp.Value, len(reply.Elements))
 	for index, element := range reply.Elements {
 		score, err := protocolScore(element, protocol)
@@ -154,7 +97,7 @@ func protocolScores(reply resp.Value, protocol int) (resp.Value, error) {
 	return reply, nil
 }
 
-func protocolFlatScores(reply resp.Value, protocol int) (resp.Value, error) {
+func protocolFlatScores(reply resp.Value, protocol resp.Version) (resp.Value, error) {
 	elements := slices.Clone(reply.Elements)
 	for index := 1; index < len(elements); index += 2 {
 		score, err := protocolScore(elements[index], protocol)
@@ -168,8 +111,8 @@ func protocolFlatScores(reply resp.Value, protocol int) (resp.Value, error) {
 }
 
 // protocolPairs groups RESP2's flat pairs for RESP3, or flattens RESP3's pairs for RESP2.
-func protocolPairs(elements []resp.Value, scores bool, protocol int) (resp.Value, error) {
-	if protocol == 2 {
+func protocolPairs(elements []resp.Value, scores bool, protocol resp.Version) (resp.Value, error) {
+	if protocol == resp.Version2 {
 		return flattenPairs(elements)
 	}
 	return groupPairs(elements, scores)
@@ -194,7 +137,7 @@ func groupPairs(flat []resp.Value, scores bool) (resp.Value, error) {
 	for index := 0; index < len(flat); index += 2 {
 		value := flat[index+1]
 		if scores {
-			score, err := protocolScore(value, 3)
+			score, err := protocolScore(value, resp.Version3)
 			if err != nil {
 				return resp.Value{}, err
 			}
@@ -205,8 +148,8 @@ func groupPairs(flat []resp.Value, scores bool) (resp.Value, error) {
 	return resp.List(elements...), nil
 }
 
-func protocolStreams(kind resp.Kind, elements []resp.Value, protocol int) (resp.Value, error) {
-	if protocol == 2 {
+func protocolStreams(kind resp.Kind, elements []resp.Value, protocol resp.Version) (resp.Value, error) {
+	if protocol == resp.Version2 {
 		if kind != resp.Map {
 			return resp.Value{}, errors.New("Redis stream reply is not a map")
 		}
@@ -217,8 +160,8 @@ func protocolStreams(kind resp.Kind, elements []resp.Value, protocol int) (resp.
 	return flat, err
 }
 
-func protocolNull(shape Reply, protocol int) resp.Value {
-	if protocol == 3 {
+func protocolNull(shape Reply, protocol resp.Version) resp.Value {
+	if protocol == resp.Version3 {
 		return resp.Value{Kind: resp.Null}
 	}
 	if shape == StreamReply || shape == BlockReply {
@@ -227,8 +170,8 @@ func protocolNull(shape Reply, protocol int) resp.Value {
 	return resp.NilBulk()
 }
 
-func protocolValue(reply resp.Value, protocol int) resp.Value {
-	if protocol == 2 {
+func protocolValue(reply resp.Value, protocol resp.Version) resp.Value {
+	if protocol == resp.Version2 {
 		return reply.RESP2()
 	}
 	if reply.IsNull() {
