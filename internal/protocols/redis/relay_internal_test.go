@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -113,6 +114,61 @@ func TestRedisRepliesReachReferenceWhileObservationWaits(t *testing.T) {
 	<-observed
 	assert.Equal(t, []string{"FIRST", "SECOND"}, []string{<-seen, <-seen})
 	assert.True(t, server.budget.Reserve(server.budget.Limit()))
+}
+
+func TestRedisPassThroughDeliversEventsWhileUpstreamStaysOpen(t *testing.T) {
+	for name, network := range map[string]string{"TCP": "tcp", "Unix": "unix"} {
+		t.Run(name, func(t *testing.T) {
+			client, reference := referenceStream(t, network)
+			source, upstream := io.Pipe()
+			finished := make(chan struct{})
+			defer func() {
+				upstream.Close()
+				source.Close()
+				reference.Close()
+				client.Close()
+				<-finished
+			}()
+			conn := newReferenceConn(t.Context(), nil, "cache")
+			conn.pending <- pending{sent: command.Sent{Arguments: [][]byte{[]byte("MONITOR")}}, class: command.Unsupported, stops: true}
+			go func() {
+				defer close(finished)
+				conn.relayReplies(source, reference, nil)
+			}()
+			assert.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+			// Redis can send an event with the initial reply, or later on the same stream.
+			_, err := upstream.Write([]byte("+OK\r\n+first event\r\n"))
+			assert.NoError(t, err)
+			initial := make([]byte, len("+OK\r\n+first event\r\n"))
+			_, err = io.ReadFull(client, initial)
+			assert.NoError(t, err)
+			assert.Equal(t, "+OK\r\n+first event\r\n", string(initial))
+			_, err = upstream.Write([]byte("+next event\r\n"))
+			assert.NoError(t, err)
+			next := make([]byte, len("+next event\r\n"))
+			_, err = io.ReadFull(client, next)
+			assert.NoError(t, err)
+			assert.Equal(t, "+next event\r\n", string(next))
+		})
+	}
+}
+
+func referenceStream(t *testing.T, network string) (net.Conn, net.Conn) {
+	t.Helper()
+	address := "127.0.0.1:0"
+	if network == "unix" {
+		// A relative name stays within Darwin's Unix socket path limit.
+		t.Chdir(t.TempDir())
+		address = "reference.sock"
+	}
+	listener, err := net.Listen(network, address)
+	assert.NoError(t, err)
+	defer listener.Close()
+	client, err := net.Dial(network, listener.Addr().String())
+	assert.NoError(t, err)
+	reference, err := listener.Accept()
+	assert.NoError(t, err)
+	return client, reference
 }
 
 func relayTestServer(t *testing.T) *Server {

@@ -185,7 +185,7 @@ func readSet(args [][]byte) (Option[Command], Reply) {
 	if len(args) < 2 {
 		return None[Command](), Native
 	}
-	set, ok := readSetOptions(Set{Key: text(args[0]), Value: text(args[1])}, args[2:])
+	set, ok := newSetOptions(Set{Key: text(args[0]), Value: text(args[1])}).read(args[2:])
 	if !ok {
 		return None[Command](), Native
 	}
@@ -193,39 +193,6 @@ func readSet(args [][]byte) (Option[Command], Reply) {
 		return Some[Command](set), Applied
 	}
 	return Some[Command](set), Native
-}
-
-// readSetOptions reads SET's options into set.
-func readSetOptions(set Set, options [][]byte) (Set, bool) {
-	for index := 0; index < len(options); index++ {
-		option := strings.ToUpper(string(options[index]))
-		switch option {
-		case "NX", "XX":
-			set.Condition = Some(option)
-		case "GET":
-			set.Get = true
-		case "KEEPTTL":
-			set.KeepTTL = true
-		case "EX", "PX", "EXAT", "PXAT":
-			index++
-			expiry, ok := optionExpiry(option, options, index)
-			if !ok {
-				return set, false
-			}
-			set.Expiry = Some(expiry)
-		default:
-			return set, false
-		}
-	}
-	return set, true
-}
-
-// optionExpiry reads the time at index that follows an expiry option.
-func optionExpiry(option string, options [][]byte, index int) (Expiry, bool) {
-	if index >= len(options) {
-		return Expiry{}, false
-	}
-	return readExpiry(option, options[index])
 }
 
 // readSetEx reads SETEX key seconds value, or PSETEX key milliseconds value.

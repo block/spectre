@@ -30,6 +30,14 @@ func TestSpellingsReadAsOneCommand(t *testing.T) {
 		"SetNXGet":        {arguments: []string{"SET", "k", "v", "NX", "GET"}, command: command.Set{Key: "k", Value: "v", Condition: Some("NX"), Get: true}},
 		"SetnxCommand":    {arguments: []string{"SETNX", "k", "v"}, command: command.Set{Key: "k", Value: "v", Condition: Some("NX")}, reply: command.Flag},
 		"SetKeepTTL":      {arguments: []string{"SET", "k", "v", "KEEPTTL"}, command: command.Set{Key: "k", Value: "v", KeepTTL: true}},
+		"SetRepeatedNX":   {arguments: []string{"SET", "k", "v", "NX", "nx"}, command: command.Set{Key: "k", Value: "v", Condition: Some("NX")}, reply: command.Applied},
+		"SetRepeatedXX":   {arguments: []string{"SET", "k", "v", "XX", "xx"}, command: command.Set{Key: "k", Value: "v", Condition: Some("XX")}, reply: command.Applied},
+		"SetRepeatedGet":  {arguments: []string{"SET", "k", "v", "GET", "get"}, command: command.Set{Key: "k", Value: "v", Get: true}},
+		"SetRepeatedTTL":  {arguments: []string{"SET", "k", "v", "KEEPTTL", "keepttl"}, command: command.Set{Key: "k", Value: "v", KeepTTL: true}},
+		"SetRepeatedEx":   {arguments: []string{"SET", "k", "v", "EX", "1", "ex", "3600"}, command: command.Set{Key: "k", Value: "v", Expiry: Some(inAnHour)}},
+		"SetRepeatedPx":   {arguments: []string{"SET", "k", "v", "PX", "1", "px", "3600000"}, command: command.Set{Key: "k", Value: "v", Expiry: Some(inAnHour)}},
+		"SetRepeatedExAt": {arguments: []string{"SET", "k", "v", "EXAT", "1", "exat", "2"}, command: command.Set{Key: "k", Value: "v", Expiry: Some(command.Expiry{AtMs: Some[int64](2000)})}},
+		"SetRepeatedPxAt": {arguments: []string{"SET", "k", "v", "PXAT", "1", "pxat", "2"}, command: command.Set{Key: "k", Value: "v", Expiry: Some(command.Expiry{AtMs: Some[int64](2)})}},
 		"SetUnknown":      {arguments: []string{"SET", "k", "v", "SOON"}, command: command.Generic{Name: "SET", Arguments: []string{"k", "v", "SOON"}}},
 		"SetBadTime":      {arguments: []string{"SET", "k", "v", "EX", "soon"}, command: command.Generic{Name: "SET", Arguments: []string{"k", "v", "EX", "soon"}}},
 		"HSet":            {arguments: []string{"HSET", "h", "b", "2", "a", "1"}, command: command.HSet{Key: "h", Fields: map[string]string{"a": "1", "b": "2"}}, reply: command.Count},
@@ -47,6 +55,40 @@ func TestSpellingsReadAsOneCommand(t *testing.T) {
 			read, reply := command.Read(arguments(test.arguments...))
 			assert.Equal(t, test.command, read)
 			assert.Equal(t, test.reply, reply)
+		})
+	}
+}
+
+func TestConflictingSetOptionsRemainGeneric(t *testing.T) {
+	for name, options := range map[string][]string{
+		"NXThenXX":     {"NX", "XX"},
+		"XXThenNX":     {"xx", "nx"},
+		"ExThenPx":     {"EX", "1", "PX", "1000"},
+		"ExThenExAt":   {"EX", "1", "EXAT", "1"},
+		"ExThenPxAt":   {"EX", "1", "PXAT", "1000"},
+		"PxThenEx":     {"PX", "1000", "EX", "1"},
+		"PxThenExAt":   {"PX", "1000", "EXAT", "1"},
+		"PxThenPxAt":   {"PX", "1000", "PXAT", "1000"},
+		"ExAtThenEx":   {"EXAT", "1", "EX", "1"},
+		"ExAtThenPx":   {"EXAT", "1", "PX", "1000"},
+		"ExAtThenPxAt": {"EXAT", "1", "PXAT", "1000"},
+		"PxAtThenEx":   {"PXAT", "1000", "EX", "1"},
+		"PxAtThenPx":   {"PXAT", "1000", "PX", "1000"},
+		"PxAtThenExAt": {"PXAT", "1000", "EXAT", "1"},
+		"KeepThenEx":   {"KEEPTTL", "EX", "1"},
+		"KeepThenPx":   {"KEEPTTL", "PX", "1000"},
+		"KeepThenExAt": {"KEEPTTL", "EXAT", "1"},
+		"KeepThenPxAt": {"KEEPTTL", "PXAT", "1000"},
+		"ExThenKeep":   {"EX", "1", "KEEPTTL"},
+		"PxThenKeep":   {"PX", "1000", "KEEPTTL"},
+		"ExAtThenKeep": {"EXAT", "1", "KEEPTTL"},
+		"PxAtThenKeep": {"PXAT", "1000", "KEEPTTL"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			words := append([]string{"SET", "k", "v"}, options...)
+			read, reply := command.Read(arguments(words...))
+			assert.Equal(t, command.Command(command.Generic{Name: "SET", Arguments: words[1:]}), read)
+			assert.Equal(t, command.Native, reply)
 		})
 	}
 }

@@ -71,6 +71,26 @@ func TestRedisSpellingsOfOneCommandPair(t *testing.T) {
 	}
 }
 
+func TestRedisConflictingSetOptionsCannotClaimSuccessfulReplies(t *testing.T) {
+	for name, test := range map[string]struct {
+		reference []any
+		candidate []any
+	}{
+		"Conditions": {reference: []any{"SET", "k", "v", "XX"}, candidate: []any{"SET", "k", "v", "NX", "XX"}},
+		"Expiries":   {reference: []any{"SET", "k", "v", "PX", "1000"}, candidate: []any{"SET", "k", "v", "EX", "1", "PX", "1000"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			redis := redisMirror(t).Redis("cache")
+			assert.NoError(t, redis.Server.Set("k", "previous"))
+			reply, err := redis.Reference.Do(t.Context(), it.InTestRedisRequest(test.reference...)...).Text()
+			assert.NoError(t, err)
+			assert.Equal(t, "OK", reply)
+			err = redis.Candidate.Do(t.Context(), it.InTestRedisRequest(test.candidate...)...).Err()
+			assert.EqualError(t, err, "ERR SPECTRE: no matching reference reply")
+		})
+	}
+}
+
 func TestRedisRESP2CandidateReadsTheReferenceRESP3Reply(t *testing.T) {
 	redis := redisMirror(t).Redis("cache")
 	redis.Server.HSet("fee_plans", "7", "flat")

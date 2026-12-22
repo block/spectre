@@ -131,7 +131,12 @@ func (r *referenceConn) relayReplies(from io.Reader, to io.Writer, observations 
 		}
 		answered, ok := r.answered()
 		if !ok || answered.stops {
-			r.passThrough(reader.Remaining(), writer)
+			if writer.Flush() != nil {
+				return
+			}
+			// The stream stays open, so small events must bypass the buffered writer.
+			copied, copyErr := io.Copy(to, reader.Remaining())
+			logger.FromContext(r.ctx).DebugContext(r.ctx, "Redis pass-through ended", "bytes", copied, "error", copyErr)
 			return
 		}
 		observations.add(r.ctx, answered, reply)
@@ -156,17 +161,6 @@ func (r *referenceConn) answered() (pending, bool) {
 		logger.FromContext(r.ctx).WarnContext(r.ctx, "Redis replied to no pending command, so the connection is not followed")
 		return pending{}, false
 	}
-}
-
-// passThrough relays the rest of the connection's replies without following them.
-func (r *referenceConn) passThrough(remaining io.Reader, writer *bufio.Writer) {
-	if writer.Flush() != nil {
-		return
-	}
-	if _, err := io.Copy(writer, remaining); err != nil {
-		return
-	}
-	_ = writer.Flush()
 }
 
 // follow updates the connection's session after a command's reply, and offers a paired command's.
