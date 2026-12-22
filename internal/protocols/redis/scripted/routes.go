@@ -141,7 +141,10 @@ func Arguments(text string, arguments []string) ([][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	built := read.arguments(arguments)
+	built, err := read.arguments(arguments)
+	if err != nil {
+		return nil, err
+	}
 	if parsed, _ := command.Read(built); !read.matches(parsed) {
 		return nil, errors.Errorf("a %s command with these arguments does not match %q", read.name(), text)
 	}

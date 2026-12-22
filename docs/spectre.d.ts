@@ -569,12 +569,17 @@ declare module "spectre" {
 
 declare module "spectre.redis" {
   /** What egress pairs a Redis command, or the commands of a MULTI block, by. */
-  interface Pairing {
-    /** The database the connection had selected. */
-    db: number;
+  interface Pairing extends Scope {
     command?: Command;
     /** The commands of a MULTI block, in order, which pair as one. */
     transaction?: Command[];
+  }
+
+  /** The Redis dependency and database a command reaches. */
+  interface Scope {
+    socket: string;
+    /** The database the connection had selected. */
+    db: number;
   }
 
   /** A command, read so that its spellings pair: SETEX reads as SET with an expiry. */

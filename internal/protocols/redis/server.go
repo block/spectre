@@ -120,6 +120,8 @@ func upstreams(config Config, sockets map[string]protocols.Socket) (map[string]u
 // Serve accepts the reference and candidate connections of every socket until the context is
 // cancelled, then closes them and waits for their handlers. Egress is ready once it serves.
 func (s *Server) Serve(ctx context.Context, listeners protocols.Listeners) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	all := []served{}
 	for _, name := range slices.Sorted(maps.Keys(s.sockets)) {
 		reference, candidate := listeners.Streams[protocols.ReferenceListener(name)], listeners.Streams[protocols.CandidateListener(name)]
@@ -128,9 +130,9 @@ func (s *Server) Serve(ctx context.Context, listeners protocols.Listeners) error
 		}
 		target := s.sockets[name]
 		all = append(all,
-			newServed(reference, func(ctx context.Context, conn net.Conn) { newReferenceConn(ctx, s).serve(conn, target) }),
+			newServed(reference, func(ctx context.Context, conn net.Conn) { newReferenceConn(ctx, s, name).serve(conn, target) }),
 			newServed(candidate, func(ctx context.Context, conn net.Conn) {
-				newCandidateConn(ctx, s, s.connections.Add(1)).serve(conn)
+				newCandidateConn(ctx, s, name, s.connections.Add(1)).serve(conn)
 			}))
 	}
 	closeAll := func() {
@@ -148,6 +150,7 @@ func (s *Server) Serve(ctx context.Context, listeners protocols.Listeners) error
 	}
 	s.health.SetReady(true)
 	first := <-failures
+	cancel()
 	// One listener failing stops the others, so every accept loop finishes.
 	closeAll()
 	errs := []error{first}
@@ -313,9 +316,26 @@ func (s *Server) resolveAll(ctx context.Context, side model.Side, reads []comman
 		if !ok {
 			return nil, false
 		}
+		if !s.transactionRule(ctx, resolved) {
+			return nil, false
+		}
 		all = append(all, resolved)
 	}
 	return all, true
+}
+
+// transactionRule refuses actions that cannot preserve the atomic block's command and reply positions.
+func (s *Server) transactionRule(ctx context.Context, resolved scripted.Resolved) bool {
+	supported := !resolved.Optional
+	switch resolved.Action.(type) {
+	case rules.ActionIgnore, rules.ActionCombine, rules.ActionSplit:
+		supported = false
+	case rules.ActionMatch, rules.ActionMap, rules.ActionCompare:
+	}
+	if !supported {
+		s.unable(ctx, resolved.Route, "optional, ignore and replacement rules inside MULTI are not supported")
+	}
+	return supported
 }
 
 // compare reports whether the candidate's commands that compare rules resolve pass their checks against
@@ -344,9 +364,14 @@ func (s *Server) compare(ctx context.Context, references []command.Command, cand
 
 // split offers the parts that a replacement splits a reference command's reply into, in its stead.
 func (s *Server) split(ctx context.Context, callback int, targets []string, whole unit) {
+	reply, err := command.ProtocolReply(whole.reply, whole.shapes[0], whole.protocol, 2)
+	if err != nil {
+		s.unable(ctx, whole.route, err.Error())
+		return
+	}
 	offered := []unit{}
-	replied := scripted.Replied{Command: whole.commands[0], Reply: whole.reply}
-	err := s.routes.Split(ctx, callback, targets, replied, func(index int, arguments []string, part resp.Value) error {
+	replied := scripted.Replied{Command: whole.commands[0], Reply: reply}
+	err = s.routes.Split(ctx, callback, targets, replied, func(index int, arguments []string, part resp.Value) error {
 		built, err := scripted.Arguments(targets[index], arguments)
 		if err != nil {
 			return errors.WithStack(err)
@@ -365,7 +390,7 @@ func (s *Server) split(ctx context.Context, callback int, targets []string, whol
 			return
 		}
 		part.route, part.optional, part.commands = target.Route, target.Optional, []command.Command{target.Command}
-		part.pairing = command.Pairing{DB: whole.pairing.DB, Command: Some(target.Pairing)}
+		part.pairing = whole.pairing.Scope.Pair(target.Pairing)
 		s.offer(ctx, part)
 	}
 }
@@ -453,36 +478,27 @@ func (s *savedReply) ranCommands(count int) bool {
 
 // answer is the reply as a candidate command of the given shapes reads it, in the candidate's protocol.
 func (s *savedReply) answer(shapes []command.Reply, protocol int) (resp.Value, error) {
-	reply, err := s.translate(shapes)
-	if err != nil {
-		return resp.Value{}, err
-	}
-	if protocol < 3 {
-		return reply.RESP2(), nil
-	}
-	return reply, nil
-}
-
-// translate turns the reference's reply into the one the candidate's spellings get. A MULTI block's
-// reply holds one reply for each of its commands.
-func (s *savedReply) translate(shapes []command.Reply) (resp.Value, error) {
 	if len(shapes) != len(s.shapes) {
 		return resp.Value{}, errors.New("the candidate's commands do not match the reference's")
 	}
 	if !s.transaction {
-		translated, err := command.Translate(s.reply, s.shapes[0], shapes[0])
-		return translated, errors.WithStack(err)
+		from := command.ReplyFormat{Shape: s.shapes[0], Protocol: s.protocol}
+		return errors.WithStack2(from.Replay(s.reply, command.ReplyFormat{Shape: shapes[0], Protocol: protocol}))
+	}
+	if s.reply.IsNull() || s.reply.IsError() {
+		return errors.WithStack2(command.ProtocolReply(s.reply, command.BlockReply, s.protocol, protocol))
 	}
 	if !s.ranCommands(len(shapes)) {
-		return s.reply, nil
+		return resp.Value{}, errors.New("EXEC did not reply to every queued command")
 	}
 	elements := make([]resp.Value, len(shapes))
 	for index, element := range s.reply.Elements {
-		translated, err := command.Translate(element, s.shapes[index], shapes[index])
+		from := command.ReplyFormat{Shape: s.shapes[index], Protocol: s.protocol}
+		adapted, err := from.Replay(element, command.ReplyFormat{Shape: shapes[index], Protocol: protocol})
 		if err != nil {
 			return resp.Value{}, errors.WithStack(err)
 		}
-		elements[index] = translated
+		elements[index] = adapted
 	}
 	return resp.Value{Kind: s.reply.Kind, Elements: elements}, nil
 }
@@ -494,7 +510,7 @@ func (s *Server) combine(ctx context.Context, callback int, read command.Command
 }
 
 // claimSource returns the reply of the reference's command of a source pattern with arguments after its name.
-func (s *Server) claimSource(ctx context.Context, requestID Option[engine.RequestID], db int, source string, arguments []string) (resp.Value, error) {
+func (s *Server) claimSource(ctx context.Context, requestID Option[engine.RequestID], scope command.Scope, source string, arguments []string) (resp.Value, error) {
 	built, err := scripted.Arguments(source, arguments)
 	if err != nil {
 		return resp.Value{}, errors.WithStack(err)
@@ -504,12 +520,12 @@ func (s *Server) claimSource(ctx context.Context, requestID Option[engine.Reques
 	if err != nil {
 		return resp.Value{}, errors.WithStack(err)
 	}
-	saved, err := s.claim(ctx, requestID, target.Route, command.Pairing{DB: db, Command: Some(target.Pairing)})
+	saved, err := s.claim(ctx, requestID, target.Route, scope.Pair(target.Pairing))
 	if err != nil {
 		return resp.Value{}, newClaimError(err)
 	}
 	defer saved.Release()
-	return saved.translate([]command.Reply{shape})
+	return saved.answer([]command.Reply{shape}, 2)
 }
 
 // claimError is a claim's failure, which the engine has already reported.
@@ -530,12 +546,22 @@ func (c claimError) Unwrap() error {
 }
 
 // transactionPairing is what a MULTI block of resolved commands pairs by.
-func transactionPairing(db int, resolved []scripted.Resolved) command.Pairing {
+func transactionPairing(scope command.Scope, resolved []scripted.Resolved) command.Pairing {
 	pairings := make([]command.Command, 0, len(resolved))
 	for _, each := range resolved {
 		pairings = append(pairings, each.Pairing)
 	}
-	return command.Pairing{DB: db, Transaction: pairings}
+	return scope.PairTransaction(pairings)
+}
+
+// reserve charges the shared reply budget before a reference observation is queued.
+func (s *Server) reserve(size int) (reserved bool) {
+	return s.budget.Reserve(size)
+}
+
+// release returns the budget held by a queued observation before its reply is offered.
+func (s *Server) release(size int) {
+	s.budget.Release(size)
 }
 
 // commandsOf are the resolved commands, once mapped.

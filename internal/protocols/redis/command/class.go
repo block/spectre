@@ -5,6 +5,11 @@ import (
 	"strings"
 )
 
+const (
+	readStreamCommand      = "XREAD"
+	readStreamGroupCommand = "XREADGROUP"
+)
+
 // Class is how the proxy treats a command.
 type Class int
 
@@ -38,6 +43,15 @@ func isTransactionCommand(name string) bool {
 	return false
 }
 
+// QueuesInMulti reports whether Redis queues a command inside MULTI rather than running it immediately.
+func QueuesInMulti(arguments [][]byte) bool {
+	switch Name(arguments) {
+	case "MULTI", "EXEC", "DISCARD", "WATCH", "QUIT", "RESET":
+		return false
+	}
+	return true
+}
+
 // isConnectionClientCommand reports whether a CLIENT subcommand only changes or asks about the connection.
 func isConnectionClientCommand(sub string) bool {
 	switch sub {
@@ -62,7 +76,7 @@ func isBlockingCommand(name string, arguments [][]byte) bool {
 	switch name {
 	case "BLPOP", "BRPOP", "BRPOPLPUSH", "BLMOVE", "BLMPOP", "BZPOPMIN", "BZPOPMAX", "BZMPOP", "WAIT", "WAITAOF":
 		return true
-	case "XREAD", "XREADGROUP":
+	case readStreamCommand, readStreamGroupCommand:
 		return blocksStream(arguments)
 	}
 	return false

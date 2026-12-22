@@ -54,9 +54,9 @@ func TestSpellingsReadAsOneCommand(t *testing.T) {
 func TestPairingsWriteEachCommandWithItsKind(t *testing.T) {
 	set, _ := command.Read(arguments("SETEX", "k", "1", "v"))
 	del, _ := command.Read(arguments("DEL", "k"))
-	data, err := json.Marshal(command.Pairing{DB: 2, Transaction: []command.Command{set, del}})
+	data, err := json.Marshal(command.Pairing{Scope: command.Scope{Socket: "cache", DB: 2}, Transaction: []command.Command{set, del}})
 	assert.NoError(t, err)
-	assert.Equal(t, `{"db":2,"transaction":[{"kind":"set","key":"k","value":"v","expire":{"afterMs":1000}},{"kind":"del","keys":["k"]}]}`, string(data))
+	assert.Equal(t, `{"socket":"cache","db":2,"transaction":[{"kind":"set","key":"k","value":"v","expire":{"afterMs":1000}},{"kind":"del","keys":["k"]}]}`, string(data))
 }
 
 func TestRepliesTranslateBetweenSpellings(t *testing.T) {

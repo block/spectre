@@ -21,9 +21,11 @@ import (
 // serverVersion is the Redis version the proxy reports to the candidate.
 const serverVersion = "7.2.0"
 
+const helloCommand = "HELLO"
+
 // newCandidateConn starts the session of candidate connection id of server, in RESP2.
-func newCandidateConn(ctx context.Context, server *Server, id int64) *candidateConn {
-	return &candidateConn{ctx: ctx, server: server, protocol: 2, id: id}
+func newCandidateConn(ctx context.Context, server *Server, socket string, id int64) *candidateConn {
+	return &candidateConn{ctx: ctx, server: server, scope: command.Scope{Socket: socket}, protocol: 2, id: id}
 }
 
 // serve answers the connection without Redis, in order, until it closes.
@@ -53,7 +55,7 @@ type candidateConn struct {
 	ctx      context.Context //nolint:containedctx // The connection's commands share its context.
 	server   *Server
 	id       int64
-	db       int
+	scope    command.Scope
 	protocol int
 	name     Option[string]
 	multi    Option[*block]
@@ -62,6 +64,9 @@ type candidateConn struct {
 // handle answers a command, and reports whether the connection ends after the reply.
 func (c *candidateConn) handle(sent command.Sent) (reply resp.Value, quit bool) {
 	class, unsupported := command.Classify(sent.Arguments)
+	if queuedReply, queued := c.queue(sent, class).Get(); queued {
+		return queuedReply, false
+	}
 	switch class {
 	case command.Connection:
 		return c.connection(sent.Arguments)
@@ -70,10 +75,6 @@ func (c *candidateConn) handle(sent command.Sent) (reply resp.Value, quit bool) 
 	case command.Unsupported, command.Paired:
 	}
 	read, shape := command.Read(sent.Arguments)
-	if opened, ok := c.multi.Get(); ok && class == command.Paired {
-		opened.queue(sent, read, shape)
-		return resp.SimpleText("QUEUED"), false
-	}
 	resolved, ok := c.server.resolve(c.ctx, model.Candidate, read)
 	if !ok {
 		return refusal("a Redis rule failed"), false
@@ -85,6 +86,24 @@ func (c *candidateConn) handle(sent command.Sent) (reply resp.Value, quit bool) 
 	return c.answer(sent, resolved, shape), false
 }
 
+// queue answers a command queued inside MULTI, without changing the connection until EXEC.
+func (c *candidateConn) queue(sent command.Sent, class command.Class) Option[resp.Value] {
+	if class == command.Unsupported {
+		return None[resp.Value]()
+	}
+	opened, open := c.multi.Get()
+	if !open || !command.QueuesInMulti(sent.Arguments) {
+		return None[resp.Value]()
+	}
+	if sent.Name() == helloCommand {
+		c.server.unable(c.ctx, scripted.TransactionRoute, "HELLO inside MULTI is not supported")
+		return Some(refusal("HELLO inside MULTI is not supported"))
+	}
+	read, shape := command.Read(sent.Arguments)
+	opened.queue(sent, read, shape)
+	return Some(resp.SimpleText("QUEUED"))
+}
+
 // answer answers a command as the rule that resolved it says: from the reference's reply to the
 // same command, or from a replacement's. A command whose rule ignores the reference's has no answer.
 func (c *candidateConn) answer(sent command.Sent, resolved scripted.Resolved, shape command.Reply) resp.Value {
@@ -93,10 +112,10 @@ func (c *candidateConn) answer(sent command.Sent, resolved scripted.Resolved, sh
 		c.server.quarantine(c.ctx, model.QuarantineUnmatched, resolved.Route, "candidate sent a command whose rule ignores the reference's")
 		return refusal("the reference's commands are ignored")
 	case rules.ActionCombine:
-		return c.combine(sent, action, resolved.Route, resolved.Command)
+		return c.combine(sent, action, resolved, shape)
 	case rules.ActionMatch, rules.ActionMap, rules.ActionCompare, rules.ActionSplit:
 	}
-	pairing := command.Pairing{DB: c.db, Command: Some(resolved.Pairing)}
+	pairing := c.scope.Pair(resolved.Pairing)
 	return c.claim(resolved.Route, sent.RequestID, sent.Malformed, pairing, []command.Reply{shape}, []scripted.Resolved{resolved})
 }
 
@@ -117,7 +136,8 @@ func (c *candidateConn) start(ctx context.Context, stop context.CancelFunc, rout
 // combine answers a command with the reply a replacement builds from the reference replies it claims.
 //
 //nolint:narrowdeps // The action is the replacement that the command's rule declares.
-func (c *candidateConn) combine(sent command.Sent, action rules.ActionCombine, route model.Route, read command.Command) resp.Value {
+func (c *candidateConn) combine(sent command.Sent, action rules.ActionCombine, resolved scripted.Resolved, shape command.Reply) resp.Value {
+	route := resolved.Route
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
 	finish, refused := c.start(ctx, cancel, route, sent.Malformed)
@@ -128,10 +148,10 @@ func (c *candidateConn) combine(sent command.Sent, action rules.ActionCombine, r
 	claims := make([]scripted.Claim, 0, len(action.Sources))
 	for _, source := range action.Sources {
 		claims = append(claims, func(arguments []string) (resp.Value, error) {
-			return c.server.claimSource(ctx, sent.RequestID, c.db, source, arguments)
+			return c.server.claimSource(ctx, sent.RequestID, c.scope, source, arguments)
 		})
 	}
-	reply, err := c.server.combine(ctx, action.Callback, read, claims)
+	reply, err := c.server.combine(ctx, action.Callback, resolved.Command, claims)
 	if failed, claimFailed := errors.AsType[claimError](err); claimFailed {
 		logger.FromContext(ctx).DebugContext(ctx, "Candidate Redis replacement claimed no reference reply", "error", failed)
 		return refusal("no matching reference reply")
@@ -140,8 +160,12 @@ func (c *candidateConn) combine(sent command.Sent, action rules.ActionCombine, r
 		c.server.unable(ctx, route, "Redis replacement failed: "+err.Error())
 		return refusal("the replacement failed")
 	}
-	// The script builds its reply as RESP2 has it, which RESP3 clients also read.
-	return reply
+	adapted, err := command.ProtocolReply(reply, shape, 2, c.protocol)
+	if err != nil {
+		c.server.unable(ctx, route, err.Error())
+		return refusal(err.Error())
+	}
+	return adapted
 }
 
 // claim answers a command or MULTI block with the reply of its reference pair, as admitted candidate work.
@@ -201,7 +225,9 @@ func (c *candidateConn) transaction(sent command.Sent) resp.Value {
 	if !ok {
 		return refusal("a Redis rule failed")
 	}
-	return c.claim(scripted.TransactionRoute, requestID, malformed, transactionPairing(c.db, resolved), opened.shapes(), resolved)
+	reply := c.claim(scripted.TransactionRoute, requestID, malformed, transactionPairing(c.scope, resolved), opened.shapes(), resolved)
+	opened.followConnections(reply.Elements, func(arguments [][]byte) { _, _ = c.connection(arguments) })
+	return reply
 }
 
 // watched answers WATCH and UNWATCH, inside or outside a MULTI block.
@@ -222,14 +248,14 @@ func (c *candidateConn) connection(arguments [][]byte) (reply resp.Value, quit b
 		return echo(arguments), false
 	case "SELECT":
 		return c.selectDB(arguments), false
-	case "HELLO":
+	case helloCommand:
 		return c.hello(arguments), false
 	case "CLIENT":
 		return c.client(arguments), false
 	case "QUIT":
 		return resp.OK(), true
 	case "RESET":
-		c.db, c.protocol, c.name, c.multi = 0, 2, None[string](), None[*block]()
+		c.scope.DB, c.protocol, c.name, c.multi = 0, 2, None[string](), None[*block]()
 		return resp.SimpleText("RESET"), false
 	}
 	// AUTH, READONLY and READWRITE succeed, as no Redis server is reached.
@@ -242,7 +268,7 @@ func (c *candidateConn) selectDB(arguments [][]byte) resp.Value {
 	if !ok {
 		return resp.Failure("ERR value is not an integer or out of range")
 	}
-	c.db = db
+	c.scope.DB = db
 	return resp.OK()
 }
 

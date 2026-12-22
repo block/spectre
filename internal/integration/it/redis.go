@@ -24,6 +24,8 @@ const (
 // Redis is the mirror's Redis socket: the server behind it, and the clients that reach it
 // through the proxy as each service does.
 type Redis struct {
+	// Name identifies the paired dependency.
+	Name string
 	// Server is the Redis server that only the reference's commands reach.
 	Server *miniredis.Miniredis
 	// Reference speaks RESP3 and Candidate RESP2, as Ruby's redis-client and Jedis do.
@@ -32,18 +34,18 @@ type Redis struct {
 }
 
 // newRedis is a Redis socket that Start opens.
-func newRedis() *Redis {
-	return &Redis{}
+func newRedis(name string) *Redis {
+	return &Redis{Name: name}
 }
 
 // open starts the Redis server, and connects the clients through the proxy's listeners.
 func (r *Redis) open(t *testing.T, _ *watch, listeners proxies.Listeners) proxyFlags {
 	t.Helper()
 	r.Server = miniredis.RunT(t)
-	reference, candidate := openStreams(t, listeners, redisProtocol, redisSocket)
+	reference, candidate := openStreams(t, listeners, redisProtocol, r.Name)
 	r.Reference = newRedisClient(t, reference.Addr().String(), 3)
 	r.Candidate = newRedisClient(t, candidate.Addr().String(), 2)
-	return proxyFlags{sockets: map[string]protocols.Socket{redisSocket: {
+	return proxyFlags{sockets: map[string]protocols.Socket{r.Name: {
 		Policy: protocols.Pair, Protocol: redisProtocol, Reference: reference.Addr().String(), Candidate: candidate.Addr().String(),
 		Target: protocols.Target{Address: r.Server.Addr()},
 	}}}

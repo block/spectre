@@ -30,12 +30,8 @@ func (p pattern) matches(read command.Command) bool {
 }
 
 // arguments are a command of the pattern's name with arguments after it.
-func (p pattern) arguments(arguments []string) [][]byte {
-	built := [][]byte{[]byte(p.command)}
-	for _, argument := range arguments {
-		built = append(built, []byte(argument))
-	}
-	return built
+func (p pattern) arguments(arguments []string) ([][]byte, error) {
+	return errors.WithStack2(command.Arguments(p.command, arguments))
 }
 
 // name is the pattern's command name.

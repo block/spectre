@@ -1200,8 +1200,8 @@ malformed ID quarantines the candidate as `pairing`. A candidate command of a
 request needs the envelope as well.
 
 Candidate commands never reach the server. Each is answered with the reply
-that the reference got for the same command, in the same database, in the same
-request. Commands are the same when they read alike after the proxy reads them
+that the reference got for the same command, on the same socket, in the same
+database and request. Commands are the same when they read alike after the proxy reads them
 into a `spectre.redis` payload:
 
 - `SET`, `SETEX`, `PSETEX` and `SETNX` read as one `Set`, with any expiry in
@@ -1219,6 +1219,9 @@ reference's reply into the candidate's spelling, such as `1` from `SETNX` into
 `HMSET` for a candidate `HSET`, which replies with a count, quarantines the
 candidate as `unable`. So does a reply in RESP3 that has no RESP2 form for a
 RESP2 candidate.
+Scored sorted-set replies and stream reads keep the structure their command
+uses in each protocol. Lua, function, module, `XINFO` and `ZMPOP` replies require both
+connections to use the same RESP version, because their structures vary.
 
 A `MULTI` block pairs as one unit, under the route `MULTI`. The candidate's
 commands in the block are answered `QUEUED`, and its `EXEC` gets the
@@ -1226,6 +1229,10 @@ reference's `EXEC` reply. Every command in a block names the same request.
 `WATCH` and `UNWATCH` are not paired and need no request ID. The proxy answers
 the candidate's itself, and the candidate's `EXEC` gets the reference's, so it
 aborts when the reference's did.
+Connection commands such as `PING`, `ECHO`, `SELECT` and `UNWATCH` queue inside
+the block too. Successful queued connection changes take effect after `EXEC`;
+`DISCARD` and an aborted `EXEC` leave the connection unchanged. `HELLO` inside
+`MULTI` quarantines the candidate as `unable`.
 
 The proxy answers the candidate's connection commands itself, such as `HELLO`,
 `AUTH`, `SELECT`, `PING`, `ECHO` and `CLIENT SETNAME`, and follows the
@@ -1284,6 +1291,8 @@ The functions see commands as their `spectre.redis` payloads. A compare rule
 pairs a command by a `Compared` payload, which holds only its name and first
 key, and `map`, `normalise` and `compare` also apply to the commands of a
 `MULTI` block.
+Optional, ignore and replacement rules inside a `MULTI` block quarantine the
+candidate as `unable`: they cannot change the atomic block's command positions.
 
 Replacements answer the candidate's commands from reference commands of other
 patterns, when the two services read the same data with different commands.

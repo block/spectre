@@ -26,15 +26,15 @@ type referenceConn struct {
 	ctx     context.Context //nolint:containedctx // The relay's goroutines share the connection's context.
 	server  *Server
 	pending chan pending
-	// Only the reply loop reads or changes the session below.
-	db       int
+	// Only the observation worker reads or changes the session below.
+	scope    command.Scope
 	protocol int
 	multi    Option[*block]
 }
 
 // newReferenceConn follows a reference connection of server that starts in RESP2.
-func newReferenceConn(ctx context.Context, server *Server) *referenceConn {
-	return &referenceConn{ctx: ctx, server: server, pending: make(chan pending, pendingCommands), protocol: 2}
+func newReferenceConn(ctx context.Context, server *Server, socket string) *referenceConn {
+	return &referenceConn{ctx: ctx, server: server, pending: make(chan pending, pendingCommands), scope: command.Scope{Socket: socket}, protocol: 2}
 }
 
 // serve relays the connection to the socket's Redis server, and offers the reply of each paired
@@ -46,16 +46,27 @@ func (r *referenceConn) serve(conn net.Conn, target upstream) {
 		return
 	}
 	defer server.Close()
+	relayCtx, cancel := context.WithCancel(r.ctx)
+	defer cancel()
+	observations := newObservations(r.server, r.follow)
+	observed := make(chan struct{})
+	go func() {
+		defer close(observed)
+		observations.run()
+	}()
 	replies := make(chan struct{})
 	go func() {
 		defer close(replies)
 		// The reference cannot use a connection whose replies stopped.
 		defer conn.Close()
-		r.relayReplies(server, conn)
+		defer cancel()
+		r.relayReplies(server, conn, observations)
 	}()
-	r.relayCommands(conn, server)
+	r.relayCommands(relayCtx, conn, server)
 	_ = server.Close()
 	<-replies
+	observations.close()
+	<-observed
 }
 
 // pending is a command relayed to Redis whose reply has not been read.
@@ -68,7 +79,7 @@ type pending struct {
 
 // relayCommands sends the reference's commands to Redis without their envelopes, and queues them for
 // their replies, until the reference or Redis closes.
-func (r *referenceConn) relayCommands(from io.Reader, to io.Writer) {
+func (r *referenceConn) relayCommands(ctx context.Context, from io.Reader, to io.Writer) {
 	reader, writer := resp.NewReader(from), bufio.NewWriter(to)
 	following := true
 	for {
@@ -78,25 +89,33 @@ func (r *referenceConn) relayCommands(from io.Reader, to io.Writer) {
 		}
 		sent := command.Unwrap(arguments)
 		if following {
-			class, _ := command.Classify(sent.Arguments)
-			stops := command.StopsReplies(sent.Arguments)
-			r.pending <- pending{sent: sent, class: class, stops: stops}
-			following = !stops
+			if !r.track(ctx, sent) {
+				return
+			}
+			following = !command.StopsReplies(sent.Arguments)
 		}
 		if sent.Wrapped {
 			raw = resp.Command(sent.Arguments)
 		}
-		if _, err := writer.Write(raw); err != nil {
-			return
-		}
-		if !reader.Buffered() && writer.Flush() != nil {
+		if !forward(raw, reader.Buffered(), writer) {
 			return
 		}
 	}
 }
 
+// track registers the command before Redis can answer it, until the connection ends.
+func (r *referenceConn) track(ctx context.Context, sent command.Sent) (queued bool) {
+	class, _ := command.Classify(sent.Arguments)
+	select {
+	case r.pending <- pending{sent: sent, class: class, stops: command.StopsReplies(sent.Arguments)}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // relayReplies passes Redis's replies to the reference, then follows the command each answers.
-func (r *referenceConn) relayReplies(from io.Reader, to io.Writer) {
+func (r *referenceConn) relayReplies(from io.Reader, to io.Writer, observations *observations) {
 	reader, writer := resp.NewReader(from), bufio.NewWriter(to)
 	for {
 		reply, raw, err := reader.Read()
@@ -115,7 +134,7 @@ func (r *referenceConn) relayReplies(from io.Reader, to io.Writer) {
 			r.passThrough(reader.Remaining(), writer)
 			return
 		}
-		r.follow(answered, reply)
+		observations.add(r.ctx, answered, reply)
 	}
 }
 
@@ -152,6 +171,11 @@ func (r *referenceConn) passThrough(remaining io.Reader, writer *bufio.Writer) {
 
 // follow updates the connection's session after a command's reply, and offers a paired command's.
 func (r *referenceConn) follow(answered pending, reply resp.Value) {
+	if opened, ok := r.multi.Get(); ok && command.QueuesInMulti(answered.sent.Arguments) {
+		read, shape := command.Read(answered.sent.Arguments)
+		opened.queue(answered.sent, read, shape)
+		return
+	}
 	switch answered.class {
 	case command.Connection:
 		r.followConnection(answered.sent.Arguments, !reply.IsError())
@@ -172,14 +196,14 @@ func (r *referenceConn) followConnection(arguments [][]byte, accepted bool) {
 	switch command.Name(arguments) {
 	case "SELECT":
 		if db, ok := integerArgument(arguments); ok {
-			r.db = db
+			r.scope.DB = db
 		}
-	case "HELLO":
+	case helloCommand:
 		if protocol, ok := integerArgument(arguments); ok {
 			r.protocol = protocol
 		}
 	case "RESET":
-		r.db, r.protocol, r.multi = 0, 2, None[*block]()
+		r.scope.DB, r.protocol, r.multi = 0, 2, None[*block]()
 	}
 }
 
@@ -198,6 +222,7 @@ func (r *referenceConn) followTransaction(sent command.Sent, reply resp.Value) {
 		if !ok {
 			return
 		}
+		defer opened.followConnections(reply.Elements, func(arguments [][]byte) { r.followConnection(arguments, true) })
 		opened.note(sent)
 		named, malformed := opened.requestID()
 		requestID, ok := r.requestID(scripted.TransactionRoute, named, malformed)
@@ -209,7 +234,7 @@ func (r *referenceConn) followTransaction(sent command.Sent, reply resp.Value) {
 			return
 		}
 		r.server.offer(r.ctx, unit{
-			requestID: requestID, route: scripted.TransactionRoute, pairing: transactionPairing(r.db, resolved), reply: reply,
+			requestID: requestID, route: scripted.TransactionRoute, pairing: transactionPairing(r.scope, resolved), reply: reply,
 			protocol: r.protocol, shapes: opened.shapes(), commands: commandsOf(resolved), transaction: true,
 		})
 	}
@@ -221,10 +246,6 @@ func (r *referenceConn) followPaired(sent command.Sent, reply resp.Value) {
 		return
 	}
 	read, shape := command.Read(sent.Arguments)
-	if opened, ok := r.multi.Get(); ok {
-		opened.queue(sent, read, shape)
-		return
-	}
 	resolved, ok := r.server.resolve(r.ctx, model.Reference, read)
 	if !ok {
 		return
@@ -238,7 +259,7 @@ func (r *referenceConn) followPaired(sent command.Sent, reply resp.Value) {
 	}
 	offered := unit{
 		requestID: requestID, route: resolved.Route, optional: resolved.Optional, reply: reply, protocol: r.protocol,
-		pairing: command.Pairing{DB: r.db, Command: Some(resolved.Pairing)}, shapes: []command.Reply{shape},
+		pairing: r.scope.Pair(resolved.Pairing), shapes: []command.Reply{shape},
 		commands: []command.Command{resolved.Command},
 	}
 	if split, splits := resolved.Action.(rules.ActionSplit); splits {

@@ -21,6 +21,26 @@ const (
 	Status
 	// Count is how many fields the command added, as HSET replies.
 	Count
+	// ScoredPairs is flat in RESP2 and an array of member/score pairs in RESP3.
+	ScoredPairs
+	// FlatScores keeps a flat member/score pair in both protocols, changing only the score's type.
+	FlatScores
+	// FieldPairs is flat in RESP2 and an array of field/value pairs in RESP3.
+	FieldPairs
+	// HashReply is a flat array in RESP2 and a map in RESP3.
+	HashReply
+	// MembersReply is an array in RESP2 and a set in RESP3.
+	MembersReply
+	// StreamReply is an array of stream/entries pairs in RESP2 and a map in RESP3.
+	StreamReply
+	// ScoreReply is a bulk string in RESP2 and a double in RESP3.
+	ScoreReply
+	// ScoresReply holds one nullable score per requested member.
+	ScoresReply
+	// BlockReply is EXEC's array, which is a null array when WATCH aborts it in RESP2.
+	BlockReply
+	// OpaqueReply cannot safely change protocol without understanding a script or module's result.
+	OpaqueReply
 )
 
 // Translate turns the reply to one spelling into the reply that another would have got. Errors
@@ -34,6 +54,21 @@ func Translate(reply resp.Value, from, to Reply) (resp.Value, error) {
 		return resp.Value{}, errors.New("the reference's reply does not say what the candidate's spelling of the command replies")
 	}
 	return translate(reply), nil
+}
+
+// ReplyFormat describes a command's spelling and the RESP version that encodes its reply.
+type ReplyFormat struct {
+	Shape    Reply
+	Protocol int
+}
+
+// Replay adapts a reply from this format to the candidate's.
+func (f ReplyFormat) Replay(reply resp.Value, to ReplyFormat) (resp.Value, error) {
+	translated, err := Translate(reply, f.Shape, to.Shape)
+	if err != nil {
+		return resp.Value{}, err
+	}
+	return ProtocolReply(translated, to.Shape, f.Protocol, to.Protocol)
 }
 
 // translation is a change of spelling, from the reference's to the candidate's.

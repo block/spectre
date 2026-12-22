@@ -83,7 +83,7 @@ func (r *Reader) inlineCommand() (words [][]byte, err error) {
 	if err != nil {
 		return nil, err
 	}
-	return bytes.Fields(line), nil
+	return bytes.Fields(bytes.Clone(line)), nil
 }
 
 // arrayCommand reads the arguments of a command sent as an array of bulk strings.

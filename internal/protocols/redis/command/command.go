@@ -5,14 +5,11 @@
 package command
 
 import (
-	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/alecthomas/errors"
 	. "github.com/alecthomas/types/optional"
@@ -180,7 +177,7 @@ func Read(arguments [][]byte) (Command, Reply) {
 	if command, ok := read.Get(); ok {
 		return command, reply
 	}
-	return Generic{Name: name, Arguments: texts(args)}, Native
+	return Generic{Name: name, Arguments: texts(args)}, nativeReply(arguments)
 }
 
 // readSet reads SET key value [NX|XX] [GET] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL].
@@ -333,21 +330,4 @@ func replyOfHSet(name string) Reply {
 		return Status
 	}
 	return Count
-}
-
-func texts(args [][]byte) []string {
-	read := make([]string, len(args))
-	for index, arg := range args {
-		read[index] = text(arg)
-	}
-	return read
-}
-
-// text is an argument as scripts see it: its text, or a NUL then its base64 when it is not
-// UTF-8 or itself starts with a NUL, so no two arguments read alike.
-func text(arg []byte) string {
-	if !utf8.Valid(arg) || bytes.HasPrefix(arg, []byte{0}) {
-		return "\x00" + base64.StdEncoding.EncodeToString(arg)
-	}
-	return string(arg)
 }

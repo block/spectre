@@ -25,7 +25,7 @@ func keyIndex(name string, arguments []string) (index int, ok bool) {
 		return 2, countsKeys(arguments, 1)
 	case "ZUNION", "ZINTER", "ZDIFF", "ZINTERCARD", "SINTERCARD", "LMPOP", "ZMPOP":
 		return 1, countsKeys(arguments, 0)
-	case "XREAD", "XREADGROUP":
+	case readStreamCommand, readStreamGroupCommand:
 		return afterToken(arguments, "STREAMS")
 	case "OBJECT", "MEMORY", "XINFO", "XGROUP", "BITOP":
 		// A subcommand or operation, then the key.
