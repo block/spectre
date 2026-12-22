@@ -20,9 +20,8 @@ type Routes struct {
 	scripts  *comparison.Scripts
 	handle   Handle
 	declared Declarations
+	plan     rules.Plan[string]
 	patterns map[string]pattern
-	// scripted reports whether resolving a command may call a rule's function.
-	scripted bool
 }
 
 // Resolved is what the rules make of a command.
@@ -42,7 +41,7 @@ type Resolved struct {
 // NewRoutes reads the rules that scripts declared through the handle's binding.
 func NewRoutes(scripts *comparison.Scripts, handle Handle) (*Routes, error) {
 	declared := handle.Declared(scripts.Program())
-	routes := &Routes{scripts: scripts, handle: handle, declared: declared, patterns: map[string]pattern{}, scripted: rules.Scripted(declared.Rules)}
+	routes := &Routes{scripts: scripts, handle: handle, declared: declared, plan: rules.NewPlan(declared.Rules), patterns: map[string]pattern{}}
 	for _, rule := range declared.Rules {
 		read, err := compile(rule.Selector)
 		if err != nil {
@@ -56,7 +55,7 @@ func NewRoutes(scripts *comparison.Scripts, handle Handle) (*Routes, error) {
 // Resolve applies the map rules that select a command from side, then returns what the first other rule
 // that selects the result makes of it.
 func (r *Routes) Resolve(ctx context.Context, side model.Side, read command.Command) (Resolved, error) {
-	if !r.scripted {
+	if !r.plan.Scripted() {
 		var unscripted rules.Callbacks
 		return r.resolve(unscripted, side, read)
 	}
@@ -70,33 +69,32 @@ func (r *Routes) Resolve(ctx context.Context, side model.Side, read command.Comm
 }
 
 func (r *Routes) resolve(callbacks rules.Callbacks, side model.Side, read command.Command) (Resolved, error) {
-	selects := func(selector string, read command.Command) bool { return r.patterns[selector].matches(read) }
-	mapping := func(action rules.ActionMap, side model.Side, read command.Command) (command.Command, error) {
-		return errors.WithStack2(callbacks.Map(action.Callback, commandCodec(), side, read))
+	execution := rules.Execution[string, command.Command]{
+		Selects: func(selector string, read command.Command) (bool, error) {
+			return r.patterns[selector].matches(read), nil
+		},
+		Map: func(action rules.ActionMap, side model.Side, read command.Command) (command.Command, error) {
+			return errors.WithStack2(callbacks.Map(action.Callback, commandCodec(), side, read))
+		},
+		Normalise: Some(func(action rules.ActionMatch, read command.Command) (command.Command, error) {
+			index, _ := action.Normalise.Get()
+			return errors.WithStack2(callbacks.Normalise(index, commandCodec(), read))
+		}),
 	}
-	decided, err := rules.Resolver[string, command.Command]{Selects: selects, Mapping: mapping}.Resolve(r.declared.Rules, side, read)
+	decided, err := r.plan.Execute(execution, side, read)
 	if err != nil {
 		return Resolved{}, errors.WithStack(err)
 	}
-	read = decided.Payload
+	resolved := Resolved{Optional: decided.Optional(), Command: decided.Payload, Pairing: decided.Identity, Action: decided.Action()}
 	rule, decides := decided.Rule.Get()
 	if !decides {
 		//nolint:typeboundary // A command no rule names is routed by its name.
-		return Resolved{Route: model.Route(read.CommandName()), Command: read, Pairing: read, Action: rules.ActionMatch{}}, nil
+		resolved.Route = model.Route(decided.Payload.CommandName())
+		return resolved, nil
 	}
-	resolved := Resolved{Route: model.Route(rule.Selector), Optional: rule.Optional, Command: read, Pairing: read, Action: rule.Action}
-	switch action := rule.Action.(type) {
-	case rules.ActionMatch:
-		if index, ok := action.Normalise.Get(); ok {
-			normalised, err := callbacks.Normalise(index, commandCodec(), read)
-			if err != nil {
-				return Resolved{}, errors.WithStack(err)
-			}
-			resolved.Pairing = normalised
-		}
-	case rules.ActionCompare:
-		resolved.Pairing = command.ComparedOf(read)
-	case rules.ActionMap, rules.ActionIgnore, rules.ActionCombine, rules.ActionSplit:
+	resolved.Route = model.Route(rule.Selector)
+	if _, compares := rule.Action.(rules.ActionCompare); compares {
+		resolved.Pairing = command.ComparedOf(decided.Payload)
 	}
 	return resolved, nil
 }
