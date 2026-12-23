@@ -78,4 +78,4 @@ require (
 replace github.com/microsoft/TypeScript/tsc/shim/typescript => ./internal/typescript
 
 // The fork keeps comments, hints and how statements were written, which statement digests need.
-replace github.com/pingcap/tidb/pkg/parser => github.com/block/tidb/pkg/parser v0.0.0-20261214052559-e3a47e93a962
+replace github.com/pingcap/tidb/pkg/parser => github.com/block/tidb/pkg/parser v0.0.0-20261214215518-065019db36db
