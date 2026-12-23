@@ -1227,10 +1227,10 @@ When the services intentionally use different protocols, permit conversion on
 the deciding rule in the normalisation script:
 
 ```ts
-egress.redis("HGETALL").convertRESP({ from: 3, to: 2 }).match();
+egress.redis("HGETALL").convertRESP({ reference: 3, candidate: 2 }).match();
 ```
 
-`from` is the reference connection's version and `to` the candidate's. The policy
+`reference` and `candidate` specify the negotiated RESP versions. The policy
 permits only that direction; same-version replay always works without conversion.
 The modifier also works with `compare`, `replaces` and `replacedBy`, and can be
 combined with `optional`. It cannot be used on `map` or `ignore`; put it on the

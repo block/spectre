@@ -13,19 +13,19 @@ import (
 
 // Conversion permits replay between the two negotiated connection protocols in one direction.
 type Conversion struct {
-	From resp.Version
-	To   resp.Version
+	Reference resp.Version
+	Candidate resp.Version
 }
 
 // CheckConversion requires an explicit policy when the connection protocols differ.
-func CheckConversion(policy Option[Conversion], from, to resp.Version) error {
-	if from == to {
+func CheckConversion(policy Option[Conversion], reference, candidate resp.Version) error {
+	if reference == candidate {
 		return nil
 	}
-	if conversion, ok := policy.Get(); ok && conversion == (Conversion{From: from, To: to}) {
+	if conversion, ok := policy.Get(); ok && conversion == (Conversion{Reference: reference, Candidate: candidate}) {
 		return nil
 	}
-	return errors.Errorf("RESP%d reference reply requires convertRESP({ from: %d, to: %d }) for a RESP%d candidate", from, from, to, to)
+	return errors.Errorf("RESP%d reference reply requires convertRESP({ reference: %d, candidate: %d }) for a RESP%d candidate", reference, reference, candidate, candidate)
 }
 
 // conversionModifier adds Redis's explicit protocol conversion policy to the shared rule builder.
@@ -45,24 +45,24 @@ func conversionModifier(builder *rules.Builder[Selector, int64], object *sobek.O
 
 func readConversion(call sobek.FunctionCall) (Conversion, error) {
 	if len(call.Arguments) != 1 {
-		return Conversion{}, errors.New("requires { from: 2 | 3, to: 2 | 3 }")
+		return Conversion{}, errors.New("requires { reference: 2 | 3, candidate: 2 | 3 }")
 	}
 	object, ok := call.Argument(0).(*sobek.Object)
-	if !ok || !slices.Equal(slices.Sorted(slices.Values(object.Keys())), []string{"from", "to"}) {
-		return Conversion{}, errors.New("requires { from: 2 | 3, to: 2 | 3 }")
+	if !ok || !slices.Equal(slices.Sorted(slices.Values(object.Keys())), []string{"candidate", "reference"}) {
+		return Conversion{}, errors.New("requires { reference: 2 | 3, candidate: 2 | 3 }")
 	}
-	from, err := conversionVersion(object.Get("from"))
+	reference, err := conversionVersion(object.Get("reference"))
 	if err != nil {
 		return Conversion{}, err
 	}
-	to, err := conversionVersion(object.Get("to"))
+	candidate, err := conversionVersion(object.Get("candidate"))
 	if err != nil {
 		return Conversion{}, err
 	}
-	if from == to {
-		return Conversion{}, errors.New("from and to must differ")
+	if reference == candidate {
+		return Conversion{}, errors.New("reference and candidate must differ")
 	}
-	return Conversion{From: from, To: to}, nil
+	return Conversion{Reference: reference, Candidate: candidate}, nil
 }
 
 func conversionVersion(value sobek.Value) (resp.Version, error) {
@@ -73,5 +73,5 @@ func conversionVersion(value sobek.Value) (resp.Version, error) {
 			return version, nil
 		}
 	}
-	return 0, errors.New("from and to must be the number 2 or 3")
+	return 0, errors.New("reference and candidate must be the number 2 or 3")
 }

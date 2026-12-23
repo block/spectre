@@ -93,7 +93,7 @@ func TestRedisConflictingSetOptionsCannotClaimSuccessfulReplies(t *testing.T) {
 
 func TestRedisRESP2CandidateReadsTheReferenceRESP3Reply(t *testing.T) {
 	redis := redisMirrorWith(t, `import { egress } from "spectre";
-        egress.redis("HGETALL").convertRESP({ from: 3, to: 2 }).match();`).Redis("cache")
+        egress.redis("HGETALL").convertRESP({ reference: 3, candidate: 2 }).match();`).Redis("cache")
 	redis.UseRESP(t, 3, 2)
 	redis.Server.HSet("fee_plans", "7", "flat")
 
@@ -105,7 +105,7 @@ func TestRedisRESP2CandidateReadsTheReferenceRESP3Reply(t *testing.T) {
 
 func TestRedisScoredRepliesChangeProtocol(t *testing.T) {
 	redis := redisMirrorWith(t, `import { egress } from "spectre";
-        egress.redis("ZRANGE").convertRESP({ from: 3, to: 2 }).match();`).Redis("cache")
+        egress.redis("ZRANGE").convertRESP({ reference: 3, candidate: 2 }).match();`).Redis("cache")
 	redis.UseRESP(t, 3, 2)
 	redis.Server.ZAdd("scores", 1.5, "member")
 	assert.NoError(t, redis.Reference.Do(t.Context(), it.InTestRedisRequest("ZRANGE", "scores", "0", "-1", "WITHSCORES")...).Err())
