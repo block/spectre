@@ -254,7 +254,7 @@ func (r *referenceConn) followPaired(sent command.Sent, reply resp.Value) {
 	offered := unit{
 		requestID: requestID, route: resolved.Route, optional: resolved.Optional, reply: reply, protocol: r.protocol,
 		pairing: r.scope.Pair(resolved.Pairing), shapes: []command.Reply{shape},
-		commands: []command.Command{resolved.Command}, conversion: resolved.Conversion,
+		commands: []command.Command{resolved.Command},
 	}
 	if split, splits := resolved.Action.(rules.ActionSplit); splits {
 		r.server.split(r.ctx, split.Callback, split.Targets, offered)

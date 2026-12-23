@@ -34,23 +34,23 @@ func TestDeclaresRulesInOrder(t *testing.T) {
 	assert.NoError(t, err)
 
 	none := []schema.TypeRef{}
-	assert.Equal(t, scripted.Declarations{
-		Rules: []rules.Rule[scripted.Selector]{
-			{Selector: scripted.Selector{Pattern: "GET fee_plan:{merchant}"}, Action: rules.ActionMatch{Types: none}},
-			{Selector: scripted.Selector{Pattern: "lpush request_log:**"}, Optional: true, Action: rules.ActionMatch{Types: none, Normalise: Some(0)}},
-			{Selector: scripted.Selector{Pattern: "GET plan:*"}, Action: rules.ActionMap{Types: none, Callback: 0}},
-			{Selector: scripted.Selector{Pattern: "SET session:*"}, Action: rules.ActionCompare{Types: none, Tolerance: Some(0)}},
-			{Selector: scripted.Selector{Pattern: "SET lock:*"}, Action: rules.ActionCompare{Types: none, Callback: Some(0)}},
-			{Selector: scripted.Selector{Pattern: "INCR hits"}, Action: rules.ActionIgnore{}},
-			{Selector: scripted.Selector{Pattern: "MGET"}, Action: rules.ActionCombine{Callback: 0, Sources: []string{"GET fee_plan:*"}}},
-			{Selector: scripted.Selector{Pattern: "MGET"}, Action: rules.ActionSplit{Callback: 1, Targets: []string{"GET a:*", "GET b:*"}}},
-			{Selector: scripted.Selector{Pattern: "PING"}, Optional: true, Action: rules.ActionMatch{Types: none}},
-			{Selector: scripted.Selector{Pattern: "GET fee_plan:*"}, Action: rules.ActionMatch{}},
-			{Selector: scripted.Selector{Pattern: "GET a:*"}, Action: rules.ActionMatch{}},
-			{Selector: scripted.Selector{Pattern: "GET b:*"}, Action: rules.ActionMatch{}},
+	assert.Equal(t, rules.Declared[string, int64]{
+		Rules: []rules.Rule[string]{
+			{Selector: "GET fee_plan:{merchant}", Action: rules.ActionMatch{Types: none}},
+			{Selector: "lpush request_log:**", Optional: true, Action: rules.ActionMatch{Types: none, Normalise: Some(0)}},
+			{Selector: "GET plan:*", Action: rules.ActionMap{Types: none, Callback: 0}},
+			{Selector: "SET session:*", Action: rules.ActionCompare{Types: none, Tolerance: Some(0)}},
+			{Selector: "SET lock:*", Action: rules.ActionCompare{Types: none, Callback: Some(0)}},
+			{Selector: "INCR hits", Action: rules.ActionIgnore{}},
+			{Selector: "MGET", Action: rules.ActionCombine{Callback: 0, Sources: []string{"GET fee_plan:*"}}},
+			{Selector: "MGET", Action: rules.ActionSplit{Callback: 1, Targets: []string{"GET a:*", "GET b:*"}}},
+			{Selector: "PING", Optional: true, Action: rules.ActionMatch{Types: none}},
+			{Selector: "GET fee_plan:*", Action: rules.ActionMatch{}},
+			{Selector: "GET a:*", Action: rules.ActionMatch{}},
+			{Selector: "GET b:*", Action: rules.ActionMatch{}},
 		},
 		Tolerances: []int64{1000},
-	}, handle.Declared(loaded.Program()))
+	}, handle.Declared(loaded.Program()).Commands)
 }
 
 func TestRejectsInvalidRules(t *testing.T) {

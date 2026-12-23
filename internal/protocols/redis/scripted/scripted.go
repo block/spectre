@@ -5,6 +5,8 @@ package scripted
 import (
 	_ "embed"
 
+	. "github.com/alecthomas/types/optional"
+
 	"github.com/block/spectre/internal/comparison/javascript"
 	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/model"
@@ -25,9 +27,11 @@ var payloadsDeclaration string
 // Handle reads the rules that scripts declared through the Redis binding. Only the Redis server holds it.
 type Handle = javascript.Handle[Declarations, rules.Callbacks]
 
-// Declarations are the Redis rules that scripts declare, selected by pattern, and the expiry
-// tolerances in milliseconds of their compare rules.
-type Declarations = rules.Declared[Selector, int64]
+// Declarations hold Redis command rules and the replay conversion policy.
+type Declarations struct {
+	Commands   rules.Declared[string, int64]
+	Conversion Option[Conversion]
+}
 
 // NewBinding returns the Redis binding, which the script loader adds to its bindings, and the
 // handle through which only the Redis server reads it.

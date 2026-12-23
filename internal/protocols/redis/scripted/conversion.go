@@ -7,7 +7,6 @@ import (
 	. "github.com/alecthomas/types/optional"
 	"github.com/grafana/sobek"
 
-	"github.com/block/spectre/internal/comparison/rules"
 	"github.com/block/spectre/internal/protocols/redis/resp"
 )
 
@@ -25,22 +24,7 @@ func CheckConversion(policy Option[Conversion], reference, candidate resp.Versio
 	if conversion, ok := policy.Get(); ok && conversion == (Conversion{Reference: reference, Candidate: candidate}) {
 		return nil
 	}
-	return errors.Errorf("RESP%d reference reply requires convertRESP({ reference: %d, candidate: %d }) for a RESP%d candidate", reference, reference, candidate, candidate)
-}
-
-// conversionModifier adds Redis's explicit protocol conversion policy to the shared rule builder.
-func conversionModifier(builder *rules.Builder[Selector, int64], object *sobek.Object, selector Selector) {
-	builder.Method(object, "EgressRedisRule", "convertRESP", func(call sobek.FunctionCall) sobek.Value {
-		conversion, err := readConversion(call)
-		if err != nil {
-			panic(builder.Scope().Runtime().NewTypeError("spectre.EgressRedisRule.convertRESP: %v", err))
-		}
-		if selector.Conversion.Ok() {
-			panic(builder.Scope().Runtime().NewTypeError("spectre.EgressRedisRule.convertRESP may only be called once per rule"))
-		}
-		selector.Conversion = Some(conversion)
-		return builder.Narrowed(object, selector)
-	})
+	return errors.Errorf("RESP%d reference reply requires egress.redis.convertRESP({ reference: %d, candidate: %d }) for a RESP%d candidate", reference, reference, candidate, candidate)
 }
 
 func readConversion(call sobek.FunctionCall) (Conversion, error) {

@@ -37,11 +37,12 @@ type Server struct {
 	sockets    map[string]upstream
 	candidates *proxy.Candidates
 	// health is the egress readiness, which Serve sets once the listeners are served.
-	health    *health.Handler
-	reference engine.Acceptor
-	candidate engine.Acceptor
-	budget    *proxy.Budget
-	routes    *scripted.Routes
+	health     *health.Handler
+	reference  engine.Acceptor
+	candidate  engine.Acceptor
+	budget     *proxy.Budget
+	routes     *scripted.Routes
+	conversion Option[scripted.Conversion]
 	// schema types the pairings egress hashes.
 	schema *schema.Schema
 	// connections numbers candidate connections, for CLIENT ID.
@@ -80,6 +81,7 @@ func New(config Config, handle scripted.Handle, runtime protocols.Runtime) (*Ser
 		candidate:  side.Candidate,
 		budget:     proxy.NewBudget(config.SavedRepliesBytes),
 		routes:     routes,
+		conversion: handle.Declared(runtime.Scripts.Program()).Conversion,
 		schema:     runtime.Schema,
 	}, nil
 }
@@ -232,8 +234,7 @@ type unit struct {
 	// protocol is the RESP version the reply was read in.
 	protocol resp.Version
 	// origin retains the negotiated reference version when a split uses script reply encoding.
-	origin     Option[resp.Version]
-	conversion Option[scripted.Conversion]
+	origin Option[resp.Version]
 	// shapes are the reply shapes of each command's spelling.
 	shapes []command.Reply
 	// commands are the reference's commands, once mapped, which compare rules check the candidate's against.
@@ -380,7 +381,7 @@ func (s *Server) split(ctx context.Context, callback int, targets []string, whol
 			return errors.WithStack(err)
 		}
 		target, shape := command.Read(built)
-		offered = append(offered, unit{requestID: whole.requestID, reply: part, protocol: resp.Version2, origin: Some(whole.origin.Default(whole.protocol)), conversion: whole.conversion, shapes: []command.Reply{shape}, commands: []command.Command{target}})
+		offered = append(offered, unit{requestID: whole.requestID, reply: part, protocol: resp.Version2, origin: Some(whole.protocol), shapes: []command.Reply{shape}, commands: []command.Command{target}})
 		return nil
 	})
 	if err != nil {
@@ -436,6 +437,14 @@ func undecoded(context.Context) engine.Content {
 	return engine.Content{Failure: Some(errors.New("Redis replies are not decoded"))}
 }
 
+// answer authorizes replay and adapts the reply to the candidate's command spellings and protocol.
+func (s *Server) answer(saved *savedReply, shapes []command.Reply, protocol resp.Version) (resp.Value, error) {
+	if err := saved.checkProtocol(protocol, s.conversion); err != nil {
+		return resp.Value{}, err
+	}
+	return saved.adapt(shapes, protocol)
+}
+
 // combine answers a candidate command, with the using function at callback, from claims of the
 // reference's commands, one per source.
 func (s *Server) combine(ctx context.Context, callback int, read command.Command, claims []scripted.Claim) (resp.Value, error) {
@@ -458,7 +467,7 @@ func (s *Server) claimSource(ctx context.Context, target claimTarget, source str
 		return resp.Value{}, newClaimError(err)
 	}
 	defer saved.Release()
-	if err := saved.checkProtocol(target.protocol, []scripted.Resolved{{Conversion: target.conversion}}); err != nil {
+	if err := saved.checkProtocol(target.protocol, s.conversion); err != nil {
 		s.unable(ctx, resolved.Route, err.Error())
 		return resp.Value{}, newClaimError(err)
 	}
@@ -467,10 +476,9 @@ func (s *Server) claimSource(ctx context.Context, target claimTarget, source str
 
 // claimTarget identifies the candidate connection and request that consume replacement sources.
 type claimTarget struct {
-	requestID  Option[engine.RequestID]
-	scope      command.Scope
-	protocol   resp.Version
-	conversion Option[scripted.Conversion]
+	requestID Option[engine.RequestID]
+	scope     command.Scope
+	protocol  resp.Version
 }
 
 // claimError is a claim's failure, which the engine has already reported.

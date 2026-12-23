@@ -17,32 +17,42 @@ const expireProperty = "expireMs"
 
 // define defines egress.redis, which starts a rule for the commands of a pattern.
 func define(scope *javascript.Scope) (javascript.Members[Declarations, rules.Callbacks], error) {
-	builder := rules.NewBuilder(scope, rules.Options[Selector, int64]{
+	builder := rules.NewBuilder(scope, rules.Options[string, int64]{
 		Prefix:     "EgressRedis",
 		Optional:   true,
 		Replaces:   true,
 		ReplacedBy: true,
 		Selector:   validPattern,
 		Tolerance:  Some(expiryTolerance),
-		Modifiers:  Some(conversionModifier),
+	})
+	redis := builder.Start("egress.redis", "pattern", validPattern)
+	var conversion Option[Conversion]
+	builder.Method(redis.ToObject(scope.Runtime()), "egress.redis", "convertRESP", func(call sobek.FunctionCall) sobek.Value {
+		const method = "spectre.egress.redis.convertRESP"
+		if conversion.Ok() {
+			panic(scope.Runtime().NewTypeError("%s may only be declared once", method))
+		}
+		read, err := readConversion(call)
+		if err != nil {
+			panic(scope.Runtime().NewTypeError("%s: %v", method, err))
+		}
+		conversion = Some(read)
+		return sobek.Undefined()
 	})
 	return javascript.Members[Declarations, rules.Callbacks]{
-		Egress: Some(builder.Start("egress.redis", "pattern", validPattern)),
+		Egress: Some(redis),
 		Declared: func() (Declarations, error) {
 			declared, err := builder.Declared()
-			if err != nil {
-				return declared, errors.WithStack(err)
-			}
-			return declared, validateConversions(declared.Rules)
+			return Declarations{Commands: declared, Conversion: conversion}, errors.WithStack(err)
 		},
 		Instance: builder.Callbacks(),
 	}, nil
 }
 
 // validPattern returns a pattern that compiles.
-func validPattern(text string) (Selector, error) {
+func validPattern(text string) (string, error) {
 	_, err := compile(text)
-	return Selector{Pattern: text}, err
+	return text, err
 }
 
 // expiryTolerance reads a RedisComparison: how many whole milliseconds expiries may differ.
@@ -56,19 +66,4 @@ func expiryTolerance(value sobek.Value) (milliseconds int64, err error) {
 		return 0, errors.Errorf("%s must be a whole number of at least 0", expireProperty)
 	}
 	return int64(number), nil
-}
-
-// validateConversions rejects conversion modifiers on actions that never replay replies.
-func validateConversions(declared []rules.Rule[Selector]) error {
-	for _, rule := range declared {
-		if !rule.Selector.Conversion.Ok() {
-			continue
-		}
-		switch rule.Action.(type) {
-		case rules.ActionMap, rules.ActionIgnore:
-			return errors.New("convertRESP requires match, compare, replaces or replacedBy")
-		case rules.ActionMatch, rules.ActionCompare, rules.ActionCombine, rules.ActionSplit:
-		}
-	}
-	return nil
 }

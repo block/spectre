@@ -93,7 +93,8 @@ func TestRedisConflictingSetOptionsCannotClaimSuccessfulReplies(t *testing.T) {
 
 func TestRedisRESP2CandidateReadsTheReferenceRESP3Reply(t *testing.T) {
 	redis := redisMirrorWith(t, `import { egress } from "spectre";
-        egress.redis("HGETALL").convertRESP({ reference: 3, candidate: 2 }).match();`).Redis("cache")
+        egress.redis.convertRESP({ reference: 3, candidate: 2 });
+        egress.redis("HGETALL").match();`).Redis("cache")
 	redis.UseRESP(t, 3, 2)
 	redis.Server.HSet("fee_plans", "7", "flat")
 
@@ -105,7 +106,7 @@ func TestRedisRESP2CandidateReadsTheReferenceRESP3Reply(t *testing.T) {
 
 func TestRedisScoredRepliesChangeProtocol(t *testing.T) {
 	redis := redisMirrorWith(t, `import { egress } from "spectre";
-        egress.redis("ZRANGE").convertRESP({ reference: 3, candidate: 2 }).match();`).Redis("cache")
+        egress.redis.convertRESP({ reference: 3, candidate: 2 });`).Redis("cache")
 	redis.UseRESP(t, 3, 2)
 	redis.Server.ZAdd("scores", 1.5, "member")
 	assert.NoError(t, redis.Reference.Do(t.Context(), it.InTestRedisRequest("ZRANGE", "scores", "0", "-1", "WITHSCORES")...).Err())
@@ -116,14 +117,17 @@ func TestRedisScoredRepliesChangeProtocol(t *testing.T) {
 
 func TestRedisSocketRepliesStayWithTheirDependency(t *testing.T) {
 	for name, script := range map[string]string{
-		"Commands": redisScript,
+		"Commands": redisScript + `egress.redis.convertRESP({ reference: 3, candidate: 2 });`,
 		"Replacements": `import { egress } from "spectre";
+			egress.redis.convertRESP({ reference: 3, candidate: 2 });
 			egress.redis("MGET").replaces("GET").using((command, [get]) =>
 				command.kind === "generic" ? command.arguments.map((key) => get(key)) : null);`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := it.Start(t, it.Scripts(script), it.WithRedisSocket("primary"), it.WithRedisSocket("replica"), it.Reference(sampleService()), it.Candidate(sampleService()))
 			primary, replica := m.Redis("primary"), m.Redis("replica")
+			primary.UseRESP(t, 3, 2)
+			replica.UseRESP(t, 3, 2)
 			primary.Server.Set("key", "fresh")
 			replica.Server.Set("key", "stale")
 			assert.NoError(t, primary.Reference.Do(t.Context(), it.InTestRedisRequest("GET", "key")...).Err())

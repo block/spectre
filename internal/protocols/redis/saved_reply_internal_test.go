@@ -12,26 +12,23 @@ import (
 )
 
 func TestRedisTransactionProtocolPolicyChecksAbortedAndEmptyBlocks(t *testing.T) {
-	allowed := scripted.Resolved{Conversion: Some(scripted.Conversion{Reference: resp.Version3, Candidate: resp.Version2})}
+	policy := Some(scripted.Conversion{Reference: resp.Version3, Candidate: resp.Version2})
 	for name, test := range map[string]struct {
-		reply      resp.Value
-		shapes     []command.Reply
-		candidates []scripted.Resolved
+		reply    resp.Value
+		shapes   []command.Reply
+		expected resp.Value
 	}{
-		"AbortedWithoutPolicy": {reply: resp.Value{Kind: resp.Null}, shapes: []command.Reply{command.Native}, candidates: []scripted.Resolved{{}}},
-		"AbortedWithPolicy":    {reply: resp.Value{Kind: resp.Null}, shapes: []command.Reply{command.Native}, candidates: []scripted.Resolved{allowed}},
-		"FailedWithoutPolicy":  {reply: resp.Failure("EXECABORT"), shapes: []command.Reply{command.Native}, candidates: []scripted.Resolved{{}}},
-		"FailedWithPolicy":     {reply: resp.Failure("EXECABORT"), shapes: []command.Reply{command.Native}, candidates: []scripted.Resolved{allowed}},
-		"Empty":                {reply: resp.List()},
+		"Aborted": {reply: resp.Value{Kind: resp.Null}, shapes: []command.Reply{command.Native}, expected: resp.Value{Kind: resp.Array, Nil: true}},
+		"Failed":  {reply: resp.Failure("EXECABORT"), shapes: []command.Reply{command.Native}, expected: resp.Failure("EXECABORT")},
+		"Empty":   {reply: resp.List(), expected: resp.List()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			saved := savedReply{reply: test.reply, protocol: resp.Version3, shapes: test.shapes, transaction: true}
-			_, err := saved.answer(test.shapes, resp.Version2, test.candidates)
-			if len(test.candidates) == 0 || !test.candidates[0].Conversion.Ok() {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
-			}
+			_, err := (&Server{}).answer(&saved, test.shapes, resp.Version2)
+			assert.Error(t, err)
+			reply, err := (&Server{conversion: policy}).answer(&saved, test.shapes, resp.Version2)
+			assert.NoError(t, err)
+			assert.Equal(t, test.expected, reply)
 		})
 	}
 }
@@ -44,8 +41,8 @@ func TestRedisReplayChecksProtocolBeforeTheReplyForm(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			saved := savedReply{reply: reply, protocol: resp.Version3, shapes: []command.Reply{command.Native}}
-			_, err := saved.answer([]command.Reply{command.Native}, resp.Version2, []scripted.Resolved{{}})
-			assert.EqualError(t, err, "RESP3 reference reply requires convertRESP({ reference: 3, candidate: 2 }) for a RESP2 candidate")
+			_, err := (&Server{}).answer(&saved, []command.Reply{command.Native}, resp.Version2)
+			assert.EqualError(t, err, "RESP3 reference reply requires egress.redis.convertRESP({ reference: 3, candidate: 2 }) for a RESP2 candidate")
 		})
 	}
 }

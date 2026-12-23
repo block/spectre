@@ -17,7 +17,6 @@ type savedReply struct {
 	reply       resp.Value
 	protocol    resp.Version
 	origin      Option[resp.Version]
-	conversion  Option[scripted.Conversion]
 	shapes      []command.Reply
 	commands    []command.Command
 	transaction bool
@@ -34,7 +33,7 @@ func reserveReply(budget *proxy.Budget, offered unit) (*savedReply, bool) {
 	}
 	return &savedReply{
 		reply: offered.reply, protocol: offered.protocol, shapes: offered.shapes, commands: offered.commands,
-		origin: offered.origin, conversion: offered.conversion, transaction: offered.transaction, budget: budget, size: size,
+		origin: offered.origin, transaction: offered.transaction, budget: budget, size: size,
 	}, true
 }
 
@@ -55,14 +54,6 @@ func (s *savedReply) ranCommands(count int) bool {
 		return false
 	}
 	return len(s.reply.Elements) == count
-}
-
-// answer authorizes replay and adapts the reply to the candidate's command spellings and protocol.
-func (s *savedReply) answer(shapes []command.Reply, protocol resp.Version, candidates []scripted.Resolved) (resp.Value, error) {
-	if err := s.checkProtocol(protocol, candidates); err != nil {
-		return resp.Value{}, err
-	}
-	return s.adapt(shapes, protocol)
 }
 
 // adapt also bridges replies to the script representation after connection protocols have been checked.
@@ -93,19 +84,6 @@ func (s *savedReply) adapt(shapes []command.Reply, protocol resp.Version) (resp.
 }
 
 // checkProtocol authorizes replay using connection versions, even when replacements use script encoding.
-func (s *savedReply) checkProtocol(protocol resp.Version, candidates []scripted.Resolved) error {
-	from := s.origin.Default(s.protocol)
-	if len(candidates) == 0 {
-		return errors.WithStack(scripted.CheckConversion(None[scripted.Conversion](), from, protocol))
-	}
-	for _, candidate := range candidates {
-		policy := candidate.Conversion
-		if !policy.Ok() {
-			policy = s.conversion
-		}
-		if err := scripted.CheckConversion(policy, from, protocol); err != nil {
-			return errors.WithStack(err)
-		}
-	}
-	return nil
+func (s *savedReply) checkProtocol(protocol resp.Version, policy Option[scripted.Conversion]) error {
+	return errors.WithStack(scripted.CheckConversion(policy, s.origin.Default(s.protocol), protocol))
 }
