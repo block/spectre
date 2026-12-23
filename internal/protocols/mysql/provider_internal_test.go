@@ -38,7 +38,7 @@ func TestConfigValidateSocket(t *testing.T) {
 		"PublicCandidate": {config: credentials, socket: protocols.Socket{Reference: local.Reference, Candidate: "0.0.0.0:50071"}, err: "MySQL socket must listen on a loopback IP address or a unix socket"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := test.config.validateListens(test.socket.Reference, test.socket.Candidate)
+			err := test.config.validateListens(test.socket.ListensLocally())
 			if test.err == "" {
 				assert.NoError(t, err)
 				return

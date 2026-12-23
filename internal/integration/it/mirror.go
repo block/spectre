@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -34,6 +35,7 @@ import (
 	"github.com/block/spectre/internal/protocols/http/script"
 	mysqlprotocol "github.com/block/spectre/internal/protocols/mysql"
 	"github.com/block/spectre/internal/protocols/mysql/scripted"
+	redisprotocol "github.com/block/spectre/internal/protocols/redis"
 	statsdprotocol "github.com/block/spectre/internal/protocols/statsd"
 	"github.com/block/spectre/internal/proxies"
 	spectreserver "github.com/block/spectre/internal/server"
@@ -181,6 +183,16 @@ func WithStatsD() Setting {
 	return withPairedSocket(newStatsD)
 }
 
+// WithRedis proxies the services' Redis connections to an in-process Redis server.
+func WithRedis() Setting {
+	return WithRedisSocket(redisSocket)
+}
+
+// WithRedisSocket adds a named Redis dependency with its own server and paired listeners.
+func WithRedisSocket(name string) Setting {
+	return withPairedSocket(func() *Redis { return newRedis(name) })
+}
+
 // withPairedSocket gives each mirror that the setting applies to a paired socket of its own.
 func withPairedSocket[S pairedSocket](create func() S) Setting {
 	return func(setup *setup) { setup.pairedSockets = append(setup.pairedSockets, create()) }
@@ -263,9 +275,13 @@ func (s *setup) openPairedSockets(t *testing.T, w *watch, listeners proxies.List
 func openStreams(t *testing.T, listeners proxies.Listeners, protocol model.Protocol, socket string) (reference, candidate net.Listener) {
 	t.Helper()
 	reference, candidate = listen(t), listen(t)
-	listeners.Providers[protocol] = protocols.Listeners{Streams: map[string]net.Listener{
-		protocols.ReferenceListener(socket): reference, protocols.CandidateListener(socket): candidate,
-	}}
+	provider := listeners.Providers[protocol]
+	streams := map[string]net.Listener{}
+	maps.Copy(streams, provider.Streams)
+	provider.Streams = streams
+	provider.Streams[protocols.ReferenceListener(socket)] = reference
+	provider.Streams[protocols.CandidateListener(socket)] = candidate
+	listeners.Providers[protocol] = provider
 	return reference, candidate
 }
 
@@ -418,6 +434,7 @@ func Start(t *testing.T, settings ...Setting) *Mirror {
 	registry := protocols.NewRegistry()
 	assert.NoError(t, registry.Register(httpprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(mysqlprotocol.NewProvider()))
+	assert.NoError(t, registry.Register(redisprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(statsdprotocol.NewProvider()))
 	assert.NoError(t, registry.Register(eventprotocol.NewProvider()))
 	configure(t, registry.Plugins(), append(flags, httpFlags)...)
@@ -449,6 +466,18 @@ func (m *Mirror) MySQL() *Database {
 func (m *Mirror) StatsD() *StatsD {
 	m.t.Helper()
 	return pairedSocketOf[*StatsD](m.t, m.pairedSockets)
+}
+
+// Redis returns a named Redis dependency.
+func (m *Mirror) Redis(name string) *Redis {
+	m.t.Helper()
+	for _, socket := range m.pairedSockets {
+		if redis, ok := socket.(*Redis); ok && redis.Name == name {
+			return redis
+		}
+	}
+	m.t.Fatalf("the mirror has no Redis socket %q", name)
+	panic("unreachable: missing Redis socket")
 }
 
 // Events returns where the test reports the services' events.

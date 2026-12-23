@@ -126,6 +126,13 @@ reference = "127.0.0.1:50070"
 candidate = "127.0.0.1:50071"
 target = "db.example:3306"
 
+[socket.cache]
+policy = "pair"
+protocol = "redis"
+reference = "127.0.0.1:50072"
+candidate = "127.0.0.1:50073"
+target = "rediss://cache.example:6379"
+
 [socket.metrics]
 policy = "pair"
 protocol = "statsd"
@@ -156,12 +163,14 @@ protocol of the socket's traffic. A socket's `policy` is one of:
 
 - `pair`, which compares the candidate's traffic with the reference's, as
   its `protocol` does. The reference connects to `reference`, and only the
-  reference's traffic goes on to `target`. Each protocol serves at most one
-  paired socket:
+  reference's traffic goes on to `target`. Each protocol other than `redis`
+  serves at most one paired socket:
   - `http`, for the services' dependency calls, as [Egress](#egress) describes.
     Its optional `target` is one URL for every host, or a table of URLs by host.
   - `mysql`, for a MySQL server at the `target` address, as [MySQL](#mysql)
     describes.
+  - `redis`, for Redis servers at the `target` addresses, as [Redis](#redis)
+    describes. It may pair several sockets, such as a primary and a replica.
   - `statsd`, for a metrics agent at the `target` address, as
     [StatsD metrics](#statsd-metrics) describes.
   - `event`, for background work, as [Events](#events) describes. It takes no
@@ -1155,6 +1164,183 @@ that differs does too, and a missing one quarantines it as `unmatched`.
 `--event-run-timeout` bounds how long a run waits for both results. A candidate
 that has not posted its result by then is quarantined as `unable`. A run whose
 reference posts no result is dropped, because the reference may have stopped.
+
+### Redis
+
+Add a paired `redis` [socket](#sockets) for each Redis server the services use,
+such as a primary and a replica. The reference connects to its `reference`
+address and the candidate to its `candidate` address, without TLS, so both
+must be on a loopback address or a unix socket. The proxy relays each reference
+connection to the server at the socket's `target`:
+
+- `rediss://host[:port]` connects with TLS, and verifies the server's
+  certificate for its host name, against the authorities in
+  `--redis-upstream-ca=FILE` if given, or else the system's.
+- `redis://host[:port]`, `host:port` or a unix socket connects in plaintext.
+
+The port defaults to 6379. A target URL holds no credentials or database: the
+reference's own `AUTH`, `HELLO` and `SELECT` reach the server, so the reference
+connects with its own credentials. Point each service at its listener with a
+plain `redis://` URL, keeping its credentials and database, even when it
+reached the server with `rediss://`.
+
+The proxy answers the candidate's `AUTH` itself and accepts any credentials, so
+the candidate needs no secret.
+
+Services tag each command of a mirrored request with its request ID by
+wrapping it in `SPECTRE.EXEC`:
+
+```text
+SPECTRE.EXEC srid_01jx0000000000000000000000 GET fee_plan:7
+```
+
+The proxy removes the envelope before a reference command reaches the server.
+A reference command without one goes to the server unpaired, and one with a
+malformed ID quarantines the candidate as `pairing`. A candidate command of a
+request needs the envelope as well.
+
+Candidate commands never reach the server. Each is answered with the reply
+that the reference got for the same command, on the same socket, in the same
+database and request. Commands are the same when they read alike after the proxy reads them
+into a `spectre.redis` payload:
+
+- `SET`, `SETEX`, `PSETEX` and `SETNX` read as one `Set`, with any expiry in
+  milliseconds as `expire.afterMs`, or as `expire.atMs` for `EXAT` and `PXAT`.
+- `HSET` and `HMSET` read as one `HSet`, with its fields as a map.
+- `DEL` reads as one `Del`, with its keys sorted.
+- `EXPIRE`, `PEXPIRE`, `EXPIREAT` and `PEXPIREAT` read as one `Expire`.
+- Any other command reads as a `Generic`, with its upper-case name and its
+  arguments as written.
+
+Arguments that are not UTF-8 are written as a NUL followed by their base64.
+When the two services spell a command differently, the proxy translates the
+reference's reply into the candidate's spelling, such as `1` from `SETNX` into
+`OK` for `SET ... NX`. A reply that cannot be translated, such as `OK` from
+`HMSET` for a candidate `HSET`, which replies with a count, quarantines the
+candidate as `unable`.
+
+RESP2 and RESP3 are negotiated per connection with `HELLO`; they are not Redis
+server versions. By default, a paired command requires the reference and
+candidate connections to use the same RESP version. A mismatch quarantines the
+candidate as `unable`, even if that particular reply has the same wire form.
+When the services intentionally use different protocols, declare one policy
+for all paired Redis sockets in the normalisation script.
+
+```ts
+egress.redis.convertRESP({ reference: 3, candidate: 2 });
+egress.redis("HGETALL").match();
+```
+
+The policy applies to all replayed replies in the specified direction, including
+commands that pair by default, transactions and replacements. Same-version
+replies need no conversion. Scored sorted-set replies and stream reads keep the
+structure their command uses in each protocol. Lua, function, module, `XINFO`
+and `ZMPOP` replies require the same RESP version because their structures
+cannot be safely translated.
+
+A `MULTI` block pairs as one unit, under the route `MULTI`. The candidate's
+commands in the block are answered `QUEUED`, and its `EXEC` gets the
+reference's `EXEC` reply. Every command in a block names the same request.
+`WATCH` and `UNWATCH` are not paired and need no request ID. The proxy answers
+the candidate's itself, and the candidate's `EXEC` gets the reference's, so it
+aborts when the reference's did.
+Connection commands such as `PING`, `ECHO`, `SELECT` and `UNWATCH` queue inside
+the block too. Successful queued connection changes take effect after `EXEC`;
+`DISCARD` and an aborted `EXEC` leave the connection unchanged. `HELLO` inside
+`MULTI` quarantines the candidate as `unable`.
+
+The proxy answers the candidate's connection commands itself, such as `HELLO`,
+`AUTH`, `SELECT`, `PING`, `ECHO` and `CLIENT SETNAME`, and follows the
+reference's `SELECT`, `HELLO` and `RESET`. Commands whose replies are not one
+for each command, such as `SUBSCRIBE` and `MONITOR`, and commands that block,
+such as `BLPOP` or `XREAD BLOCK`, quarantine the candidate as `unable`. After a
+reference sends one, the proxy relays the rest of its connection unpaired.
+
+Reference replies wait for the candidate within `--redis-saved-replies-bytes`
+(32MiB by default). A reply that does not fit quarantines the candidate.
+
+Redis quarantines have the protocol `redis`. Their route is the command's name,
+so keys never appear in routes, or the pattern of the first script rule that
+matches the command:
+
+```ts
+import { egress, field } from "spectre";
+import type { Set } from "spectre.redis";
+
+egress.redis("GET fee_plan:{merchant}").match();
+egress.redis("LPUSH request_log:**").optional().match();
+
+// The two services set slightly different expiries.
+field<Set, "expire">((expire) => expire && { afterMs: 3600000 });
+```
+
+A pattern is a command name, optionally followed by a pattern for the command's
+first key, where `*` and `{name}` match within a `:`-separated segment and `**`
+across segments. A command that names no key, such as `SCAN`, matches only a
+pattern without one.
+`.optional()` lets the candidate leave out the reference's matching commands.
+The `field` and `message` normalisers apply to the `spectre.redis` payload
+types as they do to any other.
+
+Rules apply in the order scripts declare them, and the first rule that selects
+a command decides how it pairs, except for `map` rules, which pass on what they
+return:
+
+- `.match()` pairs commands by their payload. `.match(normalise)` pairs them by
+  what `normalise` returns for each side's payload, while the candidate still
+  gets the reference's reply.
+- `.map((command, side) => command)` maps each side's commands, then applies
+  the later rules to the result, such as to pair keys that the two services
+  name differently. Replies are not mapped.
+- `.compare({ expireMs })` pairs commands by name and first key, then lets
+  their expiries differ by up to `expireMs` milliseconds and requires the rest
+  to be equal. Both expiries must be relative, or both absolute.
+  `.compare((reference, candidate) => boolean)` decides with a function
+  instead. A candidate command that fails the check quarantines the candidate
+  as `divergent`.
+- `.ignore()` never pairs the reference's commands, such as ones that only the
+  reference sends, whether or not they belong to a request. A candidate command that the rule selects quarantines the
+  candidate as `unmatched`, as nothing answers it.
+
+The functions see commands as their `spectre.redis` payloads. A compare rule
+pairs a command by a `Compared` payload, which holds only its name and first
+key, and `map`, `normalise` and `compare` also apply to the commands of a
+`MULTI` block.
+Optional, ignore and replacement rules inside a `MULTI` block quarantine the
+candidate as `unable`: they cannot change the atomic block's command positions.
+
+Replacements answer the candidate's commands from reference commands of other
+patterns, when the two services read the same data with different commands.
+One candidate command can combine the replies of several reference commands,
+and one reference command's reply can split into replies to several candidate
+commands:
+
+```ts
+// The candidate reads with one MGET what the reference read with a GET per key.
+egress.redis("MGET").replaces("GET fee_plan:*").using((command, [get]) =>
+  command.kind === "generic" ? command.arguments.map((key) => get(key)) : null);
+
+// The candidate reads with a GET per key what the reference read with one MGET.
+egress.redis("MGET").replacedBy("GET fee_plan:*").using((command, reply, [get]) => {
+  if (command.kind === "generic" && Array.isArray(reply)) {
+    command.arguments.forEach((key, index) => get(key, reply[index]));
+  }
+});
+```
+
+A combining `using` function gets the candidate's command and one claim per
+source pattern. A claim takes the source command's arguments after its name,
+waits for the reference's reply to that command in the same request, and
+returns it. A reply that a claim takes answers nothing else. The function
+returns the candidate's reply. A splitting `using` function, declared with
+`replacedBy` on the reference's command, gets that command, its reply, and one
+offer per target pattern. An offer
+takes a candidate command's arguments after its name, then the reply that
+command gets. Replies are as RESP2 has them: a bulk string is a string, an
+integer a number, a null `null`, an array an array, and status and error
+replies `{ status }` and `{ error }`. A claim or offer whose arguments do not
+match their pattern, or a function that throws, quarantines the candidate as
+`unable`.
 
 ### StatsD metrics
 

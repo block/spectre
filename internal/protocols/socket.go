@@ -9,6 +9,7 @@ import (
 	"github.com/alecthomas/errors"
 
 	"github.com/block/spectre/internal/model"
+	"github.com/block/spectre/internal/netaddr"
 )
 
 // Policy is what SPECTRE does with the traffic on a socket.
@@ -89,6 +90,18 @@ type Socket struct {
 	Reference string `json:"reference,omitzero"`
 	// Target is where the socket's traffic goes on to.
 	Target Target `json:"target,omitzero"`
+}
+
+// ListensLocally reports whether the socket's reference and candidate listeners accept only
+// connections from this host: on a loopback IP address or a unix socket.
+func (s Socket) ListensLocally() bool {
+	for _, listen := range []string{s.Reference, s.Candidate} {
+		address := netaddr.ParseListen(listen)
+		if !address.IsUnix() && !address.IsLoopback() {
+			return false
+		}
+	}
+	return true
 }
 
 // UnmarshalJSON decodes a socket's table, rejecting keys it does not know.
