@@ -8,6 +8,7 @@ import (
 	. "github.com/alecthomas/types/optional"
 	"github.com/alicebob/miniredis/v2"
 	goredis "github.com/redis/go-redis/v9"
+	"github.com/redis/go-redis/v9/maintnotifications"
 
 	"github.com/block/spectre/internal/engine"
 	"github.com/block/spectre/internal/model"
@@ -28,7 +29,7 @@ type Redis struct {
 	Name string
 	// Server is the Redis server that only the reference's commands reach.
 	Server *miniredis.Miniredis
-	// Reference speaks RESP3 and Candidate RESP2, as Ruby's redis-client and Jedis do.
+	// Reference and Candidate default to RESP2.
 	Reference *goredis.Client
 	Candidate *goredis.Client
 }
@@ -43,7 +44,7 @@ func (r *Redis) open(t *testing.T, _ *watch, listeners proxies.Listeners) proxyF
 	t.Helper()
 	r.Server = miniredis.RunT(t)
 	reference, candidate := openStreams(t, listeners, redisProtocol, r.Name)
-	r.Reference = newRedisClient(t, reference.Addr().String(), 3)
+	r.Reference = newRedisClient(t, reference.Addr().String(), 2)
 	r.Candidate = newRedisClient(t, candidate.Addr().String(), 2)
 	return proxyFlags{sockets: map[string]protocols.Socket{r.Name: {
 		Policy: protocols.Pair, Protocol: redisProtocol, Reference: reference.Addr().String(), Candidate: candidate.Addr().String(),
@@ -54,7 +55,10 @@ func (r *Redis) open(t *testing.T, _ *watch, listeners proxies.Listeners) proxyF
 // newRedisClient connects to address in a RESP version, without retrying failed commands.
 func newRedisClient(t *testing.T, address string, protocol int) *goredis.Client {
 	t.Helper()
-	client := goredis.NewClient(&goredis.Options{Addr: address, Protocol: protocol, MaxRetries: -1})
+	client := goredis.NewClient(&goredis.Options{
+		Addr: address, Protocol: protocol, MaxRetries: -1,
+		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
+	})
 	t.Cleanup(func() { _ = client.Close() })
 	return client
 }
@@ -77,4 +81,14 @@ func RedisQuarantine(kind model.QuarantineKind, route string, detail string) mod
 		Traffic: Some(model.Traffic{Direction: model.Egress, Protocol: redisProtocol, Route: model.Route(route)}),
 		Detail:  detail,
 	}
+}
+
+// UseRESP reconnects each side with the requested negotiated protocol before sending test commands.
+func (r *Redis) UseRESP(t *testing.T, reference, candidate int) {
+	t.Helper()
+	referenceAddress, candidateAddress := r.Reference.Options().Addr, r.Candidate.Options().Addr
+	_ = r.Reference.Close()
+	_ = r.Candidate.Close()
+	r.Reference = newRedisClient(t, referenceAddress, reference)
+	r.Candidate = newRedisClient(t, candidateAddress, candidate)
 }

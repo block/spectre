@@ -231,6 +231,9 @@ type unit struct {
 	reply     resp.Value
 	// protocol is the RESP version the reply was read in.
 	protocol resp.Version
+	// origin retains the negotiated reference version when a split uses script reply encoding.
+	origin     Option[resp.Version]
+	conversion Option[scripted.Conversion]
 	// shapes are the reply shapes of each command's spelling.
 	shapes []command.Reply
 	// commands are the reference's commands, once mapped, which compare rules check the candidate's against.
@@ -377,7 +380,7 @@ func (s *Server) split(ctx context.Context, callback int, targets []string, whol
 			return errors.WithStack(err)
 		}
 		target, shape := command.Read(built)
-		offered = append(offered, unit{requestID: whole.requestID, reply: part, protocol: resp.Version2, shapes: []command.Reply{shape}, commands: []command.Command{target}})
+		offered = append(offered, unit{requestID: whole.requestID, reply: part, protocol: resp.Version2, origin: Some(whole.origin.Default(whole.protocol)), conversion: whole.conversion, shapes: []command.Reply{shape}, commands: []command.Command{target}})
 		return nil
 	})
 	if err != nil {
@@ -433,76 +436,6 @@ func undecoded(context.Context) engine.Content {
 	return engine.Content{Failure: Some(errors.New("Redis replies are not decoded"))}
 }
 
-// savedReply is a reference unit's reply, kept for a candidate claim within the saved replies budget.
-type savedReply struct {
-	reply       resp.Value
-	protocol    resp.Version
-	shapes      []command.Reply
-	commands    []command.Command
-	transaction bool
-	budget      *proxy.Budget
-	size        int
-	once        sync.Once
-}
-
-// reserveReply saves a unit's reply, if the budget has room for it.
-func reserveReply(budget *proxy.Budget, offered unit) (*savedReply, bool) {
-	size := offered.reply.Size()
-	if !budget.Reserve(size) {
-		return nil, false
-	}
-	return &savedReply{
-		reply: offered.reply, protocol: offered.protocol, shapes: offered.shapes, commands: offered.commands,
-		transaction: offered.transaction, budget: budget, size: size,
-	}, true
-}
-
-// Release returns the reply's memory to the budget. It is safe to call more than once.
-func (s *savedReply) Release() {
-	s.once.Do(func() { s.budget.Release(s.size) })
-}
-
-// referenceCommands are the reference's commands, once mapped, that the reply answered.
-func (s *savedReply) referenceCommands() []command.Command {
-	return s.commands
-}
-
-// ranCommands reports whether a MULTI block's reply holds the replies of count commands, rather
-// than saying the block was aborted or failed.
-func (s *savedReply) ranCommands(count int) bool {
-	if s.reply.IsNull() || s.reply.IsError() {
-		return false
-	}
-	return len(s.reply.Elements) == count
-}
-
-// answer is the reply as a candidate command of the given shapes reads it, in the candidate's protocol.
-func (s *savedReply) answer(shapes []command.Reply, protocol resp.Version) (resp.Value, error) {
-	if len(shapes) != len(s.shapes) {
-		return resp.Value{}, errors.New("the candidate's commands do not match the reference's")
-	}
-	if !s.transaction {
-		from := command.ReplyFormat{Shape: s.shapes[0], Protocol: s.protocol}
-		return errors.WithStack2(from.Replay(s.reply, command.ReplyFormat{Shape: shapes[0], Protocol: protocol}))
-	}
-	if s.reply.IsNull() || s.reply.IsError() {
-		return errors.WithStack2(command.ProtocolReply(s.reply, command.BlockReply, s.protocol, protocol))
-	}
-	if !s.ranCommands(len(shapes)) {
-		return resp.Value{}, errors.New("EXEC did not reply to every queued command")
-	}
-	elements := make([]resp.Value, len(shapes))
-	for index, element := range s.reply.Elements {
-		from := command.ReplyFormat{Shape: s.shapes[index], Protocol: s.protocol}
-		adapted, err := from.Replay(element, command.ReplyFormat{Shape: shapes[index], Protocol: protocol})
-		if err != nil {
-			return resp.Value{}, errors.WithStack(err)
-		}
-		elements[index] = adapted
-	}
-	return resp.Value{Kind: s.reply.Kind, Elements: elements}, nil
-}
-
 // combine answers a candidate command, with the using function at callback, from claims of the
 // reference's commands, one per source.
 func (s *Server) combine(ctx context.Context, callback int, read command.Command, claims []scripted.Claim) (resp.Value, error) {
@@ -510,22 +443,34 @@ func (s *Server) combine(ctx context.Context, callback int, read command.Command
 }
 
 // claimSource returns the reply of the reference's command of a source pattern with arguments after its name.
-func (s *Server) claimSource(ctx context.Context, requestID Option[engine.RequestID], scope command.Scope, source string, arguments []string) (resp.Value, error) {
+func (s *Server) claimSource(ctx context.Context, target claimTarget, source string, arguments []string) (resp.Value, error) {
 	built, err := scripted.Arguments(source, arguments)
 	if err != nil {
 		return resp.Value{}, errors.WithStack(err)
 	}
 	read, shape := command.Read(built)
-	target, err := s.routes.Resolve(ctx, model.Reference, read)
+	resolved, err := s.routes.Resolve(ctx, model.Reference, read)
 	if err != nil {
 		return resp.Value{}, errors.WithStack(err)
 	}
-	saved, err := s.claim(ctx, requestID, target.Route, scope.Pair(target.Pairing))
+	saved, err := s.claim(ctx, target.requestID, resolved.Route, target.scope.Pair(resolved.Pairing))
 	if err != nil {
 		return resp.Value{}, newClaimError(err)
 	}
 	defer saved.Release()
-	return saved.answer([]command.Reply{shape}, resp.Version2)
+	if err := saved.checkProtocol(target.protocol, []scripted.Resolved{{Conversion: target.conversion}}); err != nil {
+		s.unable(ctx, resolved.Route, err.Error())
+		return resp.Value{}, newClaimError(err)
+	}
+	return saved.adapt([]command.Reply{shape}, resp.Version2)
+}
+
+// claimTarget identifies the candidate connection and request that consume replacement sources.
+type claimTarget struct {
+	requestID  Option[engine.RequestID]
+	scope      command.Scope
+	protocol   resp.Version
+	conversion Option[scripted.Conversion]
 }
 
 // claimError is a claim's failure, which the engine has already reported.

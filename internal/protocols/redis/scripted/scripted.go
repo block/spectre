@@ -27,7 +27,7 @@ type Handle = javascript.Handle[Declarations, rules.Callbacks]
 
 // Declarations are the Redis rules that scripts declare, selected by pattern, and the expiry
 // tolerances in milliseconds of their compare rules.
-type Declarations = rules.Declared[string, int64]
+type Declarations = rules.Declared[Selector, int64]
 
 // NewBinding returns the Redis binding, which the script loader adds to its bindings, and the
 // handle through which only the Redis server reads it.

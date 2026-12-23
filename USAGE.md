@@ -1217,11 +1217,27 @@ When the two services spell a command differently, the proxy translates the
 reference's reply into the candidate's spelling, such as `1` from `SETNX` into
 `OK` for `SET ... NX`. A reply that cannot be translated, such as `OK` from
 `HMSET` for a candidate `HSET`, which replies with a count, quarantines the
-candidate as `unable`. So does a reply in RESP3 that has no RESP2 form for a
-RESP2 candidate.
-Scored sorted-set replies and stream reads keep the structure their command
-uses in each protocol. Lua, function, module, `XINFO` and `ZMPOP` replies require both
-connections to use the same RESP version, because their structures vary.
+candidate as `unable`.
+
+RESP2 and RESP3 are negotiated per connection with `HELLO`; they are not Redis
+server versions. By default, a paired command requires the reference and
+candidate connections to use the same RESP version. A mismatch quarantines the
+candidate as `unable`, even if that particular reply has the same wire form.
+When the services intentionally use different protocols, permit conversion on
+the deciding rule in the normalisation script:
+
+```ts
+egress.redis("HGETALL").convertRESP({ from: 3, to: 2 }).match();
+```
+
+`from` is the reference connection's version and `to` the candidate's. The policy
+permits only that direction; same-version replay always works without conversion.
+The modifier also works with `compare`, `replaces` and `replacedBy`, and can be
+combined with `optional`. It cannot be used on `map` or `ignore`; put it on the
+later rule that decides replay instead. Scored sorted-set replies and stream
+reads keep the structure their command uses in each protocol. Conversion still
+quarantines replies whose structures cannot safely be translated: Lua, function,
+module, `XINFO` and `ZMPOP` replies require the same RESP version.
 
 A `MULTI` block pairs as one unit, under the route `MULTI`. The candidate's
 commands in the block are answered `QUEUED`, and its `EXEC` gets the
@@ -1290,7 +1306,9 @@ return:
 The functions see commands as their `spectre.redis` payloads. A compare rule
 pairs a command by a `Compared` payload, which holds only its name and first
 key, and `map`, `normalise` and `compare` also apply to the commands of a
-`MULTI` block.
+`MULTI` block. Every command in a block must permit an actual protocol
+conversion, including when `EXEC` fails or aborts. Empty blocks require the same
+RESP version on both connections.
 Optional, ignore and replacement rules inside a `MULTI` block quarantine the
 candidate as `unable`: they cannot change the atomic block's command positions.
 
@@ -1326,6 +1344,13 @@ integer a number, a null `null`, an array an array, and status and error
 replies `{ status }` and `{ error }`. A claim or offer whose arguments do not
 match their pattern, or a function that throws, quarantines the candidate as
 `unable`.
+
+Replacement callbacks use the RESP2 representation regardless of the negotiated
+connection versions. That internal representation does not authorize replay
+between different connection protocols. Put `convertRESP` before `replaces` to
+permit conversion for each claimed source, or before `replacedBy` to permit it
+for the offered parts. An explicit policy on a source or target's deciding rule
+also applies; the candidate's policy takes precedence when both are present.
 
 ### StatsD metrics
 

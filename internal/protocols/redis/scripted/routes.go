@@ -20,7 +20,7 @@ type Routes struct {
 	scripts  *comparison.Scripts
 	handle   Handle
 	declared Declarations
-	plan     rules.Plan[string]
+	plan     rules.Plan[Selector]
 	patterns map[string]pattern
 }
 
@@ -28,6 +28,8 @@ type Routes struct {
 type Resolved struct {
 	// Route is the pattern of the rule that decides, else the command's name, so keys never reach logs.
 	Route model.Route
+	// Conversion explicitly permits changing the negotiated RESP version when replaying.
+	Conversion Option[Conversion]
 	// Optional lets the candidate leave out the reference's command.
 	Optional bool
 	// Command is the command once map rules have mapped it.
@@ -43,11 +45,11 @@ func NewRoutes(scripts *comparison.Scripts, handle Handle) (*Routes, error) {
 	declared := handle.Declared(scripts.Program())
 	routes := &Routes{scripts: scripts, handle: handle, declared: declared, plan: rules.NewPlan(declared.Rules), patterns: map[string]pattern{}}
 	for _, rule := range declared.Rules {
-		read, err := compile(rule.Selector)
+		read, err := compile(rule.Selector.Pattern)
 		if err != nil {
 			return nil, err
 		}
-		routes.patterns[rule.Selector] = read
+		routes.patterns[rule.Selector.Pattern] = read
 	}
 	return routes, nil
 }
@@ -69,9 +71,9 @@ func (r *Routes) Resolve(ctx context.Context, side model.Side, read command.Comm
 }
 
 func (r *Routes) resolve(callbacks rules.Callbacks, side model.Side, read command.Command) (Resolved, error) {
-	execution := rules.Execution[string, command.Command]{
-		Selects: func(selector string, read command.Command) (bool, error) {
-			return r.patterns[selector].matches(read), nil
+	execution := rules.Execution[Selector, command.Command]{
+		Selects: func(selector Selector, read command.Command) (bool, error) {
+			return r.patterns[selector.Pattern].matches(read), nil
 		},
 		Map: func(action rules.ActionMap, side model.Side, read command.Command) (command.Command, error) {
 			return errors.WithStack2(callbacks.Map(action.Callback, commandCodec(), side, read))
@@ -92,7 +94,8 @@ func (r *Routes) resolve(callbacks rules.Callbacks, side model.Side, read comman
 		resolved.Route = model.Route(decided.Payload.CommandName())
 		return resolved, nil
 	}
-	resolved.Route = model.Route(rule.Selector)
+	resolved.Route = model.Route(rule.Selector.Pattern)
+	resolved.Conversion = rule.Selector.Conversion
 	if _, compares := rule.Action.(rules.ActionCompare); compares {
 		resolved.Pairing = command.ComparedOf(decided.Payload)
 	}

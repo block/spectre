@@ -537,6 +537,8 @@ declare module "spectre" {
       RedisCommand,
       RedisComparison | ((reference: RedisCommand, candidate: RedisCommand) => boolean)
     > {
+    /** Permits replay from the reference connection's RESP version to the candidate's; versions must differ. */
+    convertRESP(conversion: { from: 2 | 3; to: 2 | 3 }): EgressRedisRule;
     /** Answers the selected candidate commands from the reference's commands that the source patterns select. */
     replaces(...sources: string[]): EgressRedisCombination;
     /** Splits the reply of the selected reference commands into replies to the candidate's commands that the target patterns select. */

@@ -148,7 +148,7 @@ func (c *candidateConn) combine(sent command.Sent, action rules.ActionCombine, r
 	claims := make([]scripted.Claim, 0, len(action.Sources))
 	for _, source := range action.Sources {
 		claims = append(claims, func(arguments []string) (resp.Value, error) {
-			return c.server.claimSource(ctx, sent.RequestID, c.scope, source, arguments)
+			return c.server.claimSource(ctx, claimTarget{requestID: sent.RequestID, scope: c.scope, protocol: c.protocol, conversion: resolved.Conversion}, source, arguments)
 		})
 	}
 	reply, err := c.server.combine(ctx, action.Callback, resolved.Command, claims)
@@ -187,7 +187,7 @@ func (c *candidateConn) claim(route model.Route, requestID Option[engine.Request
 	if !c.server.compare(ctx, saved.referenceCommands(), resolved) {
 		return refusal("candidate command differs from the reference's")
 	}
-	reply, err := saved.answer(shapes, c.protocol)
+	reply, err := saved.answer(shapes, c.protocol, resolved)
 	if err != nil {
 		c.server.unable(ctx, route, err.Error())
 		return refusal(err.Error())
