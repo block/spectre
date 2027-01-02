@@ -58,7 +58,7 @@ require (
 	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/mdlayher/netlink v1.7.3-0.20250113171957-fbb4dce95f42 // indirect
 	github.com/mdlayher/socket v0.5.0 // indirect
-	github.com/microsoft/TypeScript/tsc v0.0.0-20261211212002-9cb19ed126c7 // indirect
+	github.com/microsoft/TypeScript/tsc v0.0.0-20261223153937-89f33179f436 // indirect
 	github.com/pingcap/errors v0.11.5-0.20260310054046-9c8b3586e4b2 // indirect
 	github.com/pingcap/failpoint v0.0.0-20260406204437-bbc9d102c19e // indirect
 	github.com/pingcap/log v1.1.1-0.20260227082333-572e590d08f1 // indirect
